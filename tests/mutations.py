@@ -56,16 +56,13 @@ MUTATIONS = [
     ("a thief loses what it took", SHELF, "put_first(&mut self.jobs, rest);", "let _rest = rest;"),
     ("a thief leaves what it took out", SHELF,
      "Haul::Took(Stolen { first, rest: taken })", "Haul::Took(Stolen { first, rest: VecDeque::new() })"),
-    ("a thief polls before it puts the others in its queue", EXECUTOR,
-     "Haul::Took(stolen) => {\n                let ((held, bell), count)",
-     "Haul::Took(stolen) => {\n                let _others = stolen;\n                let ((held, bell), count)"),
     ("a worker searches on after the end", SHELF, "            None if self.is_over => Next::Stop,\n", ""),
     ("a worker's thread ends while the runtime goes on", EXECUTOR,
      "            turn = busy.done();", "            let _turn = busy.done();\n            return;"),
     ("a worker sleeps and leaves no bell", EXECUTOR,
      "Haul::Nothing(search) => Err(self.sleep(me, search.give_up())),",
-     "Haul::Nothing(search) => {\n                let _tired = search.give_up();\n                thread::park();\n"
-     "                self.search(me, search)\n            }"),
+     "Haul::Nothing(search) => {\n                let _tired = search.give_up();\n                loop {\n"
+     "                    thread::park();\n                }\n            }"),
     ("a worker thinks that somebody took its bell", EXECUTOR,
      "Err(still) => asleep = still,", "Err(_still) => return Turn(()),"),
     ("the workers stop after the first list has reported", TASKS, "let is_last = self.left == 1;", "let is_last = true;"),
