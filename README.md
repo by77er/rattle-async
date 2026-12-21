@@ -53,7 +53,7 @@ async fn serve(handle: Handle) -> io::Result<()> {
 
 **What is missing.** There is no theorem about running threads. Rattle's logic describes each call by what it does, and not by what several threads do forever. So the theorems about histories take the steps from the code's contracts, but two things are in words: that calls under one lock happen one after the other, and that a worker that can go on does. A worker that hangs would break the second, and no proof here would notice.
 
-There are no axioms, no starred clauses and no skipped goals.
+There are no axioms, no starred clauses and no skipped goals. The tests and the benchmark are built without proofs.
 
 ### Do the proofs say anything?
 
