@@ -1,7 +1,14 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 use Rattle.async_core.crate.given as given
-from Rattle.async_core.crate.given use state-State-is_parametric-goal
+from Rattle.async_core.crate.given use
+    direction-Direction-is_parametric-goal, sources-Sources-is_parametric-goal,
+    state-State-is_parametric-goal,
+    table-Table-is_parametric-goal
+from Rattle.async_core.crate.proofs.Slots use same_filled
+from Rattle.async_core.specs.Tables use HasClonesOrLeft
+from Rattle.std.contracts use collections-btree_map-BTreeMap-read-Hidden
+from std.Path use ◌∙◌
 
 abbrev pub state-rewind_to_idle {𝓁} : given.state-rewind_to_idle-given {𝓁}
 state-rewind_to_idle = record { update-ghosts = record { change = λ _. 0 } }
@@ -12,5 +19,41 @@ state-rewind_to_scheduled = record { update-ghosts = record { change = λ _. 1 }
 abbrev pub state-compare {𝓁} : given.state-compare-given {𝓁}
 state-compare = record { update-ghosts = record { change = λ count. count } }
 
+-- What the loop hasn't reached yet is still in the iterator, and the rest has clones.
+abbrev pub table-impl-Table-V-clone_values {𝓁} :
+    ⦃tree : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄ (generics : _)
+    → given.table-impl-Table-V-clone_values-given {𝓁, _} generics
+table-impl-Table-V-clone_values generics = record {
+  loop-slot = λ now.
+      HasClonesOrLeft generics.V-Clone.is_clone now.args.self.now.slots now.slot-iterator now.clones;
+}
+
 pub state-State-is_parametric {𝓁} : state-State-is_parametric-goal {𝓁}
 state-State-is_parametric = grind
+
+pub direction-Direction-is_parametric {𝓁} : direction-Direction-is_parametric-goal {𝓁}
+direction-Direction-is_parametric = grind
+
+pub table-Table-is_parametric {𝓁} :
+    ⦃tree : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄ → table-Table-is_parametric-goal {𝓁}
+table-Table-is_parametric _ _ ends read read_code =
+    (λ it. record {
+      lower = record {
+        sound = record {
+          full = λ key place is. same_filled _ _ (λ _. grind) _ place ∙ it.lower.sound.full key place is;
+          apart = it.lower.sound.apart;
+        };
+      };
+    },
+      λ it. record {
+        lower = record {
+          sound = record {
+            full = λ key place is. same_filled _ _ (λ _. grind) _ place ∙ it.lower.sound.full key place is;
+            apart = it.lower.sound.apart;
+          };
+        };
+      })
+
+pub sources-Sources-is_parametric {𝓁} :
+    ⦃tree : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄ → sources-Sources-is_parametric-goal {𝓁}
+sources-Sources-is_parametric = grind

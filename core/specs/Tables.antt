@@ -1,0 +1,57 @@
+-- What a `Table` holds.
+from Rattle.async_core.types use table-Table as Table
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.std.specs.Collections.BTree use BTreeMap, entries, lookup
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ◌≡◌, ◌⊎◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List
+
+abbrev pub place_of : ℕ → BTreeMap ℕ ℕ → Option ℕ
+place_of key index = lookup (nat_cmp key) (entries index)
+
+mod _ {V : Type 0} where
+  abbrev pub flat : Option (Option V) → Option V
+  flat (Some it) = it
+  flat None = None
+
+  abbrev pub is_filled : Option (Option V) → Bool
+  is_filled (Some (Some _)) = true
+  is_filled _ = false
+
+  -- Each key has a slot of its own, with a value in it.
+  pub record IsSound (index : BTreeMap ℕ ℕ) (slots : List (Option V)) : Type 0 where
+    pub full : (key place : ℕ) → place_of key index ≡ Some place
+        → is_filled (get_elem? slots place) ≡ true
+    pub apart : (key other place : ℕ) → place_of key index ≡ Some place
+        → place_of other index ≡ Some place
+        → key ≡ other
+
+  -- The value under a key.
+  abbrev pub held : ℕ → Table V → Option V
+  held key table = elim (place_of key table.index) [
+      | Some place ↦ flat (get_elem? table.slots place)
+      | None ↦ None
+    ]
+
+  abbrev pub HasNone : Table V → Type 0
+  HasNone table = (key : ℕ) → held key table ≡ None
+
+  -- The new table has this under the key, or nothing, and is otherwise the same.
+  abbrev pub Puts : ℕ → Option V → (old new : Table V) → Type 0
+  Puts key value old new = (other : ℕ) → held other new ≡ cond (eqb other key) value (held other old)
+
+  -- There is a clone of each value.
+  abbrev pub HasClones : (V → V → Type 0) → Table V → List V → Type 0
+  HasClones is_clone table clones = (key : ℕ) (value : V) → held key table ≡ Some value
+      → (position : ℕ) × (clone : V) × (get_elem? clones position ≡ Some clone) × is_clone value clone
+
+  abbrev pub HasClone : (V → V → Type 0) → V → List V → Type 0
+  HasClone is_clone value clones =
+      (position : ℕ) × (clone : V) × (get_elem? clones position ≡ Some clone) × is_clone value clone
+
+  -- Part of the way: each value is among the slots that are left, or it has a clone.
+  pub record HasClonesOrLeft (is_clone : V → V → Type 0) (slots left : List (Option V)) (clones : List V) : Type 0 where
+    pub each : (place : ℕ) (value : V) → get_elem? slots place ≡ Some (Some value)
+        → ((later : ℕ) × (get_elem? left later ≡ Some (Some value))) ⊎ HasClone is_clone value clones

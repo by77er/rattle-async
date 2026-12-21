@@ -1,0 +1,54 @@
+-- Reading a list that has changed at one place, or got one more item.
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ◌≡◌, ◌≤◌, ◌<◌
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from Prim.Native.Nat use suc, zero
+from Rattle.async_core.specs.Tables use is_filled
+from Rattle.std.specs.Collections.BTree use is_some
+from std.Bool use cond
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use refl
+
+mod _ {A : Type 0} where
+  pub in_bounds : (list : List A) (place : ℕ) (item : A) → get_elem? list place ≡ Some item → place < length list
+  in_bounds [] place item found = grind only found
+  in_bounds (_ ∷ list) zero item found = grind
+  in_bounds (_ ∷ list) (suc place) item found = grind only (in_bounds list place item found)
+
+  pub at_set : (list : List A) (place other : ℕ) (item : A)
+      → place < length list
+      → get_elem? (set list place item) other ≡ cond (eqb other place) (Some item) (get_elem? list other)
+  at_set [] place other item inside = grind only inside
+  at_set (_ ∷ list) zero zero item inside = grind
+  at_set (_ ∷ list) zero (suc other) item inside = grind
+  at_set (_ ∷ list) (suc place) zero item inside = grind
+  at_set (_ ∷ list) (suc place) (suc other) item inside = grind only (at_set list place other item, inside)
+
+  pub at_last : (list : List A) (item : A) → get_elem? (list ++ [ item ]) (length list) ≡ Some item
+  at_last [] item = refl
+  at_last (_ ∷ list) item = at_last list item
+
+  pub at_longer : (list : List A) (last : A) (place : ℕ)
+      → get_elem? (list ++ [ last ]) place
+        ≡ cond (eqb place (length list)) (Some last) (get_elem? list place)
+  at_longer [] last zero = grind
+  at_longer [] last (suc place) = grind
+  at_longer (_ ∷ list) last zero = grind
+  at_longer (_ ∷ list) last (suc place) = grind only (at_longer list last place)
+
+-- Two ways to read the same list that agree on which items are there.
+pub same_filled : {M A B : Type 0} (f : M → Option A) (g : M → Option B)
+    → ((it : M) → is_some (f it) ≡ is_some (g it))
+    → (list : List M) (place : ℕ)
+    → is_filled (get_elem? (map f list) place) ≡ is_filled (get_elem? (map g list) place)
+same_filled f g same [] place = refl
+same_filled f g same (first ∷ _) zero = by_first (f first) (g first) (same first)
+  where
+    by_first : {A B : Type 0} (left : Option A) (right : Option B)
+        → is_some left ≡ is_some right
+        → is_filled (Some left) ≡ is_filled (Some right)
+    by_first (Some _) (Some _) _ = refl
+    by_first None None _ = refl
+    by_first (Some _) None same = absurd (grind only same)
+    by_first None (Some _) same = absurd (grind only same)
+same_filled f g same (_ ∷ list) (suc place) = same_filled f g same list place

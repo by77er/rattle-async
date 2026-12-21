@@ -1,0 +1,69 @@
+//! Whether one direction of a socket is ready, and who waits for that.
+//!
+//! Linux says that a socket became ready only once. So a future says `clear`, tries, and if that would block, says
+//! `wait`. If the socket became ready after the `clear`, then `wait` refuses, and the future tries again.
+
+ghost { from Rattle.async_core.types use Ready, Stored };
+
+#[derive(Drop)]
+pub struct Direction<W> {
+    is_ready: bool,
+    waiter: Option<W>,
+    /// So nobody waits for what has already happened.
+    ghost no_wait: { is_ready ≡ true → waiter ≡ None },
+}
+
+/// What `wait` says.
+#[derive(Drop)]
+pub enum Wait<W> {
+    /// Try again. This is the waker that wasn't stored.
+    Ready(W),
+    /// The waker is stored. This is the one that it replaces.
+    Stored(Option<W>),
+}
+
+impl<W> Direction<W> {
+    /// It may be ready already, so try first.
+    pub fn new() -> Direction<W>
+        ensures { (result.is_ready ≡ true) × (result.waiter ≡ None) }
+    {
+        Direction { is_ready: true, waiter: None }
+    }
+
+    /// Say this before each try.
+    pub fn clear(&mut self)
+        ensures { (self.new.is_ready ≡ false) × (self.new.waiter ≡ self.old.waiter) }
+    {
+        self.is_ready = false;
+    }
+
+    pub fn wait(&mut self, waker: W) -> Wait<W>
+        ensures ready {
+            self.old.is_ready ≡ true → (result ≡ Ready waker) × (self.new ≡ self.old)
+        }
+        ensures stored {
+            self.old.is_ready ≡ false
+            → (result ≡ Stored self.old.waiter) × (self.new.waiter ≡ Some waker) × (self.new.is_ready ≡ false)
+        }
+    {
+        if self.is_ready {
+            return Wait::Ready(waker);
+        }
+        Wait::Stored(self.waiter.replace(waker))
+    }
+
+    /// It became ready. The caller has to wake this.
+    pub fn fire(&mut self) -> Option<W>
+        ensures { (result ≡ self.old.waiter) × (self.new.is_ready ≡ true) × (self.new.waiter ≡ None) }
+    {
+        self.is_ready = true;
+        self.waiter.take()
+    }
+
+    /// The future that waited is gone.
+    pub fn forget(&mut self) -> Option<W>
+        ensures { (result ≡ self.old.waiter) × (self.new.is_ready ≡ self.old.is_ready) × (self.new.waiter ≡ None) }
+    {
+        self.waiter.take()
+    }
+}

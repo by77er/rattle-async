@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rattle_async",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//core:async_core",
+        "@rattle//library/std",
+    ],
+)

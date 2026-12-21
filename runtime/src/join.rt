@@ -1,0 +1,148 @@
+//! How a task's result gets to whoever waits for it.
+
+use crate::executor::Shared;
+use crate::task::Task;
+use std::future::Future;
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Waker};
+
+/// The task was canceled, or the runtime had shut down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Canceled;
+
+#[derive(Drop)]
+enum Slot<T> {
+    Empty(Option<Waker>),
+    Full(Result<T, Canceled>),
+    Taken,
+}
+
+#[derive(Drop)]
+pub(crate) struct Cell<T> {
+    slot: Mutex<Slot<T>>,
+    is_full: Condvar,
+}
+
+impl<T: Drop> Cell<T> {
+    #[partial]
+    fn fill(&self, result: Result<T, Canceled>) {
+        let old = {
+            let mut slot = self.slot.lock();
+            std::mem::replace(&mut *slot, Slot::Full(result))
+        };
+        self.is_full.notify_all();
+        if let Slot::Empty(Some(waker)) = old {
+            waker.wake();
+        }
+    }
+
+    #[partial]
+    fn take(&self) -> Option<Result<T, Canceled>> {
+        let mut slot = self.slot.lock();
+        match std::mem::replace(&mut *slot, Slot::Taken) {
+            Slot::Full(result) => Some(result),
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    }
+}
+
+/// Does the work of a task, and gives its result to the handle. If it is dropped first, the handle gets `Canceled`.
+pub(crate) struct Report<T: Drop> {
+    cell: Option<Arc<Cell<T>>>,
+}
+
+impl<T: Drop> Report<T> {
+    #[partial]
+    fn send(mut self, output: T) {
+        if let Some(cell) = self.cell.take() {
+            cell.fill(Ok(output));
+        }
+    }
+}
+
+impl<T: Drop> Drop for Report<T> {
+    #[partial]
+    fn drop(&mut self) {
+        if let Some(cell) = self.cell.take() {
+            cell.fill(Err(Canceled));
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+pub(crate) async fn reporting<F: Future + Drop>(future: F, report: Report<F::Output>)
+where
+    F::Output: Drop,
+{
+    let output = future.await;
+    report.send(output);
+}
+
+/// Waits for a task. If it is dropped, the task goes on.
+#[derive(Drop)]
+pub struct JoinHandle<T> {
+    cell: Arc<Cell<T>>,
+    task: Option<Arc<Task>>,
+    shared: Arc<Shared>,
+}
+
+pub(crate) fn pair<T: Drop>() -> (Report<T>, Arc<Cell<T>>) {
+    let cell = Arc::new(Cell { slot: Mutex::new(Slot::Empty(None)), is_full: Condvar::new() });
+    (Report { cell: Some(cell.clone()) }, cell)
+}
+
+impl<T: Drop> JoinHandle<T> {
+    pub(crate) fn new(cell: Arc<Cell<T>>, task: Option<Arc<Task>>, shared: Arc<Shared>) -> JoinHandle<T> {
+        JoinHandle { cell, task, shared }
+    }
+
+    /// Asks the runtime to drop the task's future. It may finish first.
+    #[partial]
+    pub fn cancel(&self) {
+        if let Some(task) = &self.task {
+            self.shared.cancel(task);
+        }
+    }
+
+    /// Blocks this thread. Only a thread that polls no tasks should call it.
+    #[partial]
+    #[unconfined]
+    pub fn wait(self) -> Result<T, Canceled> {
+        loop {
+            let listener = self.cell.is_full.listen();
+            if let Some(result) = self.cell.take() {
+                return result;
+            }
+            listener.wait();
+        }
+    }
+}
+
+impl<T: Drop> Future for JoinHandle<T> {
+    type Output = Result<T, Canceled>;
+
+    #[partial]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Result<T, Canceled>> {
+        let waker = context.waker().clone();
+        let _old = {
+            let mut slot = self.cell.slot.lock();
+            match std::mem::replace(&mut *slot, Slot::Taken) {
+                Slot::Full(result) => return Poll::Ready(result),
+                Slot::Empty(old) => {
+                    *slot = Slot::Empty(Some(waker));
+                    old
+                }
+                Slot::Taken => None,
+            }
+        };
+        Poll::Pending
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}

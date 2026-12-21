@@ -1,0 +1,37 @@
+-- How what is known of a socket changes.
+from Rattle.async_core.types use
+    direction-Direction as Direction, direction-Wait as Wait, sources-Side as Side, sources-Source as Source,
+    Read, Ready, Stored, Write
+from RattleGenerated.Prelude use None, Option, Some, ◌≡◌
+from std.Bool use Bool, cond, false, true
+
+mod _ {W : Type 0} where
+  abbrev pub side_of : Side → Source W → Direction W
+  side_of Read source = source.read
+  side_of Write source = source.write
+
+  abbrev pub with_side : Side → Direction W → Source W → Source W
+  with_side Read it source = record source { read = it }
+  with_side Write it source = record source { write = it }
+
+  abbrev pub cleared : Side → Source W → Source W
+  cleared side source = with_side side (record (side_of side source) { is_ready = false }) source
+
+  abbrev pub fired : Side → Source W → Source W
+  fired side source = with_side side (record { is_ready = true; waiter = None }) source
+
+  abbrev pub forgotten : Side → Source W → Source W
+  forgotten side source = with_side side (record (side_of side source) { waiter = None }) source
+
+  abbrev pub stored : Side → W → Source W → Source W
+  stored side waker source = with_side side (record { is_ready = false; waiter = Some waker }) source
+
+  -- A socket that became ready since the last `clear` has to be tried again.
+  abbrev pub waited : Side → W → Source W → Wait W × Source W
+  waited side waker source =
+      cond (side_of side source).is_ready (Ready waker, source)
+        (Stored (side_of side source).waiter, stored side waker source)
+
+  abbrev pub changed : (Source W → Source W) → Option (Source W) → Option (Source W)
+  changed change (Some it) = Some (change it)
+  changed _ None = None

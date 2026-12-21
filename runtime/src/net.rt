@@ -1,0 +1,178 @@
+//! TCP sockets.
+
+use crate::executor::Shared;
+use async_core::sources::Side;
+use std::future::Future;
+use std::io::{self, Read, Write};
+use std::net::{self, SocketAddr};
+use std::os::fd::AsRawFd;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+/// A socket that the reactor watches while this lives.
+struct Watched<S: AsRawFd + Drop> {
+    socket: S,
+    id: u64,
+    shared: Arc<Shared>,
+}
+
+impl<S: AsRawFd + Drop> Watched<S> {
+    #[partial]
+    #[unconfined]
+    fn new(shared: Arc<Shared>, socket: S) -> io::Result<Watched<S>> {
+        let id = shared.reactor.register(&socket)?;
+        Ok(Watched { socket, id, shared })
+    }
+
+    #[partial]
+    fn clear(&self, side: Side) {
+        self.shared.reactor.clear(self.id, side);
+    }
+
+    fn ready(&self, side: Side) -> Ready<'_> {
+        Ready { shared: &self.shared, id: self.id, side }
+    }
+}
+
+impl<S: AsRawFd + Drop> Drop for Watched<S> {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.shared.reactor.deregister(&self.socket, self.id);
+    }
+}
+
+/// Is ready once the socket has become ready since the last `clear`.
+struct Ready<'a> {
+    shared: &'a Arc<Shared>,
+    id: u64,
+    side: Side,
+}
+
+impl Future for Ready<'_> {
+    type Output = ();
+
+    #[partial]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
+        let waker = context.waker().clone();
+        if self.shared.reactor.wait(self.id, self.side, waker) { Poll::Ready(()) } else { Poll::Pending }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+/// The reactor forgets the waker.
+impl Drop for Ready<'_> {
+    #[partial]
+    fn drop(&mut self) {
+        self.shared.reactor.forget(self.id, self.side);
+    }
+}
+
+fn would_block<T>(result: &io::Result<T>) -> bool {
+    match result {
+        Ok(_) => false,
+        Err(error) => error.kind() == io::ErrorKind::WouldBlock,
+    }
+}
+
+/// Linux never says more, but the standard library's sockets don't promise that.
+fn at_most(answer: io::Result<usize>, limit: usize) -> io::Result<usize>
+    ensures { (count : ℕ) → result ≡ Ok count → count ≤ limit }
+{
+    match answer {
+        Ok(count) if count > limit => Err(io::Error::from(io::ErrorKind::Other)),
+        other => other,
+    }
+}
+
+pub struct TcpListener(Watched<net::TcpListener>);
+
+impl TcpListener {
+    #[partial]
+    #[unconfined]
+    pub(crate) fn bind(shared: Arc<Shared>, address: SocketAddr) -> io::Result<TcpListener> {
+        let listener = net::TcpListener::bind(address)?;
+        listener.set_nonblocking(true)?;
+        Ok(TcpListener(Watched::new(shared, listener)?))
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.socket.local_addr()
+    }
+
+    #[partial]
+    #[unconfined]
+    pub async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
+        loop {
+            self.0.clear(Side::Read);
+            let result = self.0.socket.accept();
+            if !would_block(&result) {
+                let (stream, address) = result?;
+                stream.set_nonblocking(true)?;
+                stream.set_nodelay(true)?;
+                return Ok((TcpStream(Watched::new(self.0.shared.clone(), stream)?), address));
+            }
+            self.0.ready(Side::Read).await;
+        }
+    }
+}
+
+pub struct TcpStream(Watched<net::TcpStream>);
+
+impl TcpStream {
+    /// Reads at least one byte, unless the peer has closed its side or the buffer is empty.
+    #[partial]
+    #[unconfined]
+    pub async fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize>
+        ensures { (count : ℕ) → result ≡ Ok count → count ≤ length buffer.new }
+    {
+        loop {
+            self.0.clear(Side::Read);
+            let result = (&self.0.socket).read(buffer);
+            if !would_block(&result) {
+                return at_most(result, buffer.len());
+            }
+            self.0.ready(Side::Read).await;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub async fn write(&mut self, bytes: &[u8]) -> io::Result<usize>
+        ensures { (count : ℕ) → result ≡ Ok count → count ≤ length bytes.now }
+    {
+        loop {
+            self.0.clear(Side::Write);
+            let result = (&self.0.socket).write(bytes);
+            if !would_block(&result) {
+                return at_most(result, bytes.len());
+            }
+            self.0.ready(Side::Write).await;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut written = 0;
+        while written < bytes.len() {
+            let count = self.write(&bytes[written..]).await?;
+            if count == 0 {
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            written += count;
+        }
+        Ok(())
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn shutdown(&self, how: net::Shutdown) -> io::Result<()> {
+        self.0.socket.shutdown(how)
+    }
+}

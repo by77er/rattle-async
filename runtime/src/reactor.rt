@@ -1,0 +1,256 @@
+//! Watches sockets and the clock, and wakes the tasks that wait for them.
+
+use async_core::direction::Wait;
+use async_core::sources::{Side, Sources};
+use async_core::timers::{self, Timers};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::linux;
+use std::os::unix::net::UnixStream;
+use std::sync::KeyedMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Waker;
+use std::time::Instant;
+
+const EPOLL_CLOEXEC: u32 = 0x8_0000;
+
+const EPOLLIN: u32 = 1;
+const EPOLLOUT: u32 = 4;
+const EPOLLERR: u32 = 8;
+const EPOLLHUP: u32 = 0x10;
+const EPOLLRDHUP: u32 = 0x2000;
+const EPOLLET: u32 = 0x8000_0000;
+
+/// The number of the bell's events. No socket has it.
+const BELL: u64 = u64::MAX;
+
+const EVENTS: usize = 64;
+const EVENT_SIZE: usize = 12;
+
+#[derive(Drop)]
+pub(crate) struct Reactor {
+    epoll: OwnedFd,
+    /// A byte on it ends the reactor's sleep.
+    bell: UnixStream,
+    heard: UnixStream,
+    sources: KeyedMutex<Sources<Waker>>,
+    timers: KeyedMutex<Timers<Waker>>,
+    is_over: AtomicBool,
+    start: Instant,
+}
+
+fn event(flags: u32, id: u64) -> [u8; 12] {
+    let [a, b, c, d] = flags.to_le_bytes();
+    let [e, f, g, h, i, j, k, l] = id.to_le_bytes();
+    [a, b, c, d, e, f, g, h, i, j, k, l]
+}
+
+/// Linux's answer, as a descriptor or an error.
+fn answer(number: isize) -> io::Result<u32>
+    ensures { (it : ℕ) → result ≡ Ok it → it < 2 ^ 31 }
+{
+    if number < -4095 || number > 0x7fff_ffff {
+        return Err(io::Error::from(io::ErrorKind::Other));
+    }
+    if number < 0 {
+        return Err(io::Error::from_raw_os_error((-number) as i32));
+    }
+    Ok(number as u32)
+}
+
+impl Reactor {
+    #[partial]
+    #[unconfined]
+    pub(crate) fn new() -> io::Result<Reactor> {
+        let epoll = answer(linux::epoll_create1(EPOLL_CLOEXEC))?;
+        // Linux has just made it, so nothing else owns it.
+        let epoll = unsafe { OwnedFd::from_raw_fd(epoll as i32) };
+        let (bell, heard) = UnixStream::pair()?;
+        bell.set_nonblocking(true)?;
+        heard.set_nonblocking(true)?;
+        let reactor = Reactor {
+            epoll,
+            bell,
+            heard,
+            sources: KeyedMutex::new(Sources::new()),
+            timers: KeyedMutex::new(Timers::new()),
+            is_over: AtomicBool::new(false),
+            start: Instant::now(),
+        };
+        // This one isn't edge-triggered, so a byte that is still there ends the next sleep too.
+        reactor.watch(&reactor.heard, EPOLLIN, BELL)?;
+        Ok(reactor)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn watch<S: AsRawFd>(&self, socket: &S, flags: u32, id: u64) -> io::Result<()> {
+        let entry = event(flags, id);
+        let result = linux::epoll_ctl_add(self.epoll.as_raw_fd().cast_unsigned(), 1, socket.as_raw_fd().cast_unsigned(), Some(&entry));
+        answer(result)?;
+        Ok(())
+    }
+
+    /// Starts to watch a socket, and gives its number.
+    #[partial]
+    #[unconfined]
+    pub(crate) fn register<S: AsRawFd>(&self, socket: &S) -> io::Result<u64> {
+        let Some(id) = self.sources.with(|sources| sources.add()) else {
+            return Err(io::Error::from(io::ErrorKind::OutOfMemory));
+        };
+        if let Err(error) = self.watch(socket, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, id) {
+            let _source = self.sources.with(|sources| sources.remove(id));
+            return Err(error);
+        }
+        Ok(id)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub(crate) fn deregister<S: AsRawFd>(&self, socket: &S, id: u64) {
+        let _ = linux::epoll_ctl_del(self.epoll.as_raw_fd().cast_unsigned(), 2, socket.as_raw_fd().cast_unsigned());
+        let _source = self.sources.with(|sources| sources.remove(id));
+    }
+
+    #[partial]
+    pub(crate) fn clear(&self, id: u64, side: Side) {
+        self.sources.with(|sources| sources.clear(id, side));
+    }
+
+    /// Whether to try again now. If not, the waker is stored.
+    #[partial]
+    pub(crate) fn wait(&self, id: u64, side: Side, waker: Waker) -> bool {
+        match self.sources.with(move |sources| sources.wait(id, side, waker)) {
+            Wait::Ready(_waker) => true,
+            Wait::Stored(_old) => false,
+        }
+    }
+
+    #[partial]
+    pub(crate) fn forget(&self, id: u64, side: Side) {
+        let _waker = self.sources.with(|sources| sources.forget(id, side));
+    }
+
+    #[partial]
+    fn fire(&self, id: u64, side: Side) {
+        if let Some(waker) = self.sources.with(|sources| sources.fire(id, side)) {
+            waker.wake();
+        }
+    }
+
+    /// Nanoseconds since the runtime started.
+    #[partial]
+    #[unconfined]
+    pub(crate) fn now(&self) -> u64 {
+        let nanos = self.start.elapsed().as_nanos();
+        if nanos < u64::MAX as u128 { nanos as u64 } else { u64::MAX }
+    }
+
+    #[partial]
+    pub(crate) fn timer_id(&self) -> u64 {
+        self.timers.with(|timers| timers.take_id())
+    }
+
+    #[partial]
+    #[unconfined]
+    pub(crate) fn set_timer(&self, time: u64, id: u64, waker: Waker) {
+        let key = timers::key_of(time, id);
+        let (_old, is_first) = self.timers.with(move |timers| {
+            let is_first = match timers.earliest() {
+                Some(earliest) => time < earliest,
+                None => true,
+            };
+            (timers.set(key, waker), is_first)
+        });
+        if is_first {
+            self.ring();
+        }
+    }
+
+    #[partial]
+    pub(crate) fn forget_timer(&self, time: u64, id: u64) {
+        let key = timers::key_of(time, id);
+        let _waker = self.timers.with(move |timers| timers.forget(key));
+    }
+
+    /// Ends the reactor's sleep, or its next one. If the socket is full, it has bytes that do that.
+    #[partial]
+    #[unconfined]
+    fn ring(&self) {
+        let _ = (&self.bell).write(&[1]);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub(crate) fn stop(&self) {
+        self.is_over.store(true, Ordering::Release);
+        self.ring();
+    }
+
+    /// Runs on its own thread, until `stop`.
+    #[partial]
+    #[unconfined]
+    pub(crate) fn run(&self) {
+        let mut events = [0; EVENTS * EVENT_SIZE];
+        while !self.is_over.load(Ordering::Acquire) {
+            let timeout = self.timeout();
+            let result = linux::epoll_wait(self.epoll.as_raw_fd().cast_unsigned(), &mut events, EVENTS as u32, timeout);
+            // The only likely error is `EINTR`, and then there are no events.
+            let count = if result < 0 { 0 } else { result as usize };
+            let mut index = 0;
+            while index < count && index < EVENTS {
+                self.handle(&events, index);
+                index += 1;
+            }
+            let now = self.now();
+            while let Some(waker) = self.timers.with(|timers| timers.take_due(now)) {
+                waker.wake();
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn handle(&self, events: &[u8; EVENTS * EVENT_SIZE], index: usize)
+        requires { index < 64 }
+    {
+        let start = index * EVENT_SIZE;
+        let flags = u32::from_le_bytes([events[start], events[start + 1], events[start + 2], events[start + 3]]);
+        let id = u64::from_le_bytes([
+            events[start + 4],
+            events[start + 5],
+            events[start + 6],
+            events[start + 7],
+            events[start + 8],
+            events[start + 9],
+            events[start + 10],
+            events[start + 11],
+        ]);
+        if id == BELL {
+            let mut bytes = [0; 64];
+            let _ = (&self.heard).read(&mut bytes);
+            return;
+        }
+        if flags & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0 {
+            self.fire(id, Side::Read);
+        }
+        if flags & (EPOLLOUT | EPOLLHUP | EPOLLERR) != 0 {
+            self.fire(id, Side::Write);
+        }
+    }
+
+    /// The milliseconds until the first timer, rounded up. -1 is forever.
+    #[partial]
+    #[unconfined]
+    fn timeout(&self) -> u32 {
+        let Some(earliest) = self.timers.with(|timers| timers.earliest()) else {
+            return u32::MAX;
+        };
+        let now = self.now();
+        if earliest <= now {
+            return 0;
+        }
+        let millis = (earliest - now - 1) / 1_000_000 + 1;
+        if millis < 0x7fff_ffff { millis as u32 } else { 0x7fff_ffff }
+    }
+}

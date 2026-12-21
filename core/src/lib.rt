@@ -1,6 +1,12 @@
-//! The part of the runtime that makes no system call.
+//! The part of the runtime that makes no system call and takes no lock. Everything here ends and never panics.
 
 #![targets("x86_64-linux")]
 #![total]
+#![never_panics]
 
+pub mod direction;
+pub mod pool;
+pub mod sources;
 pub mod state;
+pub mod table;
+pub mod timers;

@@ -1,0 +1,65 @@
+-- The steps of the loop that clones what a `Table` holds, and what a look-up finds in a changed map.
+from Prim.Native.Nat use suc, zero
+from Rattle.async_core.specs.Tables use HasClone, HasClonesOrLeft, place_of
+from Rattle.async_core.crate.proofs.Slots use at_last, at_longer, in_bounds
+from Rattle.core.specs.Lemmas.Traits.Cmp use nat_total
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.std.specs.Collections.BTree use Ascends, BTreeMap, IsValid, altered, entries
+from Rattle.std.specs.Lemmas.Ordered use lookup-inserted, lookup-removed
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ◌≡◌, ◌⊎◌, inl, inr
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl
+
+mod _ {V : Type 0} (is_clone : V → V → Type 0) (slots : List (Option V)) where
+  pub clones_start : HasClonesOrLeft is_clone slots slots []
+  clones_start = record { each = λ place value found. inl (place, found) }
+
+  still_cloned : (value last : V) (clones : List V)
+      → HasClone is_clone value clones
+      → HasClone is_clone value (clones ++ [ last ])
+  still_cloned value last clones (position, clone, found, made) =
+      (position, clone, grind only (found, in_bounds clones position clone found, at_longer clones last position), made)
+
+  pub clones_full : (left : List (Option V)) (clones : List V) (next clone : V)
+      → HasClonesOrLeft is_clone slots (Some next ∷ left) clones
+      → is_clone next clone
+      → HasClonesOrLeft is_clone slots left (clones ++ [ clone ])
+  clones_full left clones next clone before made =
+      record { each = λ place value found. by_place value (before.each place value found) }
+    where
+      by_place : (value : V)
+          → ((later : ℕ) × (get_elem? (Some next ∷ left) later ≡ Some (Some value))) ⊎ HasClone is_clone value clones
+          → ((later : ℕ) × (get_elem? left later ≡ Some (Some value))) ⊎ HasClone is_clone value (clones ++ [ clone ])
+      by_place value (inl (zero, same)) = inr (length clones, clone, at_last clones clone, grind only (same, made))
+      by_place value (inl (suc later, found)) = inl (later, found)
+      by_place value (inr cloned) = inr (still_cloned value clone clones cloned)
+
+  pub clones_empty : (left : List (Option V)) (clones : List V)
+      → HasClonesOrLeft is_clone slots (None ∷ left) clones
+      → HasClonesOrLeft is_clone slots left clones
+  clones_empty left clones before =
+      record { each = λ place value found. by_place value (before.each place value found) }
+    where
+      by_place : (value : V)
+          → ((later : ℕ) × (get_elem? (None ∷ left) later ≡ Some (Some value))) ⊎ HasClone is_clone value clones
+          → ((later : ℕ) × (get_elem? left later ≡ Some (Some value))) ⊎ HasClone is_clone value clones
+      by_place value (inl (zero, same)) = absurd (grind only same)
+      by_place value (inl (suc later, found)) = inl (later, found)
+      by_place value (inr cloned) = inr cloned
+
+pub pointed : (key place other : ℕ) (index : BTreeMap ℕ ℕ)
+    → IsValid nat_cmp index
+    → place_of other (altered (nat_cmp key) (Some (key, place)) (Some place) (entries index))
+      ≡ cond (eqb other key) (Some place) (place_of other index)
+pointed key place other index valid =
+    grind (lookup-inserted nat_total key place other (entries index) valid.ascends)
+
+pub unpointed : (key other : ℕ) (index : BTreeMap ℕ ℕ)
+    → IsValid nat_cmp index
+    → place_of other (altered (nat_cmp key) None None (entries index))
+      ≡ cond (eqb other key) None (place_of other index)
+unpointed key other index valid =
+    grind (lookup-removed nat_total key other (entries index) valid.ascends)

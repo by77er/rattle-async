@@ -1,0 +1,151 @@
+//! A map from numbers, which needs nothing of its values. So the compiler would refuse a path that loses one, and
+//! whatever a value's drop does, these functions end.
+
+ghost { from Rattle.async_core.specs.Tables use HasClones, HasNone, IsSound, Puts, held, place_of };
+ghost { from native.List use get_elem? };
+
+use std::collections::BTreeMap;
+use std::mem;
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Table<V> {
+    /// Where in `slots` the value under each key is.
+    index: BTreeMap<u128, usize>,
+    slots: Vec<Option<V>>,
+    /// Slots that may be empty.
+    free: Vec<usize>,
+    ghost sound: { IsSound index slots },
+}
+
+impl<V> Table<V> {
+    pub fn new() -> Table<V>
+        ensures { HasNone result }
+    {
+        Table { index: BTreeMap::new(), slots: Vec::new(), free: Vec::new() }
+    }
+
+    /// Gives the value that it replaces.
+    pub fn insert(&mut self, key: u128, value: V) -> Option<V>
+        ensures gives { result ≡ held key self.old }
+        ensures puts { Puts key (Some value) self.old self.new }
+    {
+        if let Some(place) = find(&self.index, key) {
+            return swap(&mut self.slots, place, Some(value));
+        }
+        let place = empty_slot(&mut self.free, &mut self.slots);
+        point(&mut self.index, key, place);
+        swap(&mut self.slots, place, Some(value))
+    }
+
+    pub fn remove(&mut self, key: u128) -> Option<V>
+        ensures gives { result ≡ held key self.old }
+        ensures puts { Puts key None self.old self.new }
+    {
+        let place = unpoint(&mut self.index, key)?;
+        self.free.push(place);
+        swap(&mut self.slots, place, None)
+    }
+
+    pub fn get_mut(&mut self, key: u128) -> Option<&mut V>
+        ensures {
+            elim result [
+                | None ↦ (held key self.old ≡ None) × (self.new ≡ self.old)
+                | Some it ↦ (held key self.old ≡ Some it.old) × Puts key (Some it.new) self.old self.new
+            ]
+        }
+    {
+        let place = find(&self.index, key)?;
+        self.slots[place].as_mut()
+    }
+
+    pub fn first_key(&self) -> Option<u128>
+        ensures {
+            elim result [
+                | None ↦ HasNone self.now
+                | Some key ↦ ((held key self.now ≡ None) → ⊥)
+                    × ((other : ℕ) → other < key → held other self.now ≡ None)
+            ]
+        }
+    {
+        match self.index.first_key_value() {
+            Some((key, _)) => Some(*key),
+            None => None,
+        }
+    }
+
+    /// The first value whose key is at most the limit.
+    pub fn take_up_to(&mut self, limit: u128) -> Option<V>
+        ensures {
+            elim result [
+                | None ↦ (self.new ≡ self.old) × ((key : ℕ) → key ≤ limit → held key self.old ≡ None)
+                | Some value ↦ (key : ℕ) × (key ≤ limit) × (held key self.old ≡ Some value)
+                    × ((other : ℕ) → other < key → held other self.old ≡ None) × Puts key None self.old self.new
+            ]
+        }
+    {
+        let key = self.first_key()?;
+        if key > limit {
+            return None;
+        }
+        self.remove(key)
+    }
+
+    pub fn clone_values(&self) -> Vec<V>
+    where
+        V: Clone,
+        ensures { HasClones V-Clone.is_clone self.now result }
+    {
+        let mut clones = Vec::new();
+        for slot in &self.slots {
+            if let Some(value) = slot {
+                clones.push(value.clone());
+            }
+        }
+        clones
+    }
+}
+
+fn find(index: &BTreeMap<u128, usize>, key: u128) -> Option<usize>
+    ensures { result ≡ place_of key index.now }
+{
+    match index.get(&key) {
+        Some(place) => Some(*place),
+        None => None,
+    }
+}
+
+fn point(index: &mut BTreeMap<u128, usize>, key: u128, place: usize)
+    ensures { (other : ℕ) → place_of other index.new ≡ cond (eqb other key) (Some place) (place_of other index.old) }
+{
+    index.insert(key, place);
+}
+
+fn unpoint(index: &mut BTreeMap<u128, usize>, key: u128) -> Option<usize>
+    ensures gives { result ≡ place_of key index.old }
+    ensures rest { (other : ℕ) → place_of other index.new ≡ cond (eqb other key) None (place_of other index.old) }
+{
+    index.remove(&key)
+}
+
+fn swap<V>(slots: &mut Vec<Option<V>>, place: usize, value: Option<V>) -> Option<V>
+    requires { place < length slots.old }
+    ensures gives { get_elem? slots.old place ≡ Some result }
+    ensures sets { (other : ℕ) → get_elem? slots.new other ≡ cond (eqb other place) (Some value) (get_elem? slots.old other) }
+{
+    mem::replace(&mut slots[place], value)
+}
+
+fn empty_slot<V>(free: &mut Vec<usize>, slots: &mut Vec<Option<V>>) -> usize
+    ensures empty { get_elem? slots.new result ≡ Some None }
+    ensures same { (place : ℕ) (value : V) → get_elem? slots.new place ≡ Some (Some value) → get_elem? slots.old place ≡ Some (Some value) }
+    ensures kept { (place : ℕ) (value : V) → get_elem? slots.old place ≡ Some (Some value) → get_elem? slots.new place ≡ Some (Some value) }
+{
+    if let Some(place) = free.pop() {
+        if place < slots.len() && slots[place].is_none() {
+            return place;
+        }
+    }
+    slots.push(None);
+    slots.len() - 1
+}

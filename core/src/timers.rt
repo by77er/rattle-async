@@ -1,0 +1,93 @@
+//! Who waits for which time. A time is in nanoseconds. A key is a time and then a number, as one `u128`, since two
+//! timers may have the same time.
+
+ghost { from Rattle.async_core.specs.Tables use HasNone, Puts, held };
+
+use crate::table::Table;
+use std::cell::HasKey;
+
+#[derive(Drop)]
+pub struct Timers<W> {
+    waiting: Table<W>,
+    next_id: u64,
+}
+
+impl<W> HasKey for Timers<W> {
+    ghost Key = { ⊤ };
+    ghost key = { λ _. tt };
+}
+
+const TWO_64: u128 = 1 << 64;
+
+pub const fn key_of(time: u64, id: u64) -> u128
+    ensures { result ≡ time * 2 ^ 64 + id }
+{
+    time as u128 * TWO_64 + id as u128
+}
+
+pub const fn time_of(key: u128) -> u64
+    ensures { result ≡ key / 2 ^ 64 }
+{
+    (key / TWO_64) as u64
+}
+
+impl<W> Timers<W> {
+    pub fn new() -> Timers<W>
+        ensures { HasNone result.waiting }
+    {
+        Timers { waiting: Table::new(), next_id: 0 }
+    }
+
+    /// A number for a new timer. No other has it, unless there have been 2^64 - 1 of them.
+    pub fn take_id(&mut self) -> u64
+        ensures { result ≡ self.old.next_id }
+        ensures next { self.old.next_id < 2 ^ 64 - 1 → self.new.next_id ≡ self.old.next_id + 1 }
+        ensures same { self.new.waiting ≡ self.old.waiting }
+    {
+        let id = self.next_id;
+        self.next_id = id.saturating_add(1);
+        id
+    }
+
+    /// Stores a waker, and gives the one that it replaces.
+    pub fn set(&mut self, key: u128, waker: W) -> Option<W>
+        ensures { (result ≡ held key self.old.waiting) × Puts key (Some waker) self.old.waiting self.new.waiting }
+        ensures same { self.new.next_id ≡ self.old.next_id }
+    {
+        self.waiting.insert(key, waker)
+    }
+
+    /// The timer's future is gone.
+    pub fn forget(&mut self, key: u128) -> Option<W>
+        ensures { (result ≡ held key self.old.waiting) × Puts key None self.old.waiting self.new.waiting }
+        ensures same { self.new.next_id ≡ self.old.next_id }
+    {
+        self.waiting.remove(key)
+    }
+
+    /// A waker whose time has come. If there is none, nobody waits for `now` or before.
+    pub fn take_due(&mut self, now: u64) -> Option<W>
+        ensures {
+            elim result [
+                | None ↦ (self.new ≡ self.old) × ((key : ℕ) → key / 2 ^ 64 ≤ now → held key self.old.waiting ≡ None)
+                | Some waker ↦ (key : ℕ) × (key / 2 ^ 64 ≤ now) × (held key self.old.waiting ≡ Some waker)
+                    × Puts key None self.old.waiting self.new.waiting
+            ]
+        }
+    {
+        self.waiting.take_up_to(key_of(now, u64::MAX))
+    }
+
+    /// The earliest time that somebody waits for.
+    pub fn earliest(&self) -> Option<u64>
+        ensures {
+            elim result [
+                | None ↦ HasNone self.now.waiting
+                | Some time ↦ (key : ℕ) → key / 2 ^ 64 < time → held key self.now.waiting ≡ None
+            ]
+        }
+    {
+        let key = self.waiting.first_key()?;
+        Some(time_of(key))
+    }
+}
