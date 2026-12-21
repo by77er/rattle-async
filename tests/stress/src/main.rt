@@ -452,15 +452,28 @@ fn always_busy() {
     check("a timer fires while every worker is busy", is_over.load(Ordering::SeqCst) == 1);
 }
 
+/// Its arguments are the number of threads for every test, and for how many minutes to repeat them in this one process.
 #[partial]
 #[unconfined]
 fn main() {
-    many_tasks();
-    cancellation();
-    timers();
-    wakes();
-    sockets();
-    leftovers();
-    always_busy();
-    println!("all is well");
+    let minutes = match env::args().nth(2) {
+        Some(text) => text.parse::<u64>().unwrap_or(0),
+        None => 0,
+    };
+    let start = Instant::now();
+    let mut rounds = 0u64;
+    loop {
+        many_tasks();
+        cancellation();
+        timers();
+        wakes();
+        sockets();
+        leftovers();
+        always_busy();
+        rounds = rounds.wrapping_add(1);
+        if start.elapsed().as_secs() / 60 >= minutes {
+            break;
+        }
+    }
+    println!("all is well, {rounds} times");
 }

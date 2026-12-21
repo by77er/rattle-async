@@ -80,7 +80,43 @@ and `@rattle_async//runtime:rattle_async` in a target's `deps`.
 
 ## Speed against Tokio
 
-[bench](bench) does the same work on this runtime and, in [bench/tokio](bench/tokio/src/main.rs), on Tokio 1.54. [bench/compare.py](bench/compare.py) runs both in turn. Measurements to follow.
+[bench](bench) does the same work on this runtime and, in [bench/tokio](bench/tokio/src/main.rs), on Tokio 1.54. [bench/compare.py](bench/compare.py) runs both in turn. `main` is the runtime before this one, with one queue for all workers.
+
+These are medians from a PC with 20 logical processors, while other programs used at most 4 % of it. [bench/RESULTS.md](bench/RESULTS.md) has the spread, 1 and 2 threads, and a second run.
+
+Four threads:
+
+| | rattle-async | Tokio | main |
+| --- | --- | --- | --- |
+| Start, run and join a task | 594 ns | 354 ns | 7,714 ns |
+| One task wakes itself and is polled | 65 ns | 113 ns | 432 ns |
+| The same, with 1,000 tasks | 23 ns | 13 ns | 203 ns |
+| Message there and back, 1 pair of tasks | 257 ns | 400 ns | 8,353 ns |
+| Message there and back, 64 pairs | 76 ns | 41 ns | 577 ns |
+| Even work from one task, time over the ideal | +5 % | +5 % | +7 % |
+| Uneven work from one task, time over the ideal | +9 % | +10 % | +15 % |
+| TCP round trip, 1 client | 33.0 µs | 33.4 µs | 50.3 µs |
+| TCP round trip, 32 clients, per trip | 4.3 µs | 4.0 µs | 4.4 µs |
+| TCP round trip, 100 clients, per trip | 4.3 µs | 3.7 µs | 4.0 µs |
+
+Twenty threads:
+
+| | rattle-async | Tokio | main |
+| --- | --- | --- | --- |
+| Start, run and join a task | 645 ns | 328 ns | 8,291 ns |
+| One task wakes itself and is polled | 65 ns | 125 ns | 1,021 ns |
+| The same, with 1,000 tasks | 13 ns | 8 ns | 285 ns |
+| Message there and back, 1 pair of tasks | 251 ns | 352 ns | 8,355 ns |
+| Message there and back, 64 pairs | 37 ns | 24 ns | 678 ns |
+| Even work from one task, time over the ideal | +37 % | +42 % | +79 % |
+| Uneven work from one task, time over the ideal | +70 % | +74 % | +1133 % |
+| TCP round trip, 1 client | 31.9 µs | 31.1 µs | 47.8 µs |
+| TCP round trip, 32 clients, per trip | 3.8 µs | 3.4 µs | 9.1 µs |
+| TCP round trip, 100 clients, per trip | 3.3 µs | 2.8 µs | 9.0 µs |
+
+- **Level with Tokio**: a single connection, and sharing out work.
+- **Faster**: a task that wakes itself, and messages between two tasks, except on one thread.
+- **Slower**: starting a task, by 1.7 to 2 times on four and twenty threads, and many tasks that wake each other at once, by 1.5 to 1.9 times. With many connections it is 7 to 18 % slower, and on four threads also a little slower than `main` with 100 of them.
 
 ## What Tokio has and this doesn't
 
