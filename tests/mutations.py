@@ -48,15 +48,34 @@ MUTATIONS = [
     ("the queue loses a job", SHELF,
      "        self.jobs.push_back(job);\n        bell", "        let _job = job;\n        bell"),
     ("a worker stops while tasks are left", SHELF, "None if self.is_over => Next::Stop,", "None if true => Next::Stop,"),
-    ("a worker sleeps on a job", SHELF, "if self.jobs.is_empty() && !self.is_over {", "if !self.is_over {"),
-    ("a worker sleeps through the end", SHELF, "if self.jobs.is_empty() && !self.is_over {", "if self.jobs.is_empty() {"),
+    ("a worker sleeps on a job", SHELF, "if !self.jobs.is_empty() || self.is_over {", "if self.is_over {"),
+    ("a worker sleeps through the end", SHELF, "if !self.jobs.is_empty() || self.is_over {", "if !self.jobs.is_empty() {"),
     ("a push leaves the worker asleep", SHELF,
      "let bell = self.take_bell();\n        self.jobs.push_back(job);", "let bell = None;\n        self.jobs.push_back(job);"),
     ("a push forgets to ring", EXECUTOR, "        ring(bell);\n        count > 1", "        count > 1"),
-    ("a thief loses what it took", EXECUTOR,
-     "(shelf.land(stolen), shelf.len())", "{ let _stolen = stolen; (None, shelf.len()) }"),
+    ("a thief loses what it took", SHELF, "put_first(&mut self.jobs, rest);", "let _rest = rest;"),
     ("a thief leaves what it took out", SHELF,
-     "Some(job) => Some((job, Stolen(taken))),", "Some(job) => Some((job, Stolen(VecDeque::new()))),"),
+     "Haul::Took(Stolen { first, rest: taken })", "Haul::Took(Stolen { first, rest: VecDeque::new() })"),
+    ("a thief polls before it puts the others in its queue", EXECUTOR,
+     "Haul::Took(stolen) => {\n                let ((held, bell), count)",
+     "Haul::Took(stolen) => {\n                let _others = stolen;\n                let ((held, bell), count)"),
+    ("a worker searches on after the end", SHELF, "            None if self.is_over => Next::Stop,\n", ""),
+    ("a worker's thread ends while the runtime goes on", EXECUTOR,
+     "            turn = busy.done();", "            let _turn = busy.done();\n            return;"),
+    ("a worker sleeps and leaves no bell", EXECUTOR,
+     "Haul::Nothing(search) => Err(self.sleep(me, search.give_up())),",
+     "Haul::Nothing(search) => {\n                let _tired = search.give_up();\n                thread::park();\n"
+     "                self.search(me, search)\n            }"),
+    ("a worker thinks that somebody took its bell", EXECUTOR,
+     "Err(still) => asleep = still,", "Err(_still) => return Turn(()),"),
+    ("the workers stop after the first list has reported", TASKS, "let is_last = self.left == 1;", "let is_last = true;"),
+    ("the end of the last list isn't counted", EXECUTOR,
+     "            if let Some(emptied) = emptied {\n                self.close_one(emptied);\n            }\n",
+     "            let _emptied = emptied;\n"),
+    ("the workers aren't told of the end", EXECUTOR, "            over.told();\n", ""),
+    ("a task that is done stays in its list", TASK, "        let _handle = shared.remove(&task, finished);\n", ""),
+    ("a second shutdown counts a list again", TASKS,
+     "let is_empty = !self.is_closing && self.live", "let is_empty = self.live"),
     ("a thief takes the newest jobs", SHELF,
      "match queue.pop_front() {\n            Some(job) => taken.push_back(job),",
      "match queue.pop_back() {\n            Some(job) => taken.push_back(job),"),
@@ -68,14 +87,14 @@ MUTATIONS = [
     ("two tasks share a number", TASKS, "self.next_id += 1;", ""),
     ("the wrong task leaves the list", TASKS, "self.live.remove(id as u128)", "self.live.remove(0)"),
     ("a shutdown doesn't close the list", TASKS, "        self.is_closing = true;\n", ""),
-    ("a shutdown forgets the tasks that are left", TASKS, "(self.live.clone_values(), ", "(Vec::new(), "),
+    ("a shutdown forgets the tasks that are left", TASKS, "(self.live.clone_values(), if", "(Vec::new(), if"),
     ("a list says that it is empty before the shutdown", TASKS,
-     "(Some(handle), self.is_closing && self.live.first_key().is_none())",
-     "(Some(handle), self.live.first_key().is_none())"),
+     "let is_last = self.is_closing && self.live", "let is_last = self.live"),
     ("a list says twice that it is empty", TASKS,
-     "None => (None, false),", "None => (None, self.is_closing && self.live.first_key().is_none()),"),
+     "None => (None, None),", "None => (None, if self.is_closing { Some(Emptied(())) } else { None }),"),
     ("a runtime has no worker", EXECUTOR,
-     "        workers.push(Worker::new());\n        while", "        while"),
+     "        workers.push(worker);\n        turns.push(turn);\n        while",
+     "        let _worker = worker;\n        turns.push(turn);\n        while"),
     ("an event is lost between a try and a wait", SIDE, "if self.is_ready {", "if false {"),
     ("an event isn't recorded", SIDE, "self.is_ready = true;", ""),
     ("a timer that is due is left out", TIMERS, "key_of(now, u64::MAX)", "key_of(now, 0)"),
@@ -119,7 +138,7 @@ MADE_UP = "\nfn made_up<T>() -> Content<T> {\n    loop {}\n}\n"
 CRATES = {"core": "async_core", "runtime": "rattle_async"}
 
 
-def refusal(root, work, mutation):
+def refusal(root, work, states, mutation):
     """The first error that the broken code gives, or none if it passes."""
     name, file, old, new = mutation
     package = file.split("/")[0]
@@ -130,6 +149,7 @@ def refusal(root, work, mutation):
     for entry in runfiles.iterdir():
         if entry.name not in ("_main", "MANIFEST"):
             (copy / entry.name).symlink_to(entry)
+    shutil.copytree(states / package, copy / "state")
     path = copy / "_main" / file
     source = path.read_text()
     if source.count(old) != 1:
@@ -155,12 +175,16 @@ def main():
     root = pathlib.Path(__file__).resolve().parent.parent
     word = sys.argv[1] if len(sys.argv) > 1 else ""
     chosen = [mutation for mutation in MUTATIONS if word in mutation[0]]
-    for package, crate in CRATES.items():
-        subprocess.run(["bazel", "run", "--ui_event_filters=-info", "--noshow_progress", f"//{package}:{crate}.dev"],
-                       cwd=root, check=True, stdout=subprocess.DEVNULL)
     missed = 0
-    with tempfile.TemporaryDirectory() as work, concurrent.futures.ThreadPoolExecutor(3) as pool:
-        for mutation, error in zip(chosen, pool.map(lambda it: refusal(root, work, it), chosen)):
+    with (tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as states,
+          concurrent.futures.ThreadPoolExecutor(4) as pool):
+        # Each broken version starts from the state of the right one, so just what changed is checked again.
+        states = pathlib.Path(states)
+        for package, crate in CRATES.items():
+            subprocess.run(["bazel", "run", "--ui_event_filters=-info", "--noshow_progress", f"//{package}:{crate}.dev"],
+                           cwd=root, check=True, stdout=subprocess.DEVNULL,
+                           env={**os.environ, "RATTLE_DEV_STATE": str(states / package)})
+        for mutation, error in zip(chosen, pool.map(lambda it: refusal(root, work, states, it), chosen)):
             if error is None or error.startswith("BAD"):
                 missed += 1
                 print(f"MISSED   {mutation[0]}: {error or 'the broken code passes'}")
