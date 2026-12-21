@@ -14,7 +14,7 @@ use async_core::state::Finished;
 use async_core::tasks::{Emptied, Open, Tasks};
 use std::hint;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, Thread};
 use std::vec::Vec;
 
@@ -32,6 +32,8 @@ struct Worker {
     shelf: Lock<Shelf<Job, Thread>>,
     /// How many jobs there were in the queue a moment ago.
     count: AtomicUsize,
+    /// It was woken to search, and `searching` has counted it.
+    is_called: AtomicBool,
     /// The tasks that were started here.
     tasks: Lock<Tasks<Arc<Task>>>,
 }
@@ -68,7 +70,7 @@ impl Worker {
     #[never_panics]
     fn new() -> (Worker, Turn) {
         let (shelf, turn) = Shelf::new();
-        (Worker { shelf: Lock::new(shelf), count: AtomicUsize::new(0), tasks: Lock::new(Tasks::new()) }, turn)
+        (Worker { shelf: Lock::new(shelf), count: AtomicUsize::new(0), is_called: AtomicBool::new(false), tasks: Lock::new(Tasks::new()) }, turn)
     }
 
     /// Also says whether other jobs wait there.
@@ -195,7 +197,14 @@ impl Shared {
         }
         let index = sleepers.trailing_zeros() as usize;
         if self.sleepers.fetch_and(!bit(index), Ordering::Relaxed) & bit(index) != 0 {
-            ring(self.worker(index).shelf.with(Shelf::take_bell));
+            let sleeper = self.worker(index);
+            let bell = sleeper.shelf.with(Shelf::take_bell);
+            if bell.is_some() {
+                // It counts as searching from now on, or else every push would wake one more until it is awake.
+                sleeper.is_called.store(true, Ordering::Relaxed);
+                self.searching.fetch_add(1, Ordering::Relaxed);
+            }
+            ring(bell);
         }
     }
 
@@ -285,7 +294,9 @@ impl Shared {
     #[never_panics]
     fn search(&self, me: usize, search: Search) -> Result<Held<Job>, Turn> {
         let mine = self.worker(me);
-        self.searching.fetch_add(1, Ordering::Relaxed);
+        if !mine.is_called.swap(false, Ordering::Relaxed) {
+            self.searching.fetch_add(1, Ordering::Relaxed);
+        }
         let haul = self.look_around(me, search, self.workers.len());
         let is_last = self.searching.fetch_sub(1, Ordering::Relaxed) == 1;
         // Nobody was woken for a job that came during the search. So the last one to end it looks once more.
@@ -336,7 +347,12 @@ impl Shared {
         let mut turn = turn;
         loop {
             let held = match mine.next(turn, looks) {
-                Next::Run(held) => held,
+                Next::Run(held) => {
+                    if mine.is_called.load(Ordering::Relaxed) && mine.is_called.swap(false, Ordering::Relaxed) {
+                        self.searching.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    held
+                }
                 Next::Search(search) => match self.search(me, search) {
                     Ok(held) => held,
                     Err(again) => {
