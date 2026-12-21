@@ -83,8 +83,8 @@ impl Job {
             }
         }
         drop(work);
-        task.state.with(move |state| requires { IsToken running state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.finish(token) });
-        let _handle = shared.remove(&task);
+        let finished = task.state.with(move |state| requires { IsToken running state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.finish(token) });
+        let _handle = shared.remove(&task, finished);
         None
     }
 }

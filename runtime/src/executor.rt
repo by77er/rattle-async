@@ -10,7 +10,8 @@ use crate::reactor::Reactor;
 use crate::task::{Boxed, Job, Task, Woken};
 use async_core::place;
 use async_core::shelf::{Asleep, Haul, Held, Next, Owed, Rest, Search, Shelf, Tired, Turn};
-use async_core::tasks::Tasks;
+use async_core::state::Finished;
+use async_core::tasks::{Emptied, Open, Tasks};
 use std::hint;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -38,8 +39,8 @@ struct Worker {
 #[derive(Drop)]
 pub(crate) struct Shared {
     workers: Vec<Worker>,
-    /// How many lists of tasks may still get one, or have one.
-    open: AtomicUsize,
+    /// The lists of tasks that may still get one, or have one.
+    open: Lock<Open>,
     runtime: u64,
     /// A bit for each worker that may be asleep.
     sleepers: AtomicU64,
@@ -135,7 +136,7 @@ impl Shared {
             turns.push(turn);
         }
         let shared = Shared {
-            open: AtomicUsize::new(workers.len()),
+            open: Lock::new(Open::new(workers.len())),
             workers,
             runtime: NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed),
             sleepers: AtomicU64::new(0),
@@ -236,23 +237,24 @@ impl Shared {
     /// Gives what the list held, since its drop may drop a future.
     #[partial]
     #[never_panics]
-    pub(crate) fn remove(&self, task: &Task) -> Option<Arc<Task>> {
+    pub(crate) fn remove(&self, task: &Task, finished: Finished) -> Option<Arc<Task>> {
         let id = task.id;
-        let (handle, is_last) = self.worker(task.home).tasks.with(move |tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.remove(id) });
-        if is_last {
-            self.close_one();
+        let (handle, emptied) = self.worker(task.home).tasks.with(move |tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.remove(id, finished) });
+        if let Some(emptied) = emptied {
+            self.close_one(emptied);
         }
         handle
     }
 
-    /// One more list is closed and empty. Each says so once, and after the last one every worker can stop.
+    /// One more list is closed and empty. After the last one, every worker can stop.
     #[partial]
     #[never_panics]
-    fn close_one(&self) {
-        if self.open.fetch_sub(1, Ordering::AcqRel) == 1 {
+    fn close_one(&self, emptied: Emptied) {
+        if let Some(over) = self.open.with(move |open| total_if { ⊤ } panics_only_if { ⊥ } { open.count(emptied) }) {
             for worker in &self.workers {
-                ring(worker.shelf.with(Shelf::stop));
+                ring(worker.shelf.with(|shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.stop(&over) }));
             }
+            over.told();
         }
     }
 
@@ -370,12 +372,12 @@ impl Shared {
     pub(crate) fn close(&self) -> Vec<Vec<Arc<Task>>> {
         let mut all = Vec::new();
         for worker in &self.workers {
-            let (tasks, is_empty) = worker.tasks.with(Tasks::close);
+            let (tasks, emptied) = worker.tasks.with(Tasks::close);
             for task in &tasks {
                 self.cancel(task);
             }
-            if is_empty {
-                self.close_one();
+            if let Some(emptied) = emptied {
+                self.close_one(emptied);
             }
             all.push(tasks);
         }

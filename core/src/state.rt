@@ -29,6 +29,16 @@ pub enum Phase<P> {
     Done,
 }
 
+/// A task's future is gone, and so is the only right to queue the task. It has no `Drop`, so the task has to leave its
+/// list, and nothing else makes one.
+pub struct Finished(());
+
+impl Finished {
+    pub(crate) fn spend(self) {
+        let Finished(()) = self;
+    }
+}
+
 #[derive(Drop)]
 pub struct State<P> {
     phase: Phase<P>,
@@ -134,7 +144,7 @@ impl<P> State<P> {
     }
 
     /// The future is gone, so nothing will ever poll this task again.
-    pub fn finish(&mut self, token: Half)
+    pub fn finish(&mut self, token: Half) -> Finished
         requires { IsToken running self.old.mine token }
         ensures step { Moves finished self.old self.new }
         ensures name { self.new.mine.name ≡ self.old.mine.name }
@@ -142,6 +152,7 @@ impl<P> State<P> {
         let mut token = token;
         token.advance(&mut self.mine);
         put_over(&mut self.phase, Phase::Done);
+        Finished(())
     }
 }
 

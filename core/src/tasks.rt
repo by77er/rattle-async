@@ -1,12 +1,60 @@
 //! The list of tasks that aren't done. Each worker has one, for the tasks that were started there.
+//!
+//! The workers may stop only when all is `Over`, and this file makes that of one `Emptied` from each list. A list gives
+//! its `Emptied` once, when it refuses new tasks and has none. A task leaves its list only for a `Finished`, and then
+//! there is no right left to queue it. None of the three has a `Drop`, so a shutdown can't get stuck on a lost one.
 
 ghost { from Rattle.async_core.specs.Pools use HoldsNoneFrom };
 ghost { from Rattle.async_core.specs.TasksHistory use Moves, admitted, closed, refused, removed };
 ghost { from Rattle.async_core.specs.Tables use HasClones, HasNone, held };
 
+use crate::state::Finished;
 use crate::table::Table;
 use std::cell::HasKey;
 use std::vec::Vec;
+
+/// A list refuses new tasks, and has none.
+pub struct Emptied(());
+
+/// Every list is closed and empty.
+pub struct Over(());
+
+impl Over {
+    /// Every worker has been told.
+    pub fn told(self) {
+        let Over(()) = self;
+    }
+}
+
+/// How many lists haven't given their `Emptied` yet.
+#[derive(Drop)]
+pub struct Open {
+    left: usize,
+}
+
+impl HasKey for Open {
+    ghost Key = { ⊤ };
+    ghost key = { λ _. tt };
+}
+
+impl Open {
+    pub fn new(lists: usize) -> Open
+        ensures { result.left ≡ lists }
+    {
+        Open { left: lists }
+    }
+
+    /// It is all over just when this was the last list.
+    pub fn count(&mut self, emptied: Emptied) -> Option<Over>
+        ensures step { self.new.left ≡ self.old.left - 1 }
+        ensures last { elim result [ | Some _ ↦ self.old.left ≡ 1 | None ↦ self.old.left ≡ 1 → ⊥ ] }
+    {
+        let Emptied(()) = emptied;
+        let is_last = self.left == 1;
+        self.left = self.left.saturating_sub(1);
+        if is_last { Some(Over(())) } else { None }
+    }
+}
 
 /// `H` is a way to cancel a task.
 #[derive(Drop)]
@@ -62,20 +110,24 @@ impl<H> Tasks<H> {
         }
     }
 
-    /// Takes a task that is done from the list. Also says whether it was the last one, and none will come.
-    pub fn remove(&mut self, id: u64) -> (Option<H>, bool)
+    /// Takes a task that is done from the list. If it was the last one and none will come, this is the time to say so.
+    pub fn remove(&mut self, id: u64, finished: Finished) -> (Option<H>, Option<Emptied>)
         ensures gives { result.0 ≡ held id self.old.live }
         ensures step { Moves (removed id) self.old self.new }
         ensures last {
             elim result.1 [
-                | true ↦ (self.old.is_closing ≡ true) × HasNone self.new.live × (HasNone self.old.live → ⊥)
-                | false ↦ self.old.is_closing ≡ true → HasNone self.new.live → HasNone self.old.live
+                | Some _ ↦ (self.old.is_closing ≡ true) × HasNone self.new.live × (HasNone self.old.live → ⊥)
+                | None ↦ self.old.is_closing ≡ true → HasNone self.new.live → HasNone self.old.live
             ]
         }
     {
+        finished.spend();
         match self.live.remove(id as u128) {
-            Some(handle) => (Some(handle), self.is_closing && self.live.first_key().is_none()),
-            None => (None, false),
+            Some(handle) => {
+                let is_last = self.is_closing && self.live.first_key().is_none();
+                (Some(handle), if is_last { Some(Emptied(())) } else { None })
+            }
+            None => (None, None),
         }
     }
 
@@ -85,16 +137,22 @@ impl<H> Tasks<H> {
         self.live.first_key().is_some()
     }
 
-    /// From now on, the list refuses new tasks. The caller has to cancel these, which are all that aren't done. Also
-    /// says whether there are none.
-    pub fn close(&mut self) -> (Vec<H>, bool)
+    /// From now on, the list refuses new tasks. The caller has to cancel these, which are all that aren't done. A
+    /// second call gives no `Emptied`.
+    pub fn close(&mut self) -> (Vec<H>, Option<Emptied>)
     where
         H: Clone,
         ensures step { Moves closed self.old self.new }
         ensures all { HasClones H-Clone.is_clone self.old.live result.0 }
-        ensures none { result.1 ≡ true ↔ HasNone self.old.live }
+        ensures none {
+            elim result.1 [
+                | Some _ ↦ (self.old.is_closing ≡ false) × HasNone self.old.live
+                | None ↦ self.old.is_closing ≡ false → HasNone self.old.live → ⊥
+            ]
+        }
     {
+        let is_empty = !self.is_closing && self.live.first_key().is_none();
         self.is_closing = true;
-        (self.live.clone_values(), self.live.first_key().is_none())
+        (self.live.clone_values(), if is_empty { Some(Emptied(())) } else { None })
     }
 }
