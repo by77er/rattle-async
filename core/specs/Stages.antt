@@ -1,0 +1,65 @@
+-- What a task is doing, and how that changes.
+from Rattle.async_core.types use state-Phase as Phase, Done, Idle, Notified, Running, Scheduled
+from Rattle.core.specs.Threads.Algebra.Halves use count
+from Rattle.core.specs.Threads.Algebra.Parts use Owned
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ◌≡◌
+
+pub data Stage : Type 0 where
+  idle : Stage
+  scheduled : Stage
+  running : Stage
+  notified : Stage
+  done : Stage
+
+abbrev pub stage_of : {P : Type 0} → Phase P → Stage
+stage_of (Idle _ _) = idle
+stage_of Scheduled = scheduled
+stage_of Running = running
+stage_of Notified = notified
+stage_of Done = done
+
+-- A wake during a poll is remembered. Only a task that is done, or is going to be polled anyway, ignores one.
+abbrev pub wake : Stage → Stage
+wake idle = scheduled
+wake scheduled = scheduled
+wake running = notified
+wake notified = notified
+wake done = done
+
+-- The number that both halves have. A token at 1 is in the queue, and one at 2 is with a thread that polls.
+abbrev pub code : Stage → ℕ
+code idle = 0
+code scheduled = 1
+code running = 2
+code notified = 2
+code done = 3
+
+abbrev pub IsToken : Stage → (mine token : Owned) → Type 0
+IsToken stage mine token = (token.name ≡ mine.name) × (count token ≡ code stage)
+
+abbrev pub Agrees : {P : Type 0} → Phase P → Owned → Type 0
+Agrees (Idle _ token) mine = (count mine ≡ 0) × IsToken idle mine token
+Agrees Scheduled mine = count mine ≡ 1
+Agrees Running mine = count mine ≡ 2
+Agrees Notified mine = count mine ≡ 2
+Agrees Done mine = count mine ≡ 3
+
+abbrev pub GivesIfIdle : {P : Type 0} → Phase P → Owned → Option (P × Owned) → Type 0
+GivesIfIdle (Idle future _) mine (Some given) = (given.0 ≡ future) × IsToken scheduled mine given.1
+GivesIfIdle (Idle _ _) _ None = ⊥
+GivesIfIdle _ _ given = given ≡ None
+
+abbrev pub settle : Stage → Stage
+settle running = idle
+settle notified = scheduled
+settle other = other
+
+abbrev pub IsPolling : {P : Type 0} → Phase P → Type 0
+IsPolling Running = Unit {0}
+IsPolling Notified = Unit {0}
+IsPolling _ = ⊥
+
+abbrev pub Settles : {P : Type 0} → (old : Phase P) → P → (new : Phase P) → Owned → Option (P × Owned) → Type 0
+Settles Notified future _ mine (Some given) = (given.0 ≡ future) × IsToken scheduled mine given.1
+Settles Running future (Idle kept _) _ None = kept ≡ future
+Settles _ _ _ _ _ = ⊥

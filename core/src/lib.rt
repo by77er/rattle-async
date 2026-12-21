@@ -1,0 +1,6 @@
+//! The part of the runtime that makes no system call.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod state;

@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+use Rattle.async_core.crate.given as given
+from Rattle.async_core.crate.given use state-State-is_parametric-goal
+
+abbrev pub state-rewind_to_idle {𝓁} : given.state-rewind_to_idle-given {𝓁}
+state-rewind_to_idle = record { update-ghosts = record { change = λ _. 0 } }
+
+abbrev pub state-rewind_to_scheduled {𝓁} : given.state-rewind_to_scheduled-given {𝓁}
+state-rewind_to_scheduled = record { update-ghosts = record { change = λ _. 1 } }
+
+abbrev pub state-compare {𝓁} : given.state-compare-given {𝓁}
+state-compare = record { update-ghosts = record { change = λ count. count } }
+
+pub state-State-is_parametric {𝓁} : state-State-is_parametric-goal {𝓁}
+state-State-is_parametric = grind

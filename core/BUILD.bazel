@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The parts of the runtime that make no system call: tasks, and the queue of those that are ready.
+rattle_library(
+    name = "async_core",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
