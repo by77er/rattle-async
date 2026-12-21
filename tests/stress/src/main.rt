@@ -2,6 +2,8 @@
 
 #![targets("x86_64-linux")]
 
+use std::alloc::{AllocError, Allocator, Heap};
+use std::sync::atomic::AtomicI64;
 use rattle_async::net::TcpStream;
 use rattle_async::time::timeout;
 use rattle_async::{Handle, Runtime};
@@ -18,6 +20,113 @@ use std::thread;
 use std::time::{Duration, Instant};
 use std::vec;
 use std::vec::Vec;
+
+/// Size classes of 16 bytes, and one for all larger blocks.
+const CLASSES: usize = 65;
+
+/// Counts what is live, and passes each call on to the usual heap. Only this test has it.
+struct Counting {
+    blocks: AtomicI64,
+    bytes: AtomicI64,
+    by_size: [AtomicI64; CLASSES],
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting { blocks: AtomicI64::new(0), bytes: AtomicI64::new(0), by_size: [const { AtomicI64::new(0) }; CLASSES] };
+
+fn class(size: usize) -> usize {
+    let class = size.div_ceil(16);
+    if class < CLASSES - 1 { class } else { CLASSES - 1 }
+}
+
+impl Counting {
+    fn add(&self, size: usize, by: i64) {
+        self.blocks.fetch_add(by, Ordering::Relaxed);
+        self.bytes.fetch_add(by * size as i64, Ordering::Relaxed);
+        self.by_size[class(size)].fetch_add(by, Ordering::Relaxed);
+    }
+}
+
+unsafe impl Allocator for Counting {
+    ghost heap = { Heap-Allocator.heap };
+    ghost Extra = { Heap-Allocator.Extra };
+
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let answer = Heap.allocate(size, align);
+        if answer.is_ok() {
+            self.add(size, 1);
+        }
+        answer
+    }
+
+    unsafe fn deallocate(&self, p: *mut u8, size: usize, align: usize) {
+        self.add(size, -1);
+        unsafe { Heap.deallocate(p, size, align) }
+    }
+
+    fn allocate_zeroed(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let answer = Heap.allocate_zeroed(size, align);
+        if answer.is_ok() {
+            self.add(size, 1);
+        }
+        answer
+    }
+
+    unsafe fn reallocate(&self, p: *mut u8, size: usize, new_size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let answer = unsafe { Heap.reallocate(p, size, new_size, align) };
+        if answer.is_ok() {
+            self.add(size, -1);
+            self.add(new_size, 1);
+        }
+        answer
+    }
+}
+
+/// What is live, and how many blocks of each size class.
+#[derive(Clone, Copy)]
+struct Live {
+    blocks: i64,
+    bytes: i64,
+    by_size: [i64; CLASSES],
+}
+
+fn live() -> Live {
+    let mut by_size = [0; CLASSES];
+    for class in 0..CLASSES {
+        by_size[class] = COUNTING.by_size[class].load(Ordering::Relaxed);
+    }
+    Live { blocks: COUNTING.blocks.load(Ordering::Relaxed), bytes: COUNTING.bytes.load(Ordering::Relaxed), by_size }
+}
+
+/// What the process holds from Linux, in kB.
+#[partial]
+#[unconfined]
+fn resident() -> u64 {
+    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest.trim().trim_end_matches(" kB").trim().parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
+/// The size classes whose count differs from the one at the start.
+#[partial]
+#[unconfined]
+fn changes(now: &Live, start: &Live) -> String {
+    let mut text = String::new();
+    for class in 0..CLASSES {
+        let more = now.by_size[class] - start.by_size[class];
+        if more != 0 {
+            let size = if class == CLASSES - 1 { String::from(">1024") } else { format!("{}", class * 16) };
+            text.push_str(&format!(" {size}:{more:+}"));
+        }
+    }
+    text
+}
 
 #[partial]
 #[unconfined]
@@ -541,6 +650,21 @@ fn connections() {
     check("tasks connect by IPv6, and hear of a refusal", connects_to(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))));
 }
 
+/// The task's future holds an `Arc` that points to itself, so neither is ever freed.
+#[partial]
+#[unconfined]
+fn leak_a_task() {
+    let runtime = start(2);
+    let cycle: Arc<Mutex<Option<Arc<Mutex<Option<Box<[u8; 500]>>>>>>> = Arc::new(Mutex::new(None));
+    let inner = Arc::new(Mutex::new(Some(Box::new([0u8; 500]))));
+    let _ = runtime.run(async move {
+        let again = cycle.clone();
+        *cycle.lock() = Some(inner);
+        let _ = again;
+        std::mem::forget(cycle);
+    });
+}
+
 /// Its arguments are the number of threads for every test, and for how many minutes to repeat them in this one process.
 #[partial]
 #[unconfined]
@@ -549,8 +673,20 @@ fn main() {
         Some(text) => text.parse::<u64>().unwrap_or(0),
         None => 0,
     };
+    // The counter sees the program's allocations.
+    let before = live();
+    let probe = Box::new([0u8; 100]);
+    let during = live();
+    drop(probe);
+    check("the counter sees a block of 100 bytes come and go",
+        during.blocks == before.blocks + 1 && during.bytes == before.bytes + 100 && live().blocks == before.blocks);
+    // With a third argument `leak`, each round loses a task on purpose, and the last check has to fail.
+    let leaks = env::args().nth(3).as_deref() == Some("leak");
     let start = Instant::now();
     let mut rounds = 0u64;
+    // After the first round, the threads and statics of the library have what they keep for good.
+    let mut first: Option<Live> = None;
+    let mut growing = 0u64;
     loop {
         many_tasks();
         cancellation();
@@ -560,10 +696,29 @@ fn main() {
         leftovers();
         always_busy();
         connections();
+        if leaks {
+            leak_a_task();
+        }
         rounds = rounds.wrapping_add(1);
-        if start.elapsed().as_secs() / 60 >= minutes {
+        let now = live();
+        match first {
+            None => first = Some(now),
+            Some(first) => {
+                if now.blocks != first.blocks {
+                    growing += 1;
+                }
+                if rounds % 10 == 0 || now.blocks != first.blocks {
+                    println!("round {rounds}: {} blocks and {} bytes live, {:+} blocks since round 1, {} kB resident;{}",
+                        now.blocks, now.bytes, now.blocks - first.blocks, resident(), changes(&now, &first));
+                }
+            }
+        }
+        if rounds >= 3 && start.elapsed().as_secs() / 60 >= minutes {
             break;
         }
     }
+    let now = live();
+    println!("live at the end: {} blocks, {} bytes; {} kB resident", now.blocks, now.bytes, resident());
+    check("after each round as much is live as after the first", growing == 0);
     println!("all is well, {rounds} times");
 }
