@@ -1,5 +1,6 @@
 pub mod PoolHistory
 pub mod Pools
+pub mod ReactorHistory
 pub mod Sources
 pub mod Stages
 pub mod Tables

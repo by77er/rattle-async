@@ -7,7 +7,7 @@
 
 ghost { from Rattle.async_core.types use Done };
 ghost { from Rattle.async_core.specs.Stages use Agrees, GivesIfIdle, IsToken, Settles, idle, running, scheduled, stage_of };
-ghost { from Rattle.async_core.specs.TaskHistory use Moves, began, canceled, finished, settled, woken };
+ghost { from Rattle.async_core.specs.TaskHistory use Moves, began, canceled, dropped, finished, settled, woken };
 ghost { from Rattle.core.specs.Threads.Algebra.Halves use Updates };
 
 use std::algebra::Half;
@@ -25,7 +25,7 @@ pub enum Phase<P> {
     Running,
     /// A thread polls it, and it has been woken since that poll began.
     Notified,
-    /// Its future is gone.
+    /// Its future is gone, or a thread is dropping it.
     Done,
 }
 
@@ -95,17 +95,27 @@ impl<P> State<P> {
         self.wake()
     }
 
-    /// Begins a poll, unless the task is canceled. The caller then has to drop the future, and finish.
-    pub fn begin(&mut self, token: &mut Half) -> bool
-        requires { IsToken scheduled self.old.mine token.old }
-        ensures step { Moves began self.old self.new }
-        ensures token { IsToken running self.new.mine token.new }
+    /// Begins a poll, and gives the token back. If the task is canceled, that was its end: there is no token any more,
+    /// and the caller has to drop the future.
+    pub fn begin(&mut self, token: Half) -> Option<Half>
+        requires { IsToken scheduled self.old.mine token }
+        ensures step {
+            elim result [
+                | Some given ↦ Moves began self.old self.new × IsToken running self.new.mine given
+                | None ↦ Moves dropped self.old self.new
+            ]
+        }
         ensures name { self.new.mine.name ≡ self.old.mine.name }
-        ensures canceled { result ≡ self.old.is_canceled }
     {
+        let mut token = token;
         token.advance(&mut self.mine);
+        if self.is_canceled {
+            token.advance(&mut self.mine);
+            put_over(&mut self.phase, Phase::Done);
+            return None;
+        }
         put_over(&mut self.phase, Phase::Running);
-        self.is_canceled
+        Some(token)
     }
 
     /// Ends a poll that was pending. If the task was woken meanwhile, the caller gets it back and has to queue it.

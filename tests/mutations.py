@@ -37,10 +37,22 @@ MUTATIONS = [
      "put_over(&mut self.phase, Phase::Running);", "put_over(&mut self.phase, Phase::Scheduled);"),
     ("a cancel isn't recorded", STATE, "self.is_canceled = true;", ""),
     ("a poll doesn't see the cancel", STATE,
-     "put_over(&mut self.phase, Phase::Running);\n        self.is_canceled",
-     "put_over(&mut self.phase, Phase::Running);\n        false"),
+     "if self.is_canceled {", "if false {"),
+    ("a canceled task is polled once more", TASK,
+     "        } else {\n            drop(future);",
+     "        } else {\n            let (_state, other) = State::<Boxed>::new();\n"
+     "            let mut context = Context::from_waker(Waker::noop());\n"
+     "            let _last = poll(&task, &other, &mut future, &mut context);\n"
+     "            drop(future);"),
+    ("a task that was canceled isn't done", STATE,
+     "            put_over(&mut self.phase, Phase::Done);\n            return None;",
+     "            put_over(&mut self.phase, Phase::Running);\n            return None;"),
+    ("a new socket gets the number of an old one", SOURCES, "self.next_id = id + 1;", "self.next_id = id;"),
+    ("a waker comes back after an event", SIDE, "        self.is_ready = true;\n        self.waiter.take()",
+     "        self.is_ready = true;\n        None"),
     ("a task that is done may be polled again", STATE,
-     "put_over(&mut self.phase, Phase::Done);", "put_over(&mut self.phase, Phase::Scheduled);"),
+     "        token.advance(&mut self.mine);\n        put_over(&mut self.phase, Phase::Done);",
+     "        token.advance(&mut self.mine);\n        put_over(&mut self.phase, Phase::Scheduled);"),
     ("the last job that was woken goes first", POOL,
      "        self.jobs.push_back(job);\n    }", "        self.jobs.push_front(job);\n    }"),
     ("the newest job is taken first", POOL, "self.jobs.pop_front()", "self.jobs.pop_back()"),
@@ -84,7 +96,7 @@ MUTATIONS = [
      "        let _token = token;\n"
      "        Job { task: Arc::new(Task { state: Lock::new(state), id }), future, token: other }"),
     ("a task is polled after it finished", TASK,
-     "        task.state.with(move |state| requires { IsToken running state.old.mine token }"
+     "            task.state.with(move |state| requires { IsToken running state.old.mine token }"
      " total_if { ⊤ } panics_only_if { ⊥ } { state.finish(token) });",
      "        task.state.with(move |state| requires { IsToken running state.old.mine token }"
      " total_if { ⊤ } panics_only_if { ⊥ } { state.finish(token) });\n"
@@ -141,7 +153,7 @@ def main():
         subprocess.run(["bazel", "run", "--ui_event_filters=-info", "--noshow_progress", f"//{package}:{crate}.dev"],
                        cwd=root, check=True, stdout=subprocess.DEVNULL)
     missed = 0
-    with tempfile.TemporaryDirectory() as work, concurrent.futures.ThreadPoolExecutor(3) as pool:
+    with tempfile.TemporaryDirectory() as work, concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", "3"))) as pool:
         for mutation, error in zip(chosen, pool.map(lambda it: refusal(root, work, it), chosen)):
             if error is None or error.startswith("BAD"):
                 missed += 1

@@ -28,11 +28,13 @@ async fn serve(handle: Handle) -> io::Result<()> {
 | 2. At most one thread polls a task, and none after its end | **Proved** | `PollsAreApart`, `EndIsFinal`, and ownership of the future | – |
 | 2. A joiner gets exactly its task's result, once | **Proved** | `IsResultOf` in `runtime/src/join.rt` | – |
 | 3. The queue never loses, repeats or invents a task | **Proved** | `QueueIsExact` | – |
-| 4. A cancel sticks, and no poll begins after it | **Proved** | `CancelSticks` | – |
-| 4. Forgetting a timer or a socket removes just that entry | **Proved** | `core/src/timers.rt`, `core/src/sources.rt` | – |
-| 4. A canceled task's cleanup runs once and leaves nothing | Pieces proved, whole tested | Above, and `tests/stress` | The code that joins the pieces (D) |
+| 4. No poll begins after a cancel | **Proved** | `NoPollAfterCancel` | – |
+| 4. A canceled task never waits: it is in the queue, about to be, or done | **Proved** | `CanceledNeverSleeps` | – |
+| 4. A task ends once, by its last poll or its cancel | **Proved** | `EndIsFinal` | – |
+| 4. What was forgotten stays gone from the reactor, whatever happens later | **Proved** | `ForgottenTimerStaysGone`, `ForgottenWaiterStaysGone`, `ClosedSocketStaysGone` | – |
+| 4. Dropping a future forgets what it waited for | Tested, and plain from the code | The `Drop`s in `time.rt` and `net.rt`, `tests/stress` | Rattle's rule for `Drop` (D) |
 | 5. A wake during or after a poll leads to another poll | **Proved** of the task | `NoWakeIsLost`, and `Woken` has no `Drop` | Promise 6 for the poll to happen |
-| 5. An event between a try and a wait isn't lost | **Proved** | `core/src/direction.rt` | That `epoll` reports it (A) |
+| 5. An event between a try and a wait isn't lost | **Proved** | `NoEventIsLost`, `core/src/direction.rt` | That `epoll` reports it (A) |
 | 6. A ready task is taken after those before it | **Proved** | `EachJobGetsItsTurn` | – |
 | 6. So every ready task is polled in the end | Argued from the above, tested | `SPEC.md`, `tests/stress` | Fair threads, and other polls return (B) |
 | 7. The runtime's own steps never panic | **Proved** | All of `core`; queueing, waking and canceling in `runtime` | – |
@@ -48,7 +50,7 @@ There are no axioms, no starred clauses and no skipped goals.
 
 ### Do the proofs say anything?
 
-`tests/mutations.py` breaks the code in 30 ways, one at a time, such as losing a wake, taking the newest job first, or waking a task under a lock. The compiler or a proof refuses each one.
+`tests/mutations.py` breaks the code in 34 ways, one at a time, such as losing a wake, taking the newest job first, or waking a task under a lock. The compiler or a proof refuses each one.
 
 ## Building
 

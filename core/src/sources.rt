@@ -1,8 +1,9 @@
 //! The sockets that the runtime watches, and who waits for each.
 
-ghost { from Rattle.async_core.specs.Sources use changed, cleared, fired, forgotten, side_of, waited, with_side };
+ghost { from Rattle.async_core.specs.ReactorHistory use Changes, awaited, full, opened, shut, sprang, tried, unawaited };
+ghost { from Rattle.async_core.specs.Sources use side_of, waited, with_side };
 ghost { from Rattle.async_core.specs.Pools use HoldsNoneFrom };
-ghost { from Rattle.async_core.specs.Tables use HasNone, Puts, held };
+ghost { from Rattle.async_core.specs.Tables use HasNone, held };
 ghost { from Rattle.async_core.types use Ready };
 
 use crate::direction::{Direction, Wait};
@@ -59,9 +60,8 @@ impl<W> Sources<W> {
     pub fn add(&mut self) -> Option<u64>
         ensures {
             elim result [
-                | None ↦ self.new ≡ self.old
-                | Some id ↦ (id < 2 ^ 64 - 1) × (held id self.old.all ≡ None)
-                    × ((other : ℕ) → (other ≡ id → ⊥) → held other self.new.all ≡ held other self.old.all)
+                | None ↦ Changes full self.old self.new
+                | Some id ↦ (id < 2 ^ 64 - 1) × (held id self.old.all ≡ None) × Changes (opened id) self.old self.new
             ]
         }
     {
@@ -77,7 +77,7 @@ impl<W> Sources<W> {
     }
 
     pub fn remove(&mut self, id: u64) -> Option<Source<W>>
-        ensures { (result ≡ held id self.old.all) × Puts id None self.old.all self.new.all }
+        ensures { (result ≡ held id self.old.all) × Changes (shut id) self.old self.new }
     {
         self.all.remove(id as u128)
     }
@@ -90,7 +90,7 @@ impl<W> Sources<W> {
 
     /// Say this before each try.
     pub fn clear(&mut self, id: u64, side: Side)
-        ensures { Puts id (changed (cleared side) (held id self.old.all)) self.old.all self.new.all }
+        ensures { Changes (tried id side) self.old self.new }
     {
         if let Some(source) = self.all.get_mut(id as u128) {
             source.side(side).clear();
@@ -98,13 +98,10 @@ impl<W> Sources<W> {
     }
 
     pub fn wait(&mut self, id: u64, side: Side, waker: W) -> Wait<W>
-        ensures {
-            elim (held id self.old.all) [
-                | None ↦ (result ≡ Ready waker) × (self.new ≡ self.old)
-                | Some source ↦ (result ≡ (waited side waker source).0)
-                    × Puts id (Some (waited side waker source).1) self.old.all self.new.all
-            ]
+        ensures gives {
+            result ≡ elim (held id self.old.all) [ Some it ↦ (waited side waker it).0 | None ↦ Ready waker ]
         }
+        ensures step { Changes (awaited id side waker) self.old self.new }
     {
         match self.all.get_mut(id as u128) {
             Some(source) => source.side(side).wait(waker),
@@ -114,14 +111,14 @@ impl<W> Sources<W> {
 
     pub fn fire(&mut self, id: u64, side: Side) -> Option<W>
         ensures gives { result ≡ elim (held id self.old.all) [ Some it ↦ (side_of side it).waiter | None ↦ None ] }
-        ensures puts { Puts id (changed (fired side) (held id self.old.all)) self.old.all self.new.all }
+        ensures step { Changes (sprang id side) self.old self.new }
     {
         self.all.get_mut(id as u128)?.side(side).fire()
     }
 
     pub fn forget(&mut self, id: u64, side: Side) -> Option<W>
         ensures gives { result ≡ elim (held id self.old.all) [ Some it ↦ (side_of side it).waiter | None ↦ None ] }
-        ensures puts { Puts id (changed (forgotten side) (held id self.old.all)) self.old.all self.new.all }
+        ensures step { Changes (unawaited id side) self.old self.new }
     {
         self.all.get_mut(id as u128)?.side(side).forget()
     }

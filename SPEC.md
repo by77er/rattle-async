@@ -12,7 +12,7 @@ This is the specification, first in plain words and then where Rattle's logic sa
   | scheduled | It is in the queue, or on its way there | Its one job |
   | running | A thread polls it | That thread |
   | notified | A thread polls it, and it was woken meanwhile | That thread |
-  | done | Its future is gone | Nobody |
+  | done | Its future is gone, or is being dropped | Nobody, or the thread that drops it |
 
 - A **job** is a task that is ready, with its future and a **token**. The token is half of a ghost number, and the other half stays with the task. There are only ever two halves, so there is only one token.
 - The **queue** is a list behind a lock. Threads take the oldest job.
@@ -34,14 +34,16 @@ All the decisions are in the crate `core`, which makes no system call, starts no
 
 **4. A cancel cleans up.** After a cancel no new poll begins. The next thread that gets the task drops its future, once. Dropping a future that waits for a socket or a time takes its waker out of the reactor, and dropping a socket takes the socket out.
 
-- `CancelSticks`: once a task is canceled, every later step sees that. `begin` returns it, and then `Job::run` drops the future.
-- `Puts key None` in the contracts of `Timers::forget`, `Sources::remove` and `Sources::forget`: the entry is gone, and all others are as they were.
+- `NoPollAfterCancel` holds of every history of a task. The one function that polls asks for the task's token, and a canceled task gives none: `begin` ends it in the same step.
+- `CanceledNeverSleeps`: a canceled task is in the queue, or the poll that ran at the time of the cancel puts it there, or it is done. So promise 6 is all that it takes until a thread drops its future. `EndIsFinal` says that this happens once.
+- [ReactorHistory.antt](core/specs/ReactorHistory.antt) has every step that the timers and the sockets can take. `ForgottenTimerStaysGone`, `ForgottenWaiterStaysGone` and `ClosedSocketStaysGone`: once a future or a socket is forgotten, nothing of it comes back, whatever the others do. The number of a closed socket is never given again.
+- That the `Drop`s of `Sleep`, `Ready` and the sockets call `forget` and `remove` is in their code, one line each, and no theorem says it. The logic can't: any safe code may leak a value and never drop it, so "an entry in the reactor has a living owner" isn't true of every program.
 - That a `Drop` runs at the end of an owner's life is Rattle's own rule. As in Rust, `mem::forget` or a cycle of `Arc`s can prevent it.
 - A cancel that comes during a poll takes effect when that poll returns. If that poll is the last, the task finishes as if there had been no cancel.
 
 **5. No wake is lost.** After a wake, the task is owed a poll until one begins, or it is done: `NoWakeIsLost`. A task that is owed one is scheduled, or it is notified, and then the thread that polls it gets it back when that poll ends. The type `Woken` has no `Drop`, so the compiler refuses code that gets such a job and doesn't queue it.
 
-For sockets the same is in the contracts of [Direction](core/src/direction.rt): if an event came after the last `clear`, `wait` refuses to store a waker, so the future tries again. If a waker is stored, the next event gives it back to be woken.
+For sockets the same is `NoEventIsLost`, and the contracts of [Direction](core/src/direction.rt): if an event came after the last `clear`, `wait` refuses to store a waker, so the future tries again. If a waker is stored, the next event gives it back to be woken.
 
 **6. Every ready task gets its turn.** A job with `n` others before it is taken as soon as threads have taken `n + 1` jobs, whatever else happens: `EachJobGetsItsTurn`. A thread waits only if the queue is empty, and stops only if the runtime is closing and no task is left. So each ready task is polled, if
 
@@ -81,7 +83,7 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 
 **D. That the pieces are put together right.** Each theorem is about the methods of one piece, by their contracts. That the pieces make the whole promise is an argument in words, for 4, 6 and 7:
 
-- that `Job::run` drops the future of a canceled task, and that `Runtime`'s `Drop` closes the pool, joins each thread and then stops the reactor, is plain from the code and tested, but no single theorem says it;
+- that dropping a future forgets its timers and sockets, and that `Runtime`'s `Drop` closes the pool, joins each thread and then stops the reactor, is plain from the code and tested, but no single theorem says it;
 - that a history of calls under one lock is a sequence is what a lock means, and the logic has no statement of it here.
 
 **E. Memory and threads.** Running out of memory, or failing to start a thread in `Runtime::new`, ends the process.
