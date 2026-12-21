@@ -35,6 +35,7 @@ async fn serve(handle: Handle) -> io::Result<()> {
 | 4. Dropping a future forgets what it waited for | Tested, and plain from the code | The `Drop`s in `time.rt` and `net.rt`, `tests/stress` | Rattle's rule for `Drop` (D) |
 | 5. A wake during or after a poll leads to another poll | **Proved** of the task | `NoWakeIsLost`, and `Woken` has no `Drop` | Promise 6 for the poll to happen |
 | 5. An event between a try and a wait isn't lost | **Proved** | `NoEventIsLost`, `core/src/direction.rt` | That `epoll` reports it (A) |
+| 5. Somebody always collects events and timers | By design, tested: one thread does only that, and never polls a task | `runtime/src/reactor.rt`, `tests/stress` | That Linux runs it (B) |
 | 6. No worker sleeps while its queue has a task | **Proved** | `none_waits` in `core/src/shelf.rt`, and `Owed` has no `Drop` | – |
 | 6. No worker sleeps without a last look, or ends early | **Proved** | `Turn`, `Tired` and `Asleep` have no `Drop` | – |
 | 6. Every ready task is polled in the end, whoever steals or sleeps | **Proved** of every history of the queues' real contracts | `EveryReadyTaskRuns` | Fair threads, and other polls return (B). That calls under locks are a history (D) |
@@ -42,7 +43,7 @@ async fn serve(handle: Handle) -> io::Result<()> {
 | 7. No work under a lock waits, panics or runs your code | **Proved** | `runtime/src/lock.rt` | – |
 | 7. So no deadlock among the runtime's locks | Follows from the line above, in words | `SPEC.md` | Fair threads (B) |
 | 7. After a shutdown begins, no task is added | **Proved** | `CloseIsFinal` | – |
-| 7. The workers are stopped only after every list is closed and empty, and then they are | **Proved** | `Finished`, `Emptied` and `Over` in `core/src/tasks.rt` have no `Drop` | – |
+| 7. The workers are told to stop only after every list is closed and empty, and then each is | **Proved** of each step | `Finished`, `Emptied` and `Over` in `core/src/tasks.rt` have no `Drop` | – |
 | 7. A worker stops once its queue is closed and stays empty | **Proved** of every history of the queues' real contracts | `EveryWorkerStops` | As for `EveryReadyTaskRuns` |
 | 7. A shutdown as a whole ends | Argued from the lines above, tested | `SPEC.md`, `tests/stress` | Running polls and drops return (B, D) |
 | `epoll` does what the reactor assumes | Tested against the kernel | `tests/kernel` | – |
@@ -74,16 +75,23 @@ local_path_override(module_name = "rattle_async", path = "rattle-async")
 
 and `@rattle_async//runtime:rattle_async` in a target's `deps`.
 
-## Speed
+## Speed against Tokio
 
-Measured by `bench` with four threads, on a desktop with other work running. It is there to show that nothing is badly slow, and hasn't been tuned.
+[bench](bench) does the same work on this runtime and, in [bench/tokio](bench/tokio/src/main.rs), on Tokio 1.54. Both have four worker threads. "Before" is the branch `main`, with one queue for all threads.
 
-| | |
-| --- | --- |
-| One wake and poll | 0.45 µs |
-| One task started, run and joined | 7.6 µs |
-| One 64-byte round trip over local TCP, one client | 52 µs |
-| The same, with 32 clients at once | 4.5 µs each, 220,000 a second |
+@@TABLE@@
+
+In both kinds of work one task starts all the jobs, so the other workers have to steal them. Even work is 64 jobs of 100 turns of 10 µs. Uneven work is jobs of 5 µs, of which one in a hundred takes 1 ms. The number is the time beyond a perfect split.
+
+`rattle-h2`, an HTTP/2 server, passes its own tests, h2spec and a fuzzer on this branch.
+
+## What Tokio has and this doesn't
+
+- **The reactor on the workers.** Here it has a thread of its own, so a single quiet connection waits for two threads to wake instead of one. Under load that doesn't matter.
+- **A slot for the task that was woken last**, which runs next. Messages between two tasks are faster with it.
+- **A limit on how much one task may do in one poll.** Here a future that is always ready keeps its worker. Other workers steal the tasks behind it.
+- **Threads for blocking work**, `spawn_local`, a runtime on the current thread, channels, `select!`, files, processes, signals, UDP and Unix sockets.
+- **Other systems than Linux on x86-64.**
 
 ## Licence
 
