@@ -18,6 +18,8 @@ async fn serve(handle: Handle) -> io::Result<()> {
 
 [examples/echo](examples/echo/src/main.rt) is the whole program.
 
+This is a research project. It is not official, not affiliated with Anthropic, and not meant for production.
+
 ## What is proved
 
 "Proved" means that the build fails without the proof. [SPEC.md](SPEC.md) says each property exactly, in words, and links to where the logic says it.
@@ -63,7 +65,7 @@ There are no axioms, no starred clauses and no skipped goals. The tests and the 
 
 ## Building
 
-It needs [Rattle](https://github.com/anthropics/rattle) with its compiler built at `build/rattle`, in `../ext/rattle/rattle`. For another place, add `--override_module=rattle=/path/to/rattle/rattle`.
+It needs [Rattle](https://github.com/anthropics/rattle) at commit [3237c1496](https://github.com/anthropics/rattle/commit/3237c1496), with its compiler built at `build/rattle`, in `../ext/rattle/rattle`. For another place, add `--override_module=rattle=/path/to/rattle/rattle`.
 
 ```sh
 bazel build //core:async_core //runtime:rattle_async //examples/echo:echo   # with every proof
@@ -75,20 +77,20 @@ To use it from another Bazel module:
 
 ```starlark
 bazel_dep(name = "rattle_async")
-local_path_override(module_name = "rattle_async", path = "rattle-async")
+git_override(module_name = "rattle_async", remote = "https://github.com/by77er/rattle-async.git", commit = "a91e79102e41bffc6fee86b86f174dd1dff606d7")  # or a newer commit of main
 ```
 
 and `@rattle_async//runtime:rattle_async` in a target's `deps`.
 
 ## Speed against Tokio
 
-[bench](bench) does the same work on this runtime and, in [bench/tokio](bench/tokio/src/main.rs), on Tokio 1.54. [bench/compare.py](bench/compare.py) runs both in turn. `main` is the runtime before this one, with one queue for all workers.
+[bench](bench) does the same work on this runtime and, in [bench/tokio](bench/tokio/src/main.rs), on Tokio 1.54. [bench/compare.py](bench/compare.py) runs both in turn. *single-queue* is the runtime before this one, with one queue for all workers, at the tag [`single-queue`](../../tree/single-queue).
 
 These are medians from a PC with 20 logical processors, while other programs used at most 4 % of it. [bench/RESULTS.md](bench/RESULTS.md) has the spread, 1 and 2 threads, and a second run.
 
 Four threads:
 
-| | rattle-async | Tokio | main |
+| | rattle-async | Tokio | single-queue |
 | --- | --- | --- | --- |
 | Start, run and join a task | 594 ns | 354 ns | 7,714 ns |
 | One task wakes itself and is polled | 65 ns | 113 ns | 432 ns |
@@ -103,7 +105,7 @@ Four threads:
 
 Twenty threads:
 
-| | rattle-async | Tokio | main |
+| | rattle-async | Tokio | single-queue |
 | --- | --- | --- | --- |
 | Start, run and join a task | 645 ns | 328 ns | 8,291 ns |
 | One task wakes itself and is polled | 65 ns | 125 ns | 1,021 ns |
@@ -118,7 +120,7 @@ Twenty threads:
 
 - **Level with Tokio**: a single connection, and sharing out work.
 - **Faster**: a task that wakes itself, and messages between two tasks, except on one thread.
-- **Slower**: starting a task, by 1.7 to 2 times on four and twenty threads, and many tasks that wake each other at once, by 1.5 to 1.9 times. With many connections it is 7 to 18 % slower, and on four threads also a little slower than `main` with 100 of them.
+- **Slower**: starting a task, by 1.7 to 2 times on four and twenty threads, and many tasks that wake each other at once, by 1.5 to 1.9 times. With many connections it is 7 to 18 % slower, and on four threads also a little slower than single-queue with 100 of them.
 
 ## What Tokio has and this doesn't
 

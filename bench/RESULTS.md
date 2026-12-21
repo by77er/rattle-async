@@ -1,6 +1,6 @@
 # Measurements
 
-21 December 2026, 12:15 to 12:21, on a PC with 20 logical processors, under WSL 2 on Windows 11. All other work had been stopped for this. Commit 042af72, Tokio 1.54, and `main` at 71ea209, which has one queue and a thread for the reactor.
+21 December 2026, 12:15 to 12:21, on a PC with 20 logical processors, under WSL 2 on Windows 11. All other work had been stopped for this. Commit 042af72, Tokio 1.54, and the old runtime, single-queue, at 71ea209 (tag `single-queue`), which has one queue and a thread for the reactor.
 
 Each cell is the median of the rounds, with the fastest and the slowest. The three programs take turns. The clients of the TCP tests are threads of the same program, so they need processors too. "Over the ideal" is against the time that the work would take if the threads shared it perfectly.
 
@@ -8,7 +8,7 @@ Each cell is the median of the rounds, with the fastest and the slowest. The thr
 
 11 rounds. Other programs used 0 to 4 % of the processor.
 
-| | rattle-async | Tokio | main |
+| | rattle-async | Tokio | single-queue |
 | --- | --- | --- | --- |
 | Start, run and join a task | 594 ns (560 ns to 621 ns) | 354 ns (345 ns to 383 ns) | 7,714 ns (7,308 ns to 8,162 ns) |
 | One task wakes itself and is polled | 65 ns (63 ns to 68 ns) | 113 ns (112 ns to 116 ns) | 432 ns (411 ns to 445 ns) |
@@ -25,7 +25,7 @@ Each cell is the median of the rounds, with the fastest and the slowest. The thr
 
 7 rounds. Other programs used 0 to 2 % of the processor.
 
-| | rattle-async | Tokio | main |
+| | rattle-async | Tokio | single-queue |
 | --- | --- | --- | --- |
 | Start, run and join a task | 471 ns (462 ns to 486 ns) | 284 ns (278 ns to 299 ns) | 536 ns (496 ns to 560 ns) |
 | One task wakes itself and is polled | 71 ns (67 ns to 74 ns) | 46 ns (46 ns to 48 ns) | 180 ns (175 ns to 191 ns) |
@@ -42,7 +42,7 @@ Each cell is the median of the rounds, with the fastest and the slowest. The thr
 
 7 rounds. Other programs used 0 to 2 % of the processor.
 
-| | rattle-async | Tokio | main |
+| | rattle-async | Tokio | single-queue |
 | --- | --- | --- | --- |
 | Start, run and join a task | 419 ns (403 ns to 441 ns) | 453 ns (443 ns to 461 ns) | 506 ns (497 ns to 531 ns) |
 | One task wakes itself and is polled | 63 ns (61 ns to 63 ns) | 96 ns (90 ns to 103 ns) | 250 ns (242 ns to 279 ns) |
@@ -59,7 +59,7 @@ Each cell is the median of the rounds, with the fastest and the slowest. The thr
 
 7 rounds. Other programs used 0 to 2 % of the processor.
 
-| | rattle-async | Tokio | main |
+| | rattle-async | Tokio | single-queue |
 | --- | --- | --- | --- |
 | Start, run and join a task | 645 ns (600 ns to 732 ns) | 328 ns (318 ns to 340 ns) | 8,291 ns (8,256 ns to 8,629 ns) |
 | One task wakes itself and is polled | 65 ns (62 ns to 68 ns) | 125 ns (117 ns to 129 ns) | 1,021 ns (950 ns to 1,063 ns) |
@@ -76,7 +76,7 @@ Each cell is the median of the rounds, with the fastest and the slowest. The thr
 
 11 rounds. Other programs used 0 to 3 % of the processor.
 
-| | rattle-async | Tokio | main |
+| | rattle-async | Tokio | single-queue |
 | --- | --- | --- | --- |
 | Start, run and join a task | 556 ns (523 ns to 596 ns) | 345 ns (340 ns to 394 ns) | 7,236 ns (6,679 ns to 7,737 ns) |
 | One task wakes itself and is polled | 63 ns (61 ns to 65 ns) | 110 ns (105 ns to 116 ns) | 422 ns (405 ns to 444 ns) |
