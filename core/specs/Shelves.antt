@@ -19,7 +19,7 @@ mod _ {J B : Type 0} where
 
   abbrev pub Looked : Next J → ℕ → (old new : Shelf J B) → Type 0
   Looked (Run held) others old new = Gave held.field-0 old new
-  Looked (Search search) others old new = (new ≡ old) × (old.jobs ≡ []) × (search.left ≡ others)
+  Looked (Search search) others old new = (new ≡ old) × (old.jobs ≡ []) × (old.is_over ≡ false) × (search.left ≡ others)
   Looked Stop others old new = (new ≡ old) × (old.jobs ≡ []) × (old.is_over ≡ true)
 
   abbrev pub Lost : J → List J → (old new : Shelf J B) → Type 0

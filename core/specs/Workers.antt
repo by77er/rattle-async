@@ -1,9 +1,12 @@
--- Every task that is ready runs in the end, whatever the thieves do and whoever sleeps.
+-- Every task that is ready runs in the end, whatever the thieves do and whoever sleeps. And every worker stops.
 --
 -- A world is every worker's queue, as `shelf.rt` has it, and what each worker is about to do. A step is one call of a
 -- method of `Shelf`, and what it does to the queue is that method's contract, from `Shelves.antt`. The queues' locks put
 -- the calls in some order. What a worker is about to do is what its `Turn`, `Held`, `Search`, `Stolen`, `Tired` or
 -- `Asleep` allows.
+--
+-- Every number is a worker here. One that the runtime doesn't have looks once, finds nothing and sleeps for good, with
+-- an empty queue that nobody uses.
 from Rattle.async_core.specs.Shelves use Called, Closed, Gave, Landed, LeftBell, Lost, NoneWaits, Pushed
 from Rattle.async_core.specs.Stealing use set
 from Rattle.async_core.types use shelf-Shelf as Shelf
@@ -67,7 +70,8 @@ mod _ {J B : Type 0} where
   abbrev pub Acts : ℕ → Act J → (old new : World J B) → Type 0
   Acts w (finds job) old new = From w looking (holding job) old.phase new.phase × On w (Gave job) old.shelf new.shelf
   Acts w (finds_none others) old new =
-      From w looking (searching others) old.phase new.phase × (new.shelf ≡ old.shelf) × ((old.shelf w).jobs ≡ [])
+      From w looking (searching others) old.phase new.phase × (new.shelf ≡ old.shelf)
+      × ((old.shelf w).jobs ≡ []) × ((old.shelf w).is_over ≡ false)
   Acts w ends old new =
       From w looking stopped old.phase new.phase × (new.shelf ≡ old.shelf)
       × ((old.shelf w).jobs ≡ []) × ((old.shelf w).is_over ≡ true)
@@ -121,3 +125,11 @@ mod _ {J B : Type 0} where
   EveryReadyTaskRuns = (worlds : ℕ → World J B) (steps : ℕ → Step J) → IsRun worlds steps
       → (n w : ℕ) (job : J) → steps n ≡ pushes w job
       → (k thread : ℕ) × (steps (n + k) ≡ acts thread (runs job))
+
+  -- Once the runtime has closed a worker's queue, and nothing comes to it any more, the worker stops, whatever it is
+  -- doing. Even if it slept, it sees that all is over.
+  abbrev pub EveryWorkerStops : Type 0
+  EveryWorkerStops = (worlds : ℕ → World J B) (steps : ℕ → Step J) → IsRun worlds steps
+      → (n w : ℕ) → ((worlds n).shelf w).is_over ≡ true
+      → ((k : ℕ) → ((worlds (n + k)).shelf w).jobs ≡ [])
+      → (k : ℕ) × ((worlds (n + k)).phase w ≡ stopped)

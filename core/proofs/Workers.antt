@@ -6,7 +6,7 @@ from Rattle.async_core.specs.Shelves use Called, Closed, Gave, Landed, LeftBell,
 use Rattle.async_core.specs.Stealing as model
 from Rattle.async_core.specs.Stealing use set
 from Rattle.async_core.specs.Workers use
-    Act, Acts, Can, EveryReadyTaskRuns, From, IsRun, Moves, On, Phase, Step, World, acts, asleep, calls, closes, ends,
+    Act, Acts, Can, EveryReadyTaskRuns, EveryWorkerStops, From, IsRun, Moves, On, Phase, Step, World, acts, asleep, calls, closes, ends,
     finds, finds_none, gives_up, holding, landing, lands, looking, misses, pushes, runs, searching, sleeps, stays, steals,
     stopped, tired, wakes
 from native.Bool use eqb
@@ -124,7 +124,7 @@ mod _ {J B : Type 0} where
       (λ k. grind (at_set jobs_of old.shelf new.shelf w it is k, jobs))
       (still hand old.phase new.phase w (holding job) phases (ap hand (sym was)))
       (λ k. grind (at_set searches old.phase new.phase w (holding job) phases k, jobs))
-  follows (acts w (finds_none others)) old new ((was, phases), shelves, empty) = same_state _ _
+  follows (acts w (finds_none others)) old new ((was, phases), shelves, empty, _) = same_state _ _
       (λ k. grind (unset (λ k. jobs_of (old.shelf k)) w (drop 1 (jobs_of (old.shelf w))) (grind only empty) k, shelves))
       (still hand old.phase new.phase w (searching others) phases (ap hand (sym was)))
       (λ k. grind (at_set searches old.phase new.phase w (searching others) phases k, empty))
@@ -154,7 +154,7 @@ mod _ {J B : Type 0} where
   allowed (calls w) old new _ = tt
   allowed (closes w) old new _ = tt
   allowed (acts w (finds job)) old new ((was, _), _) = ap searches was
-  allowed (acts w (finds_none others)) old new ((was, _), _, _) = ap searches was
+  allowed (acts w (finds_none others)) old new ((was, _), _, _, _) = ap searches was
   allowed (acts w ends) old new _ = tt
   allowed (acts w (runs job)) old new _ = tt
   allowed (acts w (steals v first rest)) old new ((left, (was, _)), _) = (ap searches was, ap hand was)
@@ -173,7 +173,7 @@ mod _ {J B : Type 0} where
   changes : (v : ℕ) (act : Act J) (old new : World J B) → Acts v act old new
       → (after : Phase J) × (new.phase ≡ set old.phase v after)
   changes v (finds job) old new ((_, is), _) = (holding job, is)
-  changes v (finds_none others) old new ((_, is), _, _) = (searching others, is)
+  changes v (finds_none others) old new ((_, is), _, _, _) = (searching others, is)
   changes v ends old new ((_, is), _, _, _) = (stopped, is)
   changes v (runs job) old new ((_, is), _) = (looking, is)
   changes v (steals x first rest) old new ((left, (_, is)), _) = (landing first rest, is)
@@ -217,7 +217,7 @@ mod _ {J B : Type 0} where
       → (act ≡ runs job) × (new.phase w ≡ looking)
   holds_next w (runs it) job old new ((was, phases), _) is = (grind only (was, is), after_is old new w looking phases)
   holds_next w (finds it) job old new ((was, _), _) is = absurd (grind only (was, is))
-  holds_next w (finds_none others) job old new ((was, _), _, _) is = absurd (grind only (was, is))
+  holds_next w (finds_none others) job old new ((was, _), _, _, _) is = absurd (grind only (was, is))
   holds_next w ends job old new ((was, _), _, _, _) is = absurd (grind only (was, is))
   holds_next w (steals x first rest) job old new ((left, (was, _)), _) is = absurd (grind only (was, is))
   holds_next w (misses left) job old new ((was, _), _) is = absurd (grind only (was, is))
@@ -232,7 +232,7 @@ mod _ {J B : Type 0} where
   sleeps_next w wakes old new ((was, phases), _, _) is = after_is old new w looking phases
   sleeps_next w (runs it) old new ((was, _), _) is = absurd (grind only (was, is))
   sleeps_next w (finds it) old new ((was, _), _) is = absurd (grind only (was, is))
-  sleeps_next w (finds_none others) old new ((was, _), _, _) is = absurd (grind only (was, is))
+  sleeps_next w (finds_none others) old new ((was, _), _, _, _) is = absurd (grind only (was, is))
   sleeps_next w ends old new ((was, _), _, _, _) is = absurd (grind only (was, is))
   sleeps_next w (steals x first rest) old new ((left, (was, _)), _) is = absurd (grind only (was, is))
   sleeps_next w (misses left) old new ((was, _), _) is = absurd (grind only (was, is))
@@ -248,7 +248,7 @@ mod _ {J B : Type 0} where
   tires_next w wakes old new ((was, _), _, _) is = absurd (grind only (was, is))
   tires_next w (runs it) old new ((was, _), _) is = absurd (grind only (was, is))
   tires_next w (finds it) old new ((was, _), _) is = absurd (grind only (was, is))
-  tires_next w (finds_none others) old new ((was, _), _, _) is = absurd (grind only (was, is))
+  tires_next w (finds_none others) old new ((was, _), _, _, _) is = absurd (grind only (was, is))
   tires_next w ends old new ((was, _), _, _, _) is = absurd (grind only (was, is))
   tires_next w (steals x first rest) old new ((left, (was, _)), _) is = absurd (grind only (was, is))
   tires_next w (misses left) old new ((was, _), _) is = absurd (grind only (was, is))
@@ -261,7 +261,7 @@ mod _ {J B : Type 0} where
       (refl, after_is old new w (holding one) phases ∙ grind only (was, is))
   lands_next w (runs it) first rest old new ((was, _), _) is = absurd (grind only (was, is))
   lands_next w (finds it) first rest old new ((was, _), _) is = absurd (grind only (was, is))
-  lands_next w (finds_none others) first rest old new ((was, _), _, _) is = absurd (grind only (was, is))
+  lands_next w (finds_none others) first rest old new ((was, _), _, _, _) is = absurd (grind only (was, is))
   lands_next w ends first rest old new ((was, _), _, _, _) is = absurd (grind only (was, is))
   lands_next w (steals x one others) first rest old new ((left, (was, _)), _) is = absurd (grind only (was, is))
   lands_next w (misses left) first rest old new ((was, _), _) is = absurd (grind only (was, is))
@@ -287,7 +287,7 @@ mod _ {J B : Type 0} where
   seeks_next w left (lands one others) old new ((was, phases), _) is = absurd (grind only (was, is))
   seeks_next w left (runs it) old new ((was, _), _) is = absurd (grind only (was, is))
   seeks_next w left (finds it) old new ((was, _), _) is = absurd (grind only (was, is))
-  seeks_next w left (finds_none others) old new ((was, _), _, _) is = absurd (grind only (was, is))
+  seeks_next w left (finds_none others) old new ((was, _), _, _, _) is = absurd (grind only (was, is))
   seeks_next w left ends old new ((was, _), _, _, _) is = absurd (grind only (was, is))
   seeks_next w left sleeps old new ((was, _), _) is = absurd (grind only (was, is))
   seeks_next w left stays old new ((was, _), _) is = absurd (grind only (was, is))
@@ -315,7 +315,7 @@ mod _ {J B : Type 0} where
         | inl same ↦ absurd (grind only (now, phases, same))
         | inr other ↦ grind only (known (grind only (now, phases, other)), is, other)
       ]
-  over_kept (acts x (finds_none others)) old new w ((was, phases), is, _) known now =
+  over_kept (acts x (finds_none others)) old new w ((was, phases), is, _, _) known now =
       elim (decide w x) [
         | inl same ↦ absurd (grind only (now, phases, same))
         | inr other ↦ grind only (known (grind only (now, phases, other)), is)
@@ -534,7 +534,7 @@ mod _ {J B : Type 0} where
     gets (closes w) job old new _ is = absurd (grind only is)
     gets (acts w (finds it)) job old new ((_, phases), (_, (jobs, _, _), _)) is =
         (w, inl (after_is old new w (holding it) phases ∙ ap holding (grind (jobs, is))))
-    gets (acts w (finds_none _)) job old new (_, _, empty) is = absurd (grind (empty, is))
+    gets (acts w (finds_none _)) job old new (_, _, empty, _) is = absurd (grind (empty, is))
     gets (acts w ends) job old new _ is = absurd (grind only is)
     gets (acts w (runs _)) job old new _ is = absurd (grind only is)
     gets (acts w (steals v first rest)) job old new ((_, (_, phases)), (_, (jobs, _, _), _)) is =
@@ -578,3 +578,127 @@ mod _ {J B : Type 0} where
   every_ready_task_runs worlds steps run n w job is =
       let (m, after, (thread, ran)) = pushed_runs worlds steps run n w job is in
       (m - n, thread, subst (λ m. steps m ≡ acts thread (runs job)) (omega only after) ran)
+
+  -- ---- Shutdown
+
+  -- How many steps it takes a worker, at most, to look at its own queue again.
+  rank : Phase J → ℕ
+  rank looking = 0
+  rank stopped = 0
+  rank (holding _) = 1
+  rank asleep = 1
+  rank (landing _ _) = 2
+  rank tired = 2
+  rank (searching left) = 3 + left
+
+  Nearer : ℕ → (old new : World J B) → Type 0
+  Nearer w old new = (old.phase w ≡ looking) ⊎ (rank (new.phase w) < rank (old.phase w))
+
+  nearer : (w : ℕ) (old new : World J B) (before after : Phase J) → From w before after old.phase new.phase
+      → rank after < rank before → Nearer w old new
+  unfolding Nearer
+  nearer w old new before after (was, is) less =
+      inr (subst (λ it. rank it < rank (old.phase w)) (sym (after_is old new w after is))
+        (subst (λ it. rank after < rank it) (sym was) less))
+
+  comes_back : (w : ℕ) (act : Act J) (old new : World J B) → Acts w act old new → Nearer w old new
+  unfolding Nearer rank
+  comes_back w (finds job) old new ((was, _), _) = inl was
+  comes_back w (finds_none others) old new ((was, _), _, _, _) = inl was
+  comes_back w ends old new ((was, _), _, _, _) = inl was
+  comes_back w (runs job) old new (from, _) = nearer w old new _ _ from omega
+  comes_back w (steals v first rest) old new ((left, from), _) = nearer w old new _ _ from omega
+  comes_back w (misses left) old new (from, _) = nearer w old new _ _ from omega
+  comes_back w (lands first rest) old new (from, _) = nearer w old new _ _ from omega
+  comes_back w (gives_up left) old new (from, _) = nearer w old new _ _ from omega
+  comes_back w sleeps old new (from, _) = nearer w old new _ _ from omega
+  comes_back w stays old new (from, _) = nearer w old new _ _ from omega
+  comes_back w wakes old new (from, _, _) = nearer w old new _ _ from omega
+
+  closed_kept : (step : Step J) (old new : World J B) (w : ℕ) → Moves step old new
+      → (old.shelf w).is_over ≡ true → (new.shelf w).is_over ≡ true
+  closed_kept (pushes x job) old new w (_, (it, (_, same, _), is), _) over =
+      elim (decide w x) [ | inl here ↦ grind only (is, same, over, here) | inr other ↦ grind only (is, over, other) ]
+  closed_kept (calls x) old new w ((it, (_, same, _), is), _) over =
+      elim (decide w x) [ | inl here ↦ grind only (is, same, over, here) | inr other ↦ grind only (is, over, other) ]
+  closed_kept (closes x) old new w ((it, (_, now, _), is), _) over =
+      elim (decide w x) [ | inl here ↦ grind only (is, now, here) | inr other ↦ grind only (is, over, other) ]
+  closed_kept (acts x (finds job)) old new w (_, (it, (_, same, _), is)) over =
+      elim (decide w x) [ | inl here ↦ grind only (is, same, over, here) | inr other ↦ grind only (is, over, other) ]
+  closed_kept (acts x (finds_none others)) old new w (_, is, _, _) over = grind only (is, over)
+  closed_kept (acts x ends) old new w (_, is, _, _) over = grind only (is, over)
+  closed_kept (acts x (runs job)) old new w (_, is) over = grind only (is, over)
+  closed_kept (acts x (steals v first rest)) old new w (_, (it, (_, same, _), is)) over =
+      elim (decide w v) [ | inl here ↦ grind only (is, same, over, here) | inr other ↦ grind only (is, over, other) ]
+  closed_kept (acts x (misses left)) old new w (_, is) over = grind only (is, over)
+  closed_kept (acts x (lands first rest)) old new w (_, (it, (_, same, _), is)) over =
+      elim (decide w x) [ | inl here ↦ grind only (is, same, over, here) | inr other ↦ grind only (is, over, other) ]
+  closed_kept (acts x (gives_up left)) old new w (_, is) over = grind only (is, over)
+  closed_kept (acts x sleeps) old new w (_, (bell, (it, (_, _, same, _), is))) over =
+      elim (decide w x) [ | inl here ↦ grind only (is, same, over, here) | inr other ↦ grind only (is, over, other) ]
+  closed_kept (acts x stays) old new w (_, is) over = grind only (is, over)
+  closed_kept (acts x wakes) old new w (_, is, _) over = grind only (is, over)
+
+  -- A worker whose queue is closed and empty, and that looks at it, stops.
+  stops_next : (w : ℕ) (act : Act J) (old new : World J B) → Acts w act old new → old.phase w ≡ looking
+      → (old.shelf w).jobs ≡ [] → (old.shelf w).is_over ≡ true → new.phase w ≡ stopped
+  stops_next w ends old new ((_, is), _, _, _) _ _ _ = after_is old new w stopped is
+  stops_next w (finds job) old new (_, (it, (jobs, _, _), _)) _ empty _ = absurd (grind only (jobs, empty))
+  stops_next w (finds_none others) old new (_, _, _, open') _ _ over = absurd (grind only (open', over))
+  stops_next w (runs job) old new ((was, _), _) is _ _ = absurd (grind only (was, is))
+  stops_next w (steals x first rest) old new ((left, (was, _)), _) is _ _ = absurd (grind only (was, is))
+  stops_next w (misses left) old new ((was, _), _) is _ _ = absurd (grind only (was, is))
+  stops_next w (lands first rest) old new ((was, _), _) is _ _ = absurd (grind only (was, is))
+  stops_next w (gives_up left) old new ((was, _), _) is _ _ = absurd (grind only (was, is))
+  stops_next w sleeps old new ((was, _), _) is _ _ = absurd (grind only (was, is))
+  stops_next w stays old new ((was, _), _) is _ _ = absurd (grind only (was, is))
+  stops_next w wakes old new ((was, _), _, _) is _ _ = absurd (grind only (was, is))
+
+  mod _ (worlds : ℕ → World J B) (steps : ℕ → Step J) (run : IsRun worlds steps) (w : ℕ) where
+    abbrev Ended : ℕ → Type 0
+    Ended n = (m : ℕ) × (n ≤ m) × ((worlds m).phase w ≡ stopped)
+
+    stays_closed : (k n : ℕ) → ((worlds n).shelf w).is_over ≡ true → ((worlds (n + k)).shelf w).is_over ≡ true
+    stays_closed zero n over = subst (λ m. ((worlds m).shelf w).is_over ≡ true) omega over
+    stays_closed (suc k) n over = subst (λ m. ((worlds m).shelf w).is_over ≡ true) omega
+        (stays_closed k (suc n) (closed_kept (steps n) _ _ w (run.moves n) over))
+
+    -- What a worker can do once its queue is closed.
+    can_or_ended : (n : ℕ) (phase : Phase J) → (worlds n).phase w ≡ phase → ((worlds n).shelf w).is_over ≡ true
+        → Can phase ((worlds n).shelf w) ⊎ ((worlds n).phase w ≡ stopped)
+    can_or_ended n looking is over = inl tt
+    can_or_ended n (holding _) is over = inl tt
+    can_or_ended n (searching _) is over = inl tt
+    can_or_ended n (landing _ _) is over = inl tt
+    can_or_ended n tired is over = inl tt
+    can_or_ended n asleep is over = elim (run.none_waits n w) [
+        | inl gone ↦ inl gone
+        | inr (_, calm) ↦ absurd (grind only (calm, over))
+      ]
+    can_or_ended n stopped is over = inr is
+
+    ends_soon : (fuel n : ℕ) → rank ((worlds n).phase w) < fuel → ((worlds n).shelf w).is_over ≡ true
+        → ((m : ℕ) → n ≤ m → ((worlds m).shelf w).jobs ≡ []) → Ended n
+    unfolding Nearer
+    ends_soon zero n less over empty = absurd (omega only less)
+    ends_soon (suc fuel) n less over empty = elim (can_or_ended n ((worlds n).phase w) refl over) [
+        | inr done ↦ (n, omega, done)
+        | inl can ↦
+            let (m, after, (act, does, acted), same) = next_act worlds steps run n w ((worlds n).phase w) refl can in
+            let over' = subst (λ m. ((worlds m).shelf w).is_over ≡ true) (omega only after) (stays_closed (m - n) n over) in
+            elim (comes_back w act _ _ acted) [
+              | inl looks ↦ (suc m, omega only after, stops_next w act _ _ acted looks (empty m after) over')
+              | inr nearer' ↦
+                  let less' = subst (λ it. rank ((worlds (suc m)).phase w) < rank it) same nearer' in
+                  let (m', after', done) = ends_soon fuel (suc m) (omega only (less, less'))
+                    (closed_kept (steps m) _ _ w (run.moves m) over')
+                    (λ later is_later. empty later (omega only (after, is_later))) in
+                  (m', omega only (after, after'), done)
+            ]
+      ]
+
+  pub every_worker_stops : EveryWorkerStops {J = J} {B = B}
+  every_worker_stops worlds steps run n w over empty =
+      let (m, after, done) = ends_soon worlds steps run w (suc (rank ((worlds n).phase w))) n omega over
+        (λ m after. subst (λ m. ((worlds m).shelf w).jobs ≡ []) (omega only after) (empty (m - n))) in
+      (m - n, subst (λ m. (worlds m).phase w ≡ stopped) (omega only after) done)
