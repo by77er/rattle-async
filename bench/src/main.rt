@@ -278,7 +278,7 @@ fn main() {
         thread::sleep(Duration::from_millis(1));
     };
 
-    for clients in [1u32, 32, 256] {
+    for clients in [1u32, 32, 100] {
         let count = if clients == 1 { 10_000 } else { 64_000 / clients };
         let start = Instant::now();
         let mut threads = Vec::new();
@@ -288,6 +288,6 @@ fn main() {
         for thread in threads {
             thread.join();
         }
-        report(if clients == 1 { "tcp_1" } else if clients == 32 { "tcp_32" } else { "tcp_256" }, (count * clients) as u64, start);
+        report(if clients == 1 { "tcp_1" } else if clients == 32 { "tcp_32" } else { "tcp_100" }, (count * clients) as u64, start);
     }
 }

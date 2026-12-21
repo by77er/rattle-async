@@ -215,7 +215,7 @@ fn main() {
         }
     });
 
-    for clients in [1u32, 32, 256] {
+    for clients in [1u32, 32, 100] {
         let count = if clients == 1 { 10_000 } else { 64_000 / clients };
         let start = Instant::now();
         let mut threads = Vec::new();

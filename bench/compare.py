@@ -26,7 +26,7 @@ ROWS = [
     ("uneven", "Uneven work from one task, time over the ideal", "%"),
     ("tcp_1", "TCP round trip, 1 client", "us"),
     ("tcp_32", "TCP round trip, 32 clients, per trip", "us"),
-    ("tcp_256", "TCP round trip, 256 clients, per trip", "us"),
+    ("tcp_100", "TCP round trip, 100 clients, per trip", "us"),
 ]
 
 
