@@ -9,7 +9,7 @@ use crate::lock::Lock;
 use crate::reactor::Reactor;
 use crate::task::{Boxed, Job, Task, Woken};
 use async_core::place;
-use async_core::shelf::{Next, Owed, Shelf};
+use async_core::shelf::{Asleep, Haul, Held, Next, Owed, Rest, Search, Shelf, Tired, Turn};
 use async_core::tasks::Tasks;
 use std::hint;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use std::thread::{self, Thread};
 use std::vec::Vec;
 
 /// How often a worker looks at the other queues before it sleeps.
-const ROUNDS: u32 = 8;
+const ROUNDS: usize = 8;
 
 /// How many jobs in a row from outside go to the same busy worker.
 const RUN: usize = 32;
@@ -65,8 +65,9 @@ fn bit(worker: usize) -> u64 {
 
 impl Worker {
     #[never_panics]
-    fn new() -> Worker {
-        Worker { shelf: Lock::new(Shelf::new()), count: AtomicUsize::new(0), tasks: Lock::new(Tasks::new()) }
+    fn new() -> (Worker, Turn) {
+        let (shelf, turn) = Shelf::new();
+        (Worker { shelf: Lock::new(shelf), count: AtomicUsize::new(0), tasks: Lock::new(Tasks::new()) }, turn)
     }
 
     /// Also says whether other jobs wait there.
@@ -81,24 +82,59 @@ impl Worker {
 
     #[partial]
     #[never_panics]
-    fn next(&self) -> Next<Job> {
-        let (next, count) = self.shelf.with(|shelf| total_if { ⊤ } panics_only_if { ⊥ } { (shelf.next(), shelf.len()) });
+    fn next(&self, turn: Turn, others: usize) -> Next<Job> {
+        let (next, count) = self.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { (shelf.next(turn, others), shelf.len()) });
         self.count.store(count, Ordering::Relaxed);
         next
+    }
+
+    #[partial]
+    #[never_panics]
+    fn steal(&self, search: Search) -> Haul<Job>
+        requires { 0 < search.left }
+    {
+        let (haul, count) = self.shelf.with(move |shelf|
+            requires { 0 < search.left }
+            total_if { ⊤ }
+            panics_only_if { ⊥ }
+        {
+            (shelf.steal(search), shelf.len())
+        });
+        self.count.store(count, Ordering::Relaxed);
+        haul
+    }
+
+    /// Sleeps until somebody has taken the bell.
+    #[partial]
+    #[never_panics]
+    fn wait(&self, asleep: Asleep) -> Turn {
+        let mut asleep = asleep;
+        loop {
+            match self.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.wake_up(asleep) }) {
+                Ok(turn) => return turn,
+                Err(still) => asleep = still,
+            }
+            thread::park();
+        }
     }
 }
 
 impl Shared {
-    /// There is always at least one worker.
+    /// There is always at least one worker. Each begins with one of the turns.
     #[partial]
     #[never_panics]
-    pub(crate) fn new(count: usize, reactor: Reactor) -> Shared {
+    pub(crate) fn new(count: usize, reactor: Reactor) -> (Shared, Vec<Turn>) {
+        let (worker, turn) = Worker::new();
         let mut workers = Vec::new();
-        workers.push(Worker::new());
+        let mut turns = Vec::new();
+        workers.push(worker);
+        turns.push(turn);
         while workers.len() < count {
-            workers.push(Worker::new());
+            let (worker, turn) = Worker::new();
+            workers.push(worker);
+            turns.push(turn);
         }
-        Shared {
+        let shared = Shared {
             open: AtomicUsize::new(workers.len()),
             workers,
             runtime: NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed),
@@ -106,12 +142,8 @@ impl Shared {
             searching: AtomicUsize::new(0),
             turn: AtomicUsize::new(0),
             reactor,
-        }
-    }
-
-    #[never_panics]
-    pub(crate) fn worker_count(&self) -> usize {
-        self.workers.len()
+        };
+        (shared, turns)
     }
 
     #[never_panics]
@@ -224,94 +256,99 @@ impl Shared {
         }
     }
 
-    /// Looks once at each of the other queues. What it takes besides the first job goes to this worker's own queue.
+    /// Looks at the queues, one after the other, until it finds a job or has only this many looks left.
     #[partial]
     #[never_panics]
-    fn steal(&self, me: usize) -> Option<Job> {
-        for step in 1..self.workers.len() {
-            let victim = self.worker(me.wrapping_add(step));
-            if victim.count.load(Ordering::Relaxed) == 0 {
-                continue;
-            }
-            let (stolen, count) = victim.shelf.with(|shelf| total_if { ⊤ } panics_only_if { ⊥ } { (shelf.steal(), shelf.len()) });
-            victim.count.store(count, Ordering::Relaxed);
-            if let Some((job, stolen)) = stolen {
-                let mine = self.worker(me);
-                let (bell, count) = mine.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { (shelf.land(stolen), shelf.len()) });
-                mine.count.store(count, Ordering::Relaxed);
-                ring(bell);
-                return Some(job);
-            }
-        }
-        None
-    }
-
-    #[partial]
-    #[never_panics]
-    fn steal_soon(&self, me: usize) -> Option<Job> {
-        for _ in 0..ROUNDS {
-            if let Some(job) = self.steal(me) {
-                return Some(job);
-            }
-            for _ in 0..16 {
+    fn look_around(&self, me: usize, search: Search, keep: usize) -> Haul<Job> {
+        let mut search = search;
+        while search.left() > keep {
+            let place = search.left() % self.workers.len();
+            if place == 0 {
                 hint::spin_loop();
             }
+            let victim = self.worker(me.wrapping_add(place));
+            if victim.count.load(Ordering::Relaxed) == 0 {
+                search = search.skip();
+                continue;
+            }
+            match victim.steal(search) {
+                Haul::Took(stolen) => return Haul::Took(stolen),
+                Haul::Nothing(rest) => search = rest,
+            }
         }
-        None
+        Haul::Nothing(search)
     }
 
     #[partial]
     #[never_panics]
-    fn search(&self, me: usize) -> Option<Job> {
+    fn search(&self, me: usize, search: Search) -> Result<Held<Job>, Turn> {
+        let mine = self.worker(me);
         self.searching.fetch_add(1, Ordering::Relaxed);
-        let found = self.steal_soon(me);
+        let haul = self.look_around(me, search, self.workers.len());
         let is_last = self.searching.fetch_sub(1, Ordering::Relaxed) == 1;
-        // One thief calls the next, while there is something to steal.
-        if is_last && found.is_some() {
-            self.call_thief();
+        // Nobody was woken for a job that came during the search. So the last one to end it looks once more.
+        let haul = match haul {
+            Haul::Nothing(search) => if is_last { self.look_around(me, search, 0) } else { Haul::Nothing(search) },
+            Haul::Took(stolen) => Haul::Took(stolen),
+        };
+        match haul {
+            Haul::Took(stolen) => {
+                let ((held, bell), count) = mine.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { (shelf.land(stolen), shelf.len()) });
+                mine.count.store(count, Ordering::Relaxed);
+                ring(bell);
+                // One thief calls the next, while there is something to steal.
+                if is_last {
+                    self.call_thief();
+                }
+                Ok(held)
+            }
+            Haul::Nothing(search) => Err(self.sleep(me, search.give_up())),
         }
-        // Nobody was woken for a job that came during the search, so there is one more look.
-        if is_last && found.is_none() { self.steal(me) } else { found }
     }
 
     /// Sleeps until somebody has taken the bell, or not at all if there is something to do.
     #[partial]
     #[never_panics]
-    fn sleep(&self, me: usize) {
-        let shelf = &self.worker(me).shelf;
+    fn sleep(&self, me: usize, tired: Tired) -> Turn {
+        let mine = self.worker(me);
         let bell = thread::current();
-        if shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.rest(bell) }).is_some() {
-            return;
+        match mine.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.rest(tired, bell) }) {
+            Rest::Look(turn, _bell) => turn,
+            Rest::Sleep(asleep) => {
+                // The bell is there now, so whoever sees this can ring it.
+                self.sleepers.fetch_or(bit(me), Ordering::Relaxed);
+                let turn = mine.wait(asleep);
+                self.sleepers.fetch_and(!bit(me), Ordering::Relaxed);
+                turn
+            }
         }
-        // The bell is there now, so whoever sees this can ring it.
-        self.sleepers.fetch_or(bit(me), Ordering::Relaxed);
-        while !shelf.with(|shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.is_awake() }) {
-            thread::park();
-        }
-        self.sleepers.fetch_and(!bit(me), Ordering::Relaxed);
     }
 
-    /// Runs tasks until the runtime has shut down.
+    /// Runs tasks until the runtime has shut down. Its turn can end only with `Next::Stop`.
     #[partial]
     #[unconfined]
-    pub(crate) fn work(&self, me: usize) {
+    pub(crate) fn work(&self, me: usize, turn: Turn) {
         place::set(self.runtime, me);
         let mine = self.worker(me);
+        let looks = self.workers.len().saturating_mul(ROUNDS + 1);
+        let mut turn = turn;
         loop {
-            let job = match mine.next() {
-                Next::Run(job) => job,
-                Next::Search => match self.search(me) {
-                    Some(job) => job,
-                    None => {
-                        self.sleep(me);
+            let held = match mine.next(turn, looks) {
+                Next::Run(held) => held,
+                Next::Search(search) => match self.search(me, search) {
+                    Ok(held) => held,
+                    Err(again) => {
+                        turn = again;
                         continue;
                     }
                 },
                 Next::Stop => return,
             };
+            let (job, busy) = held.take();
             if let Some(job) = job.run(self) {
                 self.push(job);
             }
+            turn = busy.done();
         }
     }
 

@@ -28,14 +28,17 @@ impl Runtime {
     #[partial]
     #[unconfined]
     pub fn new(threads: usize) -> io::Result<Runtime> {
-        let shared = Arc::new(Shared::new(threads, Reactor::new()?));
+        let (shared, mut turns) = Shared::new(threads, Reactor::new()?);
+        let shared = Arc::new(shared);
         let watching = shared.clone();
         let reactor = Some(thread::spawn(move || watching.reactor.run()));
         let mut workers = Vec::new();
-        for me in 0..shared.worker_count() {
+        while let Some(turn) = turns.pop() {
             let working = shared.clone();
-            workers.push(thread::spawn(move || working.work(me)));
+            let me = turns.len();
+            workers.push(thread::spawn(move || working.work(me, turn)));
         }
+        turns.destroy_empty();
         Ok(Runtime { handle: Handle { shared }, workers, reactor })
     }
 
