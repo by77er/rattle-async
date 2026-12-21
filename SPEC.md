@@ -1,0 +1,94 @@
+# What the runtime promises
+
+This is the specification, first in plain words and then where Rattle's logic says the same. [README.md](README.md) has the table of what is proved and what is tested.
+
+## The parts
+
+- A **task** is a future that the runtime polls until it is ready. It is always in one of five stages:
+
+  | Stage | Meaning | Who has the future |
+  | --- | --- | --- |
+  | idle | It waits to be woken | The task |
+  | scheduled | It is in the queue, or on its way there | Its one job |
+  | running | A thread polls it | That thread |
+  | notified | A thread polls it, and it was woken meanwhile | That thread |
+  | done | Its future is gone | Nobody |
+
+- A **job** is a task that is ready, with its future and a **token**. The token is half of a ghost number, and the other half stays with the task. There are only ever two halves, so there is only one token.
+- The **queue** is a list behind a lock. Threads take the oldest job.
+- The **reactor** is one more thread. It sleeps in `epoll_wait` until a socket is ready or a timer is due, and wakes the tasks that wait for that.
+
+All the decisions are in the crate `core`, which makes no system call, starts no thread and takes no lock. The crate `runtime` calls it under locks. Every function of `core` is proved to end and never to panic.
+
+## The promises
+
+**1. No memory errors or data races.** Rattle gives this to every program that it verifies.
+
+**2. One poll at a time, and one end.** At most one thread polls a task at a time, and none does after the task is done. The task is done at most once. A handle gets a result only if the task's own future gave it, and gets it once.
+
+- Polling takes the future itself, which has one owner. `State` has no way to copy it, and doesn't ask that it can be dropped, so the compiler refuses a path that loses it.
+- `PollsAreApart` and `EndIsFinal` in [TaskHistory.antt](core/specs/TaskHistory.antt) hold of every history of a task: between two polls the first one ends, and after the end there is no other poll or end.
+- `Slot` in [join.rt](runtime/src/join.rt) has the invariant `IsResultOf`: a result that is there is one that this future, as it was when `spawn` got it, can give after some polls. `Runtime::run` and an awaited `JoinHandle` promise that in their contracts.
+
+**3. The queue is exact.** What was in the queue and what went in is, in the same order, what came out and what is left: `QueueIsExact` in [PoolHistory.antt](core/specs/PoolHistory.antt).
+
+**4. A cancel cleans up.** After a cancel no new poll begins. The next thread that gets the task drops its future, once. Dropping a future that waits for a socket or a time takes its waker out of the reactor, and dropping a socket takes the socket out.
+
+- `CancelSticks`: once a task is canceled, every later step sees that. `begin` returns it, and then `Job::run` drops the future.
+- `Puts key None` in the contracts of `Timers::forget`, `Sources::remove` and `Sources::forget`: the entry is gone, and all others are as they were.
+- That a `Drop` runs at the end of an owner's life is Rattle's own rule. As in Rust, `mem::forget` or a cycle of `Arc`s can prevent it.
+- A cancel that comes during a poll takes effect when that poll returns. If that poll is the last, the task finishes as if there had been no cancel.
+
+**5. No wake is lost.** After a wake, the task is owed a poll until one begins, or it is done: `NoWakeIsLost`. A task that is owed one is scheduled, or it is notified, and then the thread that polls it gets it back when that poll ends. The type `Woken` has no `Drop`, so the compiler refuses code that gets such a job and doesn't queue it.
+
+For sockets the same is in the contracts of [Direction](core/src/direction.rt): if an event came after the last `clear`, `wait` refuses to store a waker, so the future tries again. If a waker is stored, the next event gives it back to be woken.
+
+**6. Every ready task gets its turn.** A job with `n` others before it is taken as soon as threads have taken `n + 1` jobs, whatever else happens: `EachJobGetsItsTurn`. A thread waits only if the queue is empty, and stops only if the runtime is closing and no task is left. So each ready task is polled, if
+
+- some thread of the runtime keeps getting time from Linux,
+- each poll of another task returns, and so does each drop of another task's future, and
+- whoever holds the queue's lock gets time, and the lock then goes to each thread that waits for it.
+
+**7. No panic, no deadlock, and an end.**
+
+- The runtime's own steps never panic: `core` as a whole, and queueing, waking, canceling and closing in `executor.rt` and `task.rt`. Rattle's panics end the process, so a panic in *your* future ends the process too.
+- Every lock is a `Lock` from [lock.rt](runtime/src/lock.rt). It takes only work that is proved to end and never to panic, whatever call it is part of. Taking a lock, waking a task and dropping a future have no such proof, so none of them can happen while a thread holds a lock. So a thread never holds two locks, and no holder waits for anything.
+- Once the pool is closing it takes no new task, and the list of tasks only shrinks: `CloseIsFinal`. `close` cancels all that are in the list. Each of them is taken once more at most, and then leaves the list. When it is empty, every thread stops.
+- So a shutdown ends, if the polls that run then return, and the drops of the tasks' futures do.
+
+## What this rests on
+
+Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/THREAT_MODEL.md), and these:
+
+**A. Linux's `epoll`.** The proofs say nothing about when Linux reports an event. This is what the reactor assumes, from epoll(7), epoll_ctl(2) and epoll_wait(2). [tests/kernel](tests/kernel/src/main.rt) asks the running kernel for each one, by number.
+
+| | Assumption |
+| --- | --- |
+| E1 | Adding a socket reports at once what is ready already, with the number that it was added with |
+| E2 | With `EPOLLET`, what has been reported isn't reported again without news |
+| E3 | New bytes are news, whether or not older ones have been read |
+| E4 | If a write found the buffer full, room in it later is news |
+| E5 | The peer's end of the connection is news, and makes the socket readable |
+| E6 | A socket that was deleted has no more events |
+| E7 | Without `EPOLLET`, a socket with unread bytes ends every wait |
+| E8 | A wait ends when its time is up, and not before |
+| E9 | An event ends a wait that has already begun |
+| E10 | Events that don't fit in the buffer are reported by the next waits |
+
+**B. Linux's threads.** Its scheduler is fair in the sense of promise 6, and `Condvar`, which is the library's, wakes whoever listened before the notice. The library proves that its `Condvar` is safe, and only tests that it wakes.
+
+**C. One `unsafe` call,** in `Reactor::new`. It says that the descriptor that `epoll_create1` has just returned belongs to nobody else.
+
+**D. That the pieces are put together right.** Each theorem is about the methods of one piece, by their contracts. That the pieces make the whole promise is an argument in words, for 4, 6 and 7:
+
+- that `Job::run` drops the future of a canceled task, and that `Runtime`'s `Drop` closes the pool, joins each thread and then stops the reactor, is plain from the code and tested, but no single theorem says it;
+- that a history of calls under one lock is a sequence is what a lock means, and the logic has no statement of it here.
+
+**E. Memory and threads.** Running out of memory, or failing to start a thread in `Runtime::new`, ends the process.
+
+## Limits
+
+- After 2^64 - 1 tasks, the runtime refuses more, and `spawn` gives a handle that says `Canceled`.
+- After 2^64 - 1 timers, two timers with the same time may share an entry, and then one of them may not wake.
+- A `JoinHandle::wait` blocks its thread. Called from a task, it can deadlock the runtime, like any other call that blocks.
+- Two tasks can deadlock each other if each awaits the other. The runtime doesn't look for that.

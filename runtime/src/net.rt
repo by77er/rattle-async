@@ -78,16 +78,6 @@ fn would_block<T>(result: &io::Result<T>) -> bool {
     }
 }
 
-/// Linux never says more, but the standard library's sockets don't promise that.
-fn at_most(answer: io::Result<usize>, limit: usize) -> io::Result<usize>
-    ensures { (count : ℕ) → result ≡ Ok count → count ≤ limit }
-{
-    match answer {
-        Ok(count) if count > limit => Err(io::Error::from(io::ErrorKind::Other)),
-        other => other,
-    }
-}
-
 #[derive(Drop)]
 pub struct TcpListener(Watched<net::TcpListener>);
 
@@ -137,7 +127,7 @@ impl TcpStream {
             self.0.clear(Side::Read);
             let result = (&self.0.socket).read(buffer);
             if !would_block(&result) {
-                return at_most(result, buffer.len());
+                return result;
             }
             self.0.ready(Side::Read).await;
         }
@@ -152,7 +142,7 @@ impl TcpStream {
             self.0.clear(Side::Write);
             let result = (&self.0.socket).write(bytes);
             if !would_block(&result) {
-                return at_most(result, bytes.len());
+                return result;
             }
             self.0.ready(Side::Write).await;
         }

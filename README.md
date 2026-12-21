@@ -1,3 +1,85 @@
 # rattle-async
 
-A small async runtime for [Rattle](https://github.com/anthropics/rattle), for Linux on x86-64. It is built around its proofs, and it is not finished.
+A small async runtime for [Rattle](https://github.com/anthropics/rattle), a language like Rust whose programs come with machine-checked proofs. It runs on Linux on x86-64: tasks on several threads, TCP sockets, timers, cancellation and timeouts.
+
+It is built around its proofs. There is one queue behind an ordinary lock, no lock-free code, and no trick that would make a proof harder.
+
+```rust
+#[partial]
+#[unconfined]
+async fn serve(handle: Handle) -> io::Result<()> {
+    let mut listener = handle.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 7007)))?;
+    loop {
+        let (stream, _address) = listener.accept().await?;
+        let _task = handle.spawn(echo(stream));
+    }
+}
+```
+
+[examples/echo](examples/echo/src/main.rt) is the whole program.
+
+## What is proved
+
+"Proved" means that the build fails without the proof. [SPEC.md](SPEC.md) says each property exactly, in words, and links to where the logic says it.
+
+| Property | Status | Where | What it relies on |
+| --- | --- | --- | --- |
+| 1. No memory errors or data races | **Proved** | Everywhere, by Rattle | Rattle; one `unsafe` call (C) |
+| 2. At most one thread polls a task, and none after its end | **Proved** | `PollsAreApart`, `EndIsFinal`, and ownership of the future | – |
+| 2. A joiner gets exactly its task's result, once | **Proved** | `IsResultOf` in `runtime/src/join.rt` | – |
+| 3. The queue never loses, repeats or invents a task | **Proved** | `QueueIsExact` | – |
+| 4. A cancel sticks, and no poll begins after it | **Proved** | `CancelSticks` | – |
+| 4. Forgetting a timer or a socket removes just that entry | **Proved** | `core/src/timers.rt`, `core/src/sources.rt` | – |
+| 4. A canceled task's cleanup runs once and leaves nothing | Pieces proved, whole tested | Above, and `tests/stress` | The code that joins the pieces (D) |
+| 5. A wake during or after a poll leads to another poll | **Proved** of the task | `NoWakeIsLost`, and `Woken` has no `Drop` | Promise 6 for the poll to happen |
+| 5. An event between a try and a wait isn't lost | **Proved** | `core/src/direction.rt` | That `epoll` reports it (A) |
+| 6. A ready task is taken after those before it | **Proved** | `EachJobGetsItsTurn` | – |
+| 6. So every ready task is polled in the end | Argued from the above, tested | `SPEC.md`, `tests/stress` | Fair threads, and other polls return (B) |
+| 7. The runtime's own steps never panic | **Proved** | All of `core`; queueing, waking and canceling in `runtime` | – |
+| 7. No work under a lock waits, panics or runs your code | **Proved** | `runtime/src/lock.rt` | – |
+| 7. So no deadlock among the runtime's locks | Argued from the line above | `SPEC.md` | Fair threads (B) |
+| 7. After a shutdown begins, no task is added | **Proved** | `CloseIsFinal` | – |
+| 7. A shutdown ends | Argued from the above, tested | `SPEC.md`, `tests/stress` | Running polls and drops return (B, D) |
+| `epoll` does what the reactor assumes | Tested against the kernel | `tests/kernel` | – |
+
+**What is missing.** There is no single theorem about the whole running system. Rattle's logic describes each function by what it does, and not by what several threads do forever, so the statements with "in the end" in them stop at a bound such as "after `n + 1` turns". The step from there to "in the end" is in words.
+
+There are no axioms, no starred clauses and no skipped goals.
+
+### Do the proofs say anything?
+
+`tests/mutations.py` breaks the code in 30 ways, one at a time, such as losing a wake, taking the newest job first, or waking a task under a lock. The compiler or a proof refuses each one.
+
+## Building
+
+It needs [Rattle](https://github.com/anthropics/rattle) with its compiler built at `build/rattle`, in `../ext/rattle/rattle`. For another place, add `--override_module=rattle=/path/to/rattle/rattle`.
+
+```sh
+bazel build //core:async_core //runtime:rattle_async //examples/echo:echo   # with every proof
+bazel test //tests/...                                                      # the kernel, and a stress test
+tests/mutations.py                                                          # the broken versions
+```
+
+To use it from another Bazel module:
+
+```starlark
+bazel_dep(name = "rattle_async")
+local_path_override(module_name = "rattle_async", path = "rattle-async")
+```
+
+and `@rattle_async//runtime:rattle_async` in a target's `deps`.
+
+## Speed
+
+Measured by `bench` with four threads, on a desktop with other work running. It is there to show that nothing is badly slow, and hasn't been tuned.
+
+| | |
+| --- | --- |
+| One wake and poll | 0.45 µs |
+| One task started, run and joined | 7.6 µs |
+| One 64-byte round trip over local TCP, one client | 52 µs |
+| The same, with 32 clients at once | 4.5 µs each, 220,000 a second |
+
+## Licence
+
+Apache-2.0, like Rattle. See [LICENSE](LICENSE). Nothing here is copied from another runtime. The states of a task follow the same idea as those of Tokio and async-task, and the halves of a ghost number are from Rattle's own examples.

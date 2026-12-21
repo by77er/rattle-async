@@ -1,0 +1,140 @@
+//! Measures the runtime: new tasks, wakes, and round trips over TCP.
+
+#![targets("x86_64-linux")]
+
+use rattle_async::net::TcpStream;
+use rattle_async::{Handle, Runtime};
+use std::future::Future;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::println;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::vec;
+use std::vec::Vec;
+
+#[derive(Drop)]
+struct Yield(u32);
+
+impl Future for Yield {
+    type Output = ();
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
+        if self.0 == 0 {
+            return Poll::Ready(());
+        }
+        self.0 -= 1;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+#[partial]
+#[unconfined]
+async fn spawn_all(handle: Handle, count: u32) {
+    let mut handles = Vec::new();
+    for _ in 0..count {
+        handles.push(handle.spawn(Yield(0)));
+    }
+    while let Some(handle) = handles.pop() {
+        let _ = handle.await;
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn echo(mut stream: TcpStream) {
+    let mut buffer = vec![0; 4096];
+    loop {
+        let Ok(count) = stream.read(&mut buffer).await else {
+            return;
+        };
+        if count == 0 || stream.write_all(&buffer[..count]).await.is_err() {
+            return;
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn serve(handle: Handle, address: Arc<Mutex<Option<SocketAddr>>>) {
+    let Ok(mut listener) = handle.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))) else {
+        return;
+    };
+    {
+        *address.lock() = listener.local_addr().ok();
+    }
+    while let Ok((stream, _)) = listener.accept().await {
+        let _task = handle.spawn(echo(stream));
+    }
+}
+
+#[partial]
+#[unconfined]
+fn round_trips(address: SocketAddr, count: u32) {
+    let Ok(mut stream) = std::net::TcpStream::connect(address) else {
+        return;
+    };
+    let _ = stream.set_nodelay(true);
+    let mut buffer = [0u8; 64];
+    for _ in 0..count {
+        if stream.write_all(&[5; 64]).is_err() || stream.read_exact(&mut buffer).is_err() {
+            println!("a round trip failed");
+            return;
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn report(what: &str, count: u64, time: Duration) {
+    let nanos = time.as_nanos() as u64;
+    println!("{what}: {} ns each, {} a second", nanos / count, count * 1000 / (nanos / 1_000_000 + 1));
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let Ok(runtime) = Runtime::new(4) else {
+        return;
+    };
+    let handle = runtime.handle().clone();
+
+    let start = Instant::now();
+    let _ = runtime.run(spawn_all(handle.clone(), 1_000_000));
+    report("tasks started and joined", 1_000_000, start.elapsed());
+
+    let start = Instant::now();
+    let _ = runtime.run(Yield(2_000_000));
+    report("wakes and polls of one task", 2_000_000, start.elapsed());
+
+    let address = Arc::new(Mutex::new(None));
+    let _server = handle.spawn(serve(handle.clone(), address.clone()));
+    let place = loop {
+        if let Some(place) = *address.lock() {
+            break place;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    for clients in [1u32, 32] {
+        let count = 40_000 / clients;
+        let start = Instant::now();
+        let mut threads = Vec::new();
+        for _ in 0..clients {
+            threads.push(thread::spawn(move || round_trips(place, count)));
+        }
+        for thread in threads {
+            thread.join();
+        }
+        println!("{clients} clients");
+        report("  round trips of 64 bytes", (count * clients) as u64, start.elapsed());
+    }
+}
