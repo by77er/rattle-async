@@ -2,20 +2,21 @@
 
 use crate::reactor::Reactor;
 use crate::task::{Boxed, Job, Task};
+use crate::lock::Lock;
 use async_core::pool::{Next, Pool, Refused};
-use std::sync::{Arc, Condvar, KeyedMutex};
+use std::sync::{Arc, Condvar};
 use std::vec::Vec;
 
 #[derive(Drop)]
 pub(crate) struct Shared {
-    pool: KeyedMutex<Pool<Job, Arc<Task>>>,
+    pool: Lock<Pool<Job, Arc<Task>>>,
     changed: Condvar,
     pub(crate) reactor: Reactor,
 }
 
 impl Shared {
     pub(crate) fn new(reactor: Reactor) -> Shared {
-        Shared { pool: KeyedMutex::new(Pool::new()), changed: Condvar::new(), reactor }
+        Shared { pool: Lock::new(Pool::new()), changed: Condvar::new(), reactor }
     }
 
     /// If the runtime is shutting down, this drops the future at once.
@@ -24,11 +25,11 @@ impl Shared {
     pub(crate) fn spawn(&self, future: Boxed) -> Option<Arc<Task>> {
         let mut future = future;
         loop {
-            let id = self.pool.with(|pool| pool.next_id());
+            let id = self.pool.with(|pool| total_if { ⊤ } panics_only_if { ⊥ } { pool.next_id() });
             let job = Job::new(id, future);
             let task = job.task.clone();
             let handle = task.clone();
-            match self.pool.with(move |pool| pool.admit(id, handle, job)) {
+            match self.pool.with(move |pool| total_if { ⊤ } panics_only_if { ⊥ } { pool.admit(id, handle, job) }) {
                 Ok(()) => {
                     self.changed.notify_one();
                     return Some(task);
@@ -43,7 +44,7 @@ impl Shared {
     #[partial]
     #[never_panics]
     pub(crate) fn push(&self, job: Job) {
-        self.pool.with(move |pool| pool.push(job));
+        self.pool.with(move |pool| total_if { ⊤ } panics_only_if { ⊥ } { pool.push(job) });
         self.changed.notify_one();
     }
 
@@ -59,7 +60,7 @@ impl Shared {
     #[partial]
     #[never_panics]
     pub(crate) fn remove(&self, id: u64) -> Option<Arc<Task>> {
-        let (handle, can_stop) = self.pool.with(move |pool| pool.remove(id));
+        let (handle, can_stop) = self.pool.with(move |pool| total_if { ⊤ } panics_only_if { ⊥ } { pool.remove(id) });
         if can_stop {
             self.changed.notify_all();
         }
@@ -72,7 +73,7 @@ impl Shared {
     pub(crate) fn work(self: &Arc<Self>) {
         loop {
             let listener = self.changed.listen();
-            match self.pool.with(|pool| pool.next()) {
+            match self.pool.with(Pool::next) {
                 Next::Run(job) => {
                     if let Some(job) = job.run(self) {
                         self.push(job);
@@ -88,7 +89,7 @@ impl Shared {
     #[partial]
     #[never_panics]
     pub(crate) fn close(&self) -> Vec<Arc<Task>> {
-        let tasks = self.pool.with(|pool| pool.close());
+        let tasks = self.pool.with(Pool::close);
         for task in &tasks {
             self.cancel(task);
         }

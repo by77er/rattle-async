@@ -4,6 +4,7 @@
 
 mod executor;
 mod join;
+mod lock;
 pub mod net;
 mod reactor;
 mod runtime;

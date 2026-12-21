@@ -1,5 +1,6 @@
 //! Watches sockets and the clock, and wakes the tasks that wait for them.
 
+use crate::lock::Lock;
 use async_core::direction::Wait;
 use async_core::sources::{Side, Sources};
 use async_core::timers::{self, Timers};
@@ -7,7 +8,6 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::linux;
 use std::os::unix::net::UnixStream;
-use std::sync::KeyedMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Waker;
 use std::time::Instant;
@@ -33,8 +33,8 @@ pub(crate) struct Reactor {
     /// A byte on it ends the reactor's sleep.
     bell: UnixStream,
     heard: UnixStream,
-    sources: KeyedMutex<Sources<Waker>>,
-    timers: KeyedMutex<Timers<Waker>>,
+    sources: Lock<Sources<Waker>>,
+    timers: Lock<Timers<Waker>>,
     is_over: AtomicBool,
     start: Instant,
 }
@@ -72,8 +72,8 @@ impl Reactor {
             epoll,
             bell,
             heard,
-            sources: KeyedMutex::new(Sources::new()),
-            timers: KeyedMutex::new(Timers::new()),
+            sources: Lock::new(Sources::new()),
+            timers: Lock::new(Timers::new()),
             is_over: AtomicBool::new(false),
             start: Instant::now(),
         };
@@ -95,11 +95,11 @@ impl Reactor {
     #[partial]
     #[unconfined]
     pub(crate) fn register<S: AsRawFd>(&self, socket: &S) -> io::Result<u64> {
-        let Some(id) = self.sources.with(|sources| sources.add()) else {
+        let Some(id) = self.sources.with(Sources::add) else {
             return Err(io::Error::from(io::ErrorKind::OutOfMemory));
         };
         if let Err(error) = self.watch(socket, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, id) {
-            let _source = self.sources.with(|sources| sources.remove(id));
+            let _source = self.sources.with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.remove(id) });
             return Err(error);
         }
         Ok(id)
@@ -109,18 +109,18 @@ impl Reactor {
     #[unconfined]
     pub(crate) fn deregister<S: AsRawFd>(&self, socket: &S, id: u64) {
         let _ = linux::epoll_ctl_del(self.epoll.as_raw_fd().cast_unsigned(), 2, socket.as_raw_fd().cast_unsigned());
-        let _source = self.sources.with(|sources| sources.remove(id));
+        let _source = self.sources.with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.remove(id) });
     }
 
     #[partial]
     pub(crate) fn clear(&self, id: u64, side: Side) {
-        self.sources.with(|sources| sources.clear(id, side));
+        self.sources.with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.clear(id, side) });
     }
 
     /// Whether to try again now. If not, the waker is stored.
     #[partial]
     pub(crate) fn wait(&self, id: u64, side: Side, waker: Waker) -> bool {
-        match self.sources.with(move |sources| sources.wait(id, side, waker)) {
+        match self.sources.with(move |sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.wait(id, side, waker) }) {
             Wait::Ready(_waker) => true,
             Wait::Stored(_old) => false,
         }
@@ -128,12 +128,12 @@ impl Reactor {
 
     #[partial]
     pub(crate) fn forget(&self, id: u64, side: Side) {
-        let _waker = self.sources.with(|sources| sources.forget(id, side));
+        let _waker = self.sources.with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.forget(id, side) });
     }
 
     #[partial]
     fn fire(&self, id: u64, side: Side) {
-        if let Some(waker) = self.sources.with(|sources| sources.fire(id, side)) {
+        if let Some(waker) = self.sources.with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.fire(id, side) }) {
             waker.wake();
         }
     }
@@ -148,14 +148,14 @@ impl Reactor {
 
     #[partial]
     pub(crate) fn timer_id(&self) -> u64 {
-        self.timers.with(|timers| timers.take_id())
+        self.timers.with(Timers::take_id)
     }
 
     #[partial]
     #[unconfined]
     pub(crate) fn set_timer(&self, time: u64, id: u64, waker: Waker) {
         let key = timers::key_of(time, id);
-        let (_old, is_first) = self.timers.with(move |timers| {
+        let (_old, is_first) = self.timers.with(move |timers| total_if { ⊤ } panics_only_if { ⊥ } {
             let is_first = match timers.earliest() {
                 Some(earliest) => time < earliest,
                 None => true,
@@ -170,7 +170,7 @@ impl Reactor {
     #[partial]
     pub(crate) fn forget_timer(&self, time: u64, id: u64) {
         let key = timers::key_of(time, id);
-        let _waker = self.timers.with(move |timers| timers.forget(key));
+        let _waker = self.timers.with(move |timers| total_if { ⊤ } panics_only_if { ⊥ } { timers.forget(key) });
     }
 
     /// Ends the reactor's sleep, or its next one. If the socket is full, it has bytes that do that.
@@ -203,7 +203,7 @@ impl Reactor {
                 index += 1;
             }
             let now = self.now();
-            while let Some(waker) = self.timers.with(|timers| timers.take_due(now)) {
+            while let Some(waker) = self.timers.with(|timers| total_if { ⊤ } panics_only_if { ⊥ } { timers.take_due(now) }) {
                 waker.wake();
             }
         }
@@ -243,7 +243,7 @@ impl Reactor {
     #[partial]
     #[unconfined]
     fn timeout(&self) -> u32 {
-        let Some(earliest) = self.timers.with(|timers| timers.earliest()) else {
+        let Some(earliest) = self.timers.with(|timers| total_if { ⊤ } panics_only_if { ⊥ } { timers.earliest() }) else {
             return u32::MAX;
         };
         let now = self.now();

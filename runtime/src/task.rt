@@ -1,13 +1,14 @@
 //! Tasks, and what a thread does with one that is ready.
 
-ghost { from Rattle.async_core.specs.Stages use IsToken, scheduled };
+ghost { from Rattle.async_core.specs.Stages use IsToken, running, scheduled };
 
 use crate::executor::Shared;
+use crate::lock::Lock;
 use async_core::state::State;
 use std::algebra::Half;
 use std::future::Future;
 use std::pin::PinBox;
-use std::sync::{Arc, KeyedMutex};
+use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
 pub(crate) type Boxed = PinBox<dyn Future<Output = ()> + Send + Drop>;
@@ -15,7 +16,7 @@ pub(crate) type Boxed = PinBox<dyn Future<Output = ()> + Send + Drop>;
 /// A task. Its future is in the state while it waits, and otherwise in the task's one `Job`.
 #[derive(Drop)]
 pub(crate) struct Task {
-    pub(crate) state: KeyedMutex<State<Boxed>>,
+    pub(crate) state: Lock<State<Boxed>>,
     pub(crate) id: u64,
 }
 
@@ -24,7 +25,7 @@ impl Task {
     #[partial]
     #[never_panics]
     fn wake(self: &Arc<Task>) -> Option<Job> {
-        let (future, token) = self.state.with(|state| state.wake())?;
+        let (future, token) = self.state.with(State::wake)?;
         Some(Job { task: self.clone(), future, token })
     }
 
@@ -32,7 +33,7 @@ impl Task {
     #[partial]
     #[never_panics]
     pub(crate) fn cancel(self: &Arc<Task>) -> Option<Job> {
-        let (future, token) = self.state.with(|state| state.cancel())?;
+        let (future, token) = self.state.with(State::cancel)?;
         Some(Job { task: self.clone(), future, token })
     }
 }
@@ -43,13 +44,13 @@ pub(crate) struct Job {
     pub(crate) task: Arc<Task>,
     pub(crate) future: Boxed,
     pub(crate) token: Half,
-    ghost fits: { IsToken scheduled task.state.first.mine token },
+    ghost fits: { IsToken scheduled task.state.value.first.mine token },
 }
 
 impl Job {
     pub(crate) fn new(id: u64, future: Boxed) -> Job {
         let (state, token) = State::new();
-        Job { task: Arc::new(Task { state: KeyedMutex::new(state), id }), future, token }
+        Job { task: Arc::new(Task { state: Lock::new(state), id }), future, token }
     }
 
     /// Polls the task once, or drops its future if it is canceled. The job comes back if the task is still ready.
@@ -57,17 +58,17 @@ impl Job {
     #[unconfined]
     pub(crate) fn run(self, shared: &Arc<Shared>) -> Option<Job> {
         let Job { task, mut future, mut token } = self;
-        let is_canceled = task.state.with(|state| state.begin(&mut token));
+        let is_canceled = task.state.with(|state| requires { IsToken scheduled state.old.mine token.old } total_if { ⊤ } panics_only_if { ⊥ } { state.begin(&mut token) });
         if !is_canceled {
             let waker = Waker::from(Arc::new(Alarm { task: task.clone(), shared: shared.clone() }));
             let mut context = Context::from_waker(&waker);
             if let Poll::Pending = future.as_mut().poll(&mut context) {
-                let (future, token) = task.state.with(move |state| state.settle(future, token))?;
+                let (future, token) = task.state.with(move |state| requires { IsToken running state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.settle(future, token) })?;
                 return Some(Job { task, future, token });
             }
         }
         drop(future);
-        task.state.with(move |state| state.finish(token));
+        task.state.with(move |state| requires { IsToken running state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.finish(token) });
         let _handle = shared.remove(task.id);
         None
     }
