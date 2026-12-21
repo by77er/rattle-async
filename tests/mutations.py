@@ -18,7 +18,8 @@ import tempfile
 
 STATE, SHELF, TASKS = "core/src/state.rt", "core/src/shelf.rt", "core/src/tasks.rt"
 SIDE, TIMERS, SOURCES = "core/src/direction.rt", "core/src/timers.rt", "core/src/sources.rt"
-EXECUTOR, TASK, JOIN, NET = (f"runtime/src/{name}.rt" for name in ("executor", "task", "join", "net"))
+SEAT = "core/src/seat.rt"
+EXECUTOR, TASK, JOIN, NET, REACTOR = (f"runtime/src/{name}.rt" for name in ("executor", "task", "join", "net", "reactor"))
 
 # What it breaks, the file, the text to replace, and the new text.
 MUTATIONS = [
@@ -66,19 +67,40 @@ MUTATIONS = [
     ("a worker sleeps through the end", SHELF, "if !self.jobs.is_empty() || self.is_over {", "if !self.jobs.is_empty() {"),
     ("a push leaves the worker asleep", SHELF,
      "let bell = self.take_bell();\n        self.jobs.push_back(job);", "let bell = None;\n        self.jobs.push_back(job);"),
-    ("a push forgets to ring", EXECUTOR, "        ring(bell);\n        count > 1", "        count > 1"),
+    ("a push forgets to ring", EXECUTOR, "        self.ring(bell);\n        if count > 1", "        if count > 1"),
     ("a thief loses what it took", SHELF, "put_first(&mut self.jobs, rest);", "let _rest = rest;"),
     ("a thief leaves what it took out", SHELF,
      "Haul::Took(Stolen { first, rest: taken })", "Haul::Took(Stolen { first, rest: VecDeque::new() })"),
     ("a worker searches on after the end", SHELF, "            None if self.is_over => Next::Stop,\n", ""),
     ("a worker's thread ends while the runtime goes on", EXECUTOR,
-     "            turn = busy.done();", "            let _turn = busy.done();\n            return;"),
+     "                Done::Go(turn) => turn,", "                Done::Go(_turn) => return,"),
     ("a worker sleeps and leaves no bell", EXECUTOR,
-     "Haul::Nothing(search) => Err(self.sleep(me, search.give_up())),",
-     "Haul::Nothing(search) => {\n                let _tired = search.give_up();\n                thread::park();\n"
-     "                Err(Turn(()))\n            }"),
+     "            thread::park();\n        }\n    }", "            thread::park();\n        }\n    }\n\n"
+     "    #[partial]\n    #[unconfined]\n    fn doze(&self, ready: Ready) -> Risen {\n        thread::park();\n"
+     "        Risen { seat: ready.seat }\n    }"),
+    ("a worker sleeps and doesn't ask for the seat", EXECUTOR,
+     "self.sleep(me, self.reactor.ask(tired))", "self.sleep(me, tired)"),
+    ("a worker keeps the seat while it works", REACTOR,
+     "            Err(risen) => self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.leave(risen) }),",
+     "            Err(_risen) => self.desk.with(move |_desk| total_if { ⊤ } panics_only_if { ⊥ } { Turn::fresh() }),"),
+    ("a worker loses the seat", SEAT, "            self.has_seat = true;\n", ""),
+    ("two workers get the seat", SEAT, "            self.has_seat = false;\n", ""),
+    ("a worker that asks for the seat doesn't get it", SEAT,
+     "Ready { seat: self.take() }", "let _ = self;\n        Ready { seat: None }"),
+    ("a worker looks for events without the seat", EXECUTOR,
+     "            thread::park();\n        }", "            let _events = self.reactor.wait_for_events(asleep.seat(), true);\n        }"),
+    ("a busy worker never looks for events", SHELF, "if count < POLLS {", "if true {"),
+    ("a busy worker forgets how often it polled", SHELF, "Turn { polls: Polls { count } }", "Turn { polls: Polls { count: 0 } }"),
+    ("a thief forgets how often it polled", SHELF, "(Held(first, polls), bell)", "(Held(first, Polls { count: 0 }), bell)"),
+    ("the bell of the worker that waits for events is for `park`", SHELF,
+     "Some(_) => Bell::Reactor,", "Some(_) => Bell::Thread(thread),"),
+    ("the bell of a worker in `park` goes to the reactor", SHELF,
+     "None => Bell::Thread(thread),", "None => Bell::Reactor,"),
+    ("a timer doesn't say that a worker waits for events", SEAT, "        !self.has_seat\n", "        self.has_seat\n"),
+    ("a worker leaves its bell when an event wakes it", SHELF,
+     "(Risen { seat }, mem::replace(&mut self.sleeper, None))", "(Risen { seat }, None)"),
     ("a worker thinks that somebody took its bell", EXECUTOR,
-     "Err(still) => asleep = still,", "Err(_still) => return Turn(()),"),
+     "Err(still) => asleep = still,", "Err(_still) => return Risen { seat: None },"),
     ("the workers stop after the first list has reported", TASKS, "let is_last = self.left == 1;", "let is_last = true;"),
     ("the end of the last list isn't counted", EXECUTOR,
      "            if let Some(emptied) = emptied {\n                self.close_one(emptied);\n            }\n",
@@ -121,7 +143,7 @@ MUTATIONS = [
      "{ let _ = self.tasks.with(|tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.has_tasks() });"
      " (shelf.push(job), shelf.len()) });"),
     ("a worker is woken under a lock", EXECUTOR,
-     "{ (shelf.push(job), shelf.len()) });", "{ ring(shelf.push(job)); (None, shelf.len()) });"),
+     "{ shelf.rest(ready, thread) }", "{ thread.unpark(); shelf.rest(ready, thread) }"),
     ("a waker rings under a lock", JOIN,
      "let (outcome, _waker) = self.slot.with(move |slot| total_if { ⊤ } panics_only_if { ⊥ } { slot.take(waker) });",
      "let outcome = self.slot.with(move |slot| total_if { ⊤ } panics_only_if { ⊥ } { slot.take(waker).0 });"),
@@ -146,6 +168,9 @@ MUTATIONS = [
 ]
 
 MADE_UP = "\nfn made_up<T>() -> Content<T> {\n    loop {}\n}\n"
+
+# How many threads each check has.
+THREADS = os.environ.get("THREADS", "6")
 
 CRATES = {"core": "async_core", "runtime": "rattle_async"}
 
@@ -172,7 +197,7 @@ def refusal(root, work, states, mutation):
     path.chmod(0o644)
     path.write_text(source)
     run = subprocess.run(
-        ["nice", "-n", "15", f"{package}/{trial}"], cwd=copy / "_main", text=True, capture_output=True,
+        ["nice", "-n", "15", f"{package}/{trial}", "--threads", THREADS], cwd=copy / "_main", text=True, capture_output=True,
         env={**os.environ, "RATTLE_DEV_STATE": str(copy / "state")}, check=False)
     output = run.stdout + run.stderr
     if run.returncode == 0:
@@ -193,7 +218,7 @@ def main():
         # Each broken version starts from the state of the right one, so just what changed is checked again.
         states = pathlib.Path(states)
         for package, crate in CRATES.items():
-            subprocess.run(["bazel", "run", "--ui_event_filters=-info", "--noshow_progress", f"//{package}:{crate}.dev"],
+            subprocess.run(["bazel", "run", "--ui_event_filters=-info", "--noshow_progress", f"//{package}:{crate}.dev", "--", "--threads", THREADS],
                            cwd=root, check=True, stdout=subprocess.DEVNULL,
                            env={**os.environ, "RATTLE_DEV_STATE": str(states / package)})
         for mutation, error in zip(chosen, pool.map(lambda it: refusal(root, work, states, it), chosen)):

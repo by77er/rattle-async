@@ -1,6 +1,6 @@
 -- What each call does to a worker's queue. `shelf.rt` has these in its contracts, and `Workers.antt` in its steps.
 from Rattle.async_core.types use
-    Look, Nothing, Run, Search, Sleep, Stop, Took, shelf-Asleep as Asleep, shelf-Risen as Risen, shelf-Haul as Haul, shelf-Next as Next,
+    Look, Nothing, Reactor, Run, Search, Sleep, Stop, Thread, Took, shelf-Asleep as Asleep, shelf-Bell as Bell, shelf-Risen as Risen, shelf-Haul as Haul, shelf-Next as Next,
     shelf-Rest as Rest, shelf-Shelf as Shelf
 from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, ℕ, ◌+◌, ◌≡◌, ◌⊎◌
 from std.Bool use Bool, false, true
@@ -50,3 +50,13 @@ mod _ {J B : Type 0} where
 
   abbrev pub Closed : (old new : Shelf J B) → Type 0
   Closed old new = (new.jobs ≡ old.jobs) × (new.is_over ≡ true) × (new.sleeper ≡ None)
+
+  -- It is `Called`, and then `Woke`.
+  abbrev pub Rose : (old new : Shelf J B) → Type 0
+  Rose old new = (new.jobs ≡ old.jobs) × (new.is_over ≡ old.is_over) × (new.sleeper ≡ None)
+
+mod _ {S T : Type 0} where
+  -- A worker with the seat waits for events, and any other one in `park`.
+  abbrev pub bell_for : Option S → T → Bell T
+  bell_for None thread = Thread thread
+  bell_for (Some _) thread = Reactor

@@ -12,7 +12,7 @@
 //! be dropped, so the compiler would refuse a path that loses one.
 
 ghost { from Rattle.async_core.types use Go, Look, Nothing, Run, Search, Sleep, Stop, Took, Visit };
-ghost { from Rattle.async_core.specs.Shelves use Called, Closed, Landed, Looked, NoneWaits, Pushed, Rested, Robbed, Woke };
+ghost { from Rattle.async_core.specs.Shelves use Called, Closed, Landed, Looked, NoneWaits, Pushed, Rested, Robbed, Rose, Woke, bell_for };
 ghost { from native.List use length };
 
 use crate::seat::Seat;
@@ -89,6 +89,14 @@ pub struct Ready {
     pub(crate) seat: Option<Seat>,
 }
 
+/// What ends a worker's sleep.
+#[derive(Drop)]
+pub enum Bell<T> {
+    Thread(T),
+    /// The worker has the seat, and waits for events.
+    Reactor,
+}
+
 /// The worker's bell is in its queue.
 pub struct Asleep {
     seat: Option<Seat>,
@@ -156,6 +164,20 @@ impl Turn {
 impl Ready {
     pub fn seat(&self) -> Option<&Seat> {
         self.seat.as_ref()
+    }
+}
+
+impl<J, T: Drop> Shelf<J, Bell<T>> {
+    /// The worker sleeps if there is nothing to do, and leaves the bell that wakes it where it will wait.
+    pub fn rest(&mut self, ready: Ready, thread: T) -> Rest<Bell<T>>
+        ensures step { Rested result (bell_for ready.seat thread) self.old self.new }
+        ensures seat { elim result [ | Sleep asleep ↦ asleep.seat ≡ ready.seat | Look risen _ ↦ risen.seat ≡ ready.seat ] }
+    {
+        let bell = match &ready.seat {
+            None => Bell::Thread(thread),
+            Some(_) => Bell::Reactor,
+        };
+        self.rest_with(ready, bell)
     }
 }
 
@@ -267,7 +289,7 @@ impl<J, B> Shelf<J, B> {
     }
 
     /// Leaves the bell here, and then the worker may sleep.
-    pub fn rest(&mut self, ready: Ready, bell: B) -> Rest<B>
+    fn rest_with(&mut self, ready: Ready, bell: B) -> Rest<B>
         ensures step { Rested result bell self.old self.new }
         ensures seat { elim result [ | Sleep asleep ↦ asleep.seat ≡ ready.seat | Look risen _ ↦ risen.seat ≡ ready.seat ] }
     {
@@ -297,6 +319,15 @@ impl<J, B> Shelf<J, B> {
         }
         let Asleep { seat } = asleep;
         Ok(Risen { seat })
+    }
+
+    /// The worker is awake by itself, because of an event. If its bell is still there, it takes it back.
+    pub fn rise(&mut self, asleep: Asleep) -> (Risen, Option<B>)
+        ensures step { Rose self.old self.new }
+        ensures seat { result.0.seat ≡ asleep.seat }
+    {
+        let Asleep { seat } = asleep;
+        (Risen { seat }, mem::replace(&mut self.sleeper, None))
     }
 
     /// Wakes the worker for no job here, so that it looks for one to steal.
