@@ -10,10 +10,11 @@ local_path_override(
     path = "../ext/rattle/rattle",
 )
 
-# rules_rust reads only the root module's settings. These are Rattle's own, for its proof checker.
+# rules_rust reads only the root module's settings, so a module that uses this one needs these too. They are Rattle's
+# own, for its proof checker.
 bazel_dep(name = "rules_rust", version = "0.74.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")
-rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust", dev_dependency = True)
 rust.toolchain(
     edition = "2024",
     extra_exec_rustc_flags = ["-Clink-arg=-fuse-ld=bfd"],
@@ -25,4 +26,7 @@ rust.toolchain(
     versions = ["nightly/2026-08-15"],
 )
 use_repo(rust, "rust_toolchains")
-register_toolchains("@rust_toolchains//:all")
+register_toolchains(
+    "@rust_toolchains//:all",
+    dev_dependency = True,
+)
