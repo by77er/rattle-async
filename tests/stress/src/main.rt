@@ -1,0 +1,371 @@
+//! Runs the runtime hard. Each check names what it tests, and a failed one ends the program with 1.
+
+#![targets("x86_64-linux")]
+
+use rattle_async::net::TcpStream;
+use rattle_async::time::timeout;
+use rattle_async::{Handle, Runtime};
+use std::future::Future;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr};
+use std::println;
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::vec;
+use std::vec::Vec;
+
+#[partial]
+#[unconfined]
+fn check(name: &str, holds: bool) {
+    if !holds {
+        println!("FAILED: {name}");
+        process::exit(1);
+    }
+    println!("ok: {name}");
+}
+
+#[partial]
+#[unconfined]
+fn start(threads: usize) -> Runtime {
+    match Runtime::new(threads) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            println!("can't start the runtime: {error}");
+            process::exit(1)
+        }
+    }
+}
+
+/// Is pending this many times, and wakes its task at once, while it is still being polled.
+#[derive(Drop)]
+struct Yield(u32);
+
+impl Future for Yield {
+    type Output = ();
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
+        if self.0 == 0 {
+            return Poll::Ready(());
+        }
+        self.0 -= 1;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+/// Counts its drops.
+struct Counted(Arc<AtomicU64>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn add(sum: Arc<AtomicU64>, number: u64) -> u64 {
+    Yield((number % 7) as u32).await;
+    sum.fetch_add(number, Ordering::SeqCst);
+    number
+}
+
+#[partial]
+#[unconfined]
+async fn add_all(handle: Handle, sum: Arc<AtomicU64>, count: u64) -> u64 {
+    let mut handles = Vec::new();
+    for number in 0..count {
+        handles.push(handle.spawn(add(sum.clone(), number)));
+    }
+    let mut total = 0u64;
+    while let Some(handle) = handles.pop() {
+        if let Ok(number) = handle.await {
+            total = total.wrapping_add(number);
+        }
+    }
+    total
+}
+
+#[partial]
+#[unconfined]
+fn many_tasks() {
+    let runtime = start(8);
+    let sum = Arc::new(AtomicU64::new(0));
+    let total = runtime.run(add_all(runtime.handle().clone(), sum.clone(), 100_000));
+    check("each task runs once", sum.load(Ordering::SeqCst) == 4_999_950_000);
+    check("each joiner gets its task's result", total == Ok(4_999_950_000));
+}
+
+#[partial]
+#[unconfined]
+async fn hold(handle: Handle, counted: Counted) {
+    handle.sleep(Duration::from_secs(3600)).await;
+    drop(counted);
+}
+
+#[partial]
+#[unconfined]
+fn cancellation() {
+    let runtime = start(4);
+    let drops = Arc::new(AtomicU64::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..1000 {
+        handles.push(runtime.handle().spawn(hold(runtime.handle().clone(), Counted(drops.clone()))));
+    }
+    for (index, handle) in handles.iter().enumerate() {
+        if index % 2 == 0 {
+            handle.cancel();
+            handle.cancel();
+        }
+    }
+    let mut canceled = 0;
+    for (index, handle) in handles.into_iter().enumerate() {
+        if index % 2 == 0 {
+            if handle.wait().is_err() {
+                canceled += 1;
+            }
+        }
+    }
+    check("a canceled task says so", canceled == 500);
+    check("a canceled task is cleaned up once", drops.load(Ordering::SeqCst) == 500);
+
+    let handle = runtime.handle().clone();
+    let begin = Instant::now();
+    drop(runtime);
+    check("shutdown cleans up every other task once", drops.load(Ordering::SeqCst) == 1000);
+    check("shutdown ends soon", begin.elapsed() < Duration::from_secs(5));
+
+    let late = handle.spawn(hold(handle.clone(), Counted(drops.clone())));
+    check("a runtime that has shut down refuses a task", late.wait().is_err());
+    check("and drops its future", drops.load(Ordering::SeqCst) == 1001);
+}
+
+#[partial]
+#[unconfined]
+async fn sleep_for(handle: Handle, millis: u64) -> bool {
+    let start = Instant::now();
+    let duration = Duration::from_millis(millis);
+    handle.sleep(duration).await;
+    start.elapsed() >= duration
+}
+
+#[partial]
+#[unconfined]
+async fn race(handle: Handle) -> (bool, bool) {
+    let slow = timeout(&handle, Duration::from_millis(20), handle.sleep(Duration::from_secs(3600))).await;
+    let quick = timeout(&handle, Duration::from_secs(3600), handle.sleep(Duration::from_millis(20))).await;
+    (slow.is_err(), quick.is_ok())
+}
+
+#[partial]
+#[unconfined]
+fn timers() {
+    let runtime = start(4);
+    let begin = Instant::now();
+    let mut handles = Vec::new();
+    for millis in 0..500 {
+        handles.push(runtime.handle().spawn(sleep_for(runtime.handle().clone(), 500 - millis)));
+    }
+    let mut good = 0;
+    for handle in handles {
+        if handle.wait() == Ok(true) {
+            good += 1;
+        }
+    }
+    check("no timer is early", good == 500);
+    check("no timer is very late", begin.elapsed() < Duration::from_secs(2));
+    check("timeouts", runtime.run(race(runtime.handle().clone())) == Ok((true, true)));
+}
+
+/// A flag that one side sets while the other waits. It loses a task if the runtime loses a wake.
+#[derive(Drop)]
+struct Baton {
+    state: Mutex<(u64, Option<Waker>)>,
+}
+
+impl Baton {
+    #[partial]
+    #[unconfined]
+    fn pass(&self) {
+        let waker = {
+            let mut state = self.state.lock();
+            state.0 += 1;
+            state.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Reaches(Arc<Baton>, u64);
+
+impl Future for Reaches {
+    type Output = ();
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
+        let waker = context.waker().clone();
+        let _old = {
+            let mut state = self.0.state.lock();
+            if state.0 >= self.1 {
+                return Poll::Ready(());
+            }
+            state.1.replace(waker)
+        };
+        Poll::Pending
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+#[partial]
+#[unconfined]
+async fn play(mine: Arc<Baton>, other: Arc<Baton>, rounds: u64) {
+    for round in 1..rounds {
+        other.pass();
+        Reaches(mine.clone(), round).await;
+    }
+}
+
+#[partial]
+#[unconfined]
+fn wakes() {
+    let runtime = start(8);
+    let mut handles = Vec::new();
+    for _ in 0..32 {
+        let left = Arc::new(Baton { state: Mutex::new((0, None)) });
+        let right = Arc::new(Baton { state: Mutex::new((0, None)) });
+        handles.push(runtime.handle().spawn(play(left.clone(), right.clone(), 20_000)));
+        handles.push(runtime.handle().spawn(play(right, left, 20_000)));
+    }
+    let mut done = 0;
+    for handle in handles {
+        if handle.wait().is_ok() {
+            done += 1;
+        }
+    }
+    check("no wake is lost", done == 64);
+}
+
+#[partial]
+#[unconfined]
+async fn echo(mut stream: TcpStream) {
+    let mut buffer = vec![0; 1000];
+    loop {
+        let Ok(count) = stream.read(&mut buffer).await else {
+            return;
+        };
+        if count == 0 || stream.write_all(&buffer[..count]).await.is_err() {
+            return;
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn serve(handle: Handle, address: Arc<Mutex<Option<SocketAddr>>>) {
+    let Ok(mut listener) = handle.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))) else {
+        return;
+    };
+    {
+        *address.lock() = listener.local_addr().ok();
+    }
+    loop {
+        if let Ok((stream, _)) = listener.accept().await {
+            let _task = handle.spawn(echo(stream));
+        }
+    }
+}
+
+/// Sends more than the socket's buffers hold, so that the server has to wait to write.
+#[partial]
+#[unconfined]
+fn talk(address: SocketAddr, seed: u8) -> bool {
+    let Ok(mut stream) = std::net::TcpStream::connect(address) else {
+        return false;
+    };
+    let Ok(mut writer) = stream.try_clone() else {
+        return false;
+    };
+    let writing = thread::spawn(move || {
+        let mut chunk = vec![0u8; 100_000];
+        for index in 0..chunk.len() {
+            chunk[index] = (index as u8).wrapping_mul(31).wrapping_add(seed);
+        }
+        for _ in 0..50 {
+            if writer.write_all(&chunk).is_err() {
+                return;
+            }
+        }
+        let _ = writer.shutdown(Shutdown::Write);
+    });
+    let mut buffer = vec![0u8; 65_536];
+    let mut place = 0usize;
+    loop {
+        let Ok(count) = stream.read(&mut buffer) else {
+            return false;
+        };
+        if count == 0 {
+            break;
+        }
+        for byte in &buffer[..count] {
+            if *byte != ((place % 100_000) as u8).wrapping_mul(31).wrapping_add(seed) {
+                return false;
+            }
+            place += 1;
+        }
+    }
+    writing.join();
+    place == 5_000_000
+}
+
+#[partial]
+#[unconfined]
+fn sockets() {
+    let runtime = start(4);
+    let address = Arc::new(Mutex::new(None));
+    let _server = runtime.handle().spawn(serve(runtime.handle().clone(), address.clone()));
+    let place = loop {
+        if let Some(place) = *address.lock() {
+            break place;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    let mut clients = Vec::new();
+    for seed in 0..32 {
+        clients.push(thread::spawn(move || talk(place, seed)));
+    }
+    let mut good = 0;
+    for client in clients {
+        if client.join() {
+            good += 1;
+        }
+    }
+    check("every byte comes back in order", good == 32);
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    many_tasks();
+    cancellation();
+    timers();
+    wakes();
+    sockets();
+    println!("all is well");
+}

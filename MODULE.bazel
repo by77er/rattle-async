@@ -12,6 +12,7 @@ local_path_override(
 
 # rules_rust reads only the root module's settings. These are Rattle's own, for its proof checker.
 bazel_dep(name = "rules_rust", version = "0.74.0")
+bazel_dep(name = "rules_shell", version = "0.8.0")
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(
     edition = "2024",

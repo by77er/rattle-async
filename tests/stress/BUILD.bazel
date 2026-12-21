@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# It runs the runtime hard, and exits with 1 if a check fails.
+rattle_binary(
+    name = "stress",
+    o3 = True,
+    proved = False,
+    deps = [
+        "//runtime:rattle_async",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "stress_test",
+    timeout = "short",
+    srcs = ["run.sh"],
+    args = ["$(rootpath :stress)"],
+    data = [":stress"],
+    tags = ["requires-network"],
+)

@@ -88,6 +88,7 @@ fn at_most(answer: io::Result<usize>, limit: usize) -> io::Result<usize>
     }
 }
 
+#[derive(Drop)]
 pub struct TcpListener(Watched<net::TcpListener>);
 
 impl TcpListener {
@@ -122,6 +123,7 @@ impl TcpListener {
     }
 }
 
+#[derive(Drop)]
 pub struct TcpStream(Watched<net::TcpStream>);
 
 impl TcpStream {
