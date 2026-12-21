@@ -1,0 +1,68 @@
+-- All that can happen to one task, and what holds of every history.
+--
+-- `Moves` is in the contracts of `State`'s methods, so each call of the real code is one of these steps. A task's
+-- lock puts the calls in some order, and that order is its history.
+from Rattle.async_core.specs.Stages use Stage, done, idle, notified, running, scheduled, settle, stage_of, wake
+from Rattle.async_core.types use state-State as State
+from RattleGenerated.Prelude use ◌≡◌, ◌⊎◌
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+
+pub data Event : Type 0 where
+  woken : Event
+  canceled : Event
+  -- A thread that has the token polls the future, or sees that the task is canceled.
+  began : Event
+  -- The poll was pending.
+  settled : Event
+  -- The future is gone.
+  finished : Event
+
+abbrev pub IsBusy : Stage → Type 0
+IsBusy stage = (stage ≡ running) ⊎ (stage ≡ notified)
+
+mod _ {P : Type 0} where
+  abbrev pub Moves : Event → (old new : State P) → Type 0
+  Moves woken old new =
+      (stage_of new.phase ≡ wake (stage_of old.phase)) × (new.is_canceled ≡ old.is_canceled)
+  Moves canceled old new = (stage_of new.phase ≡ wake (stage_of old.phase)) × (new.is_canceled ≡ true)
+  Moves began old new =
+      (stage_of old.phase ≡ scheduled) × (stage_of new.phase ≡ running) × (new.is_canceled ≡ old.is_canceled)
+  Moves settled old new =
+      IsBusy (stage_of old.phase) × (stage_of new.phase ≡ settle (stage_of old.phase))
+      × (new.is_canceled ≡ old.is_canceled)
+  Moves finished old new =
+      IsBusy (stage_of old.phase) × (stage_of new.phase ≡ done) × (new.is_canceled ≡ old.is_canceled)
+
+  unfoldable pub History : List Event → (old new : State P) → Type 0
+  History [] old new = new ≡ old
+  History (event ∷ later) old new = (next : State P) × Moves event old next × History later next new
+
+unfoldable pub Never : Event → List Event → Type 0
+Never event [] = Unit {0}
+Never event (first ∷ later) = (first ≡ event → ⊥) × Never event later
+
+-- A poll will follow: the task is in the queue, or its thread puts it back there when this poll ends.
+abbrev pub IsOwedPoll : Stage → Type 0
+IsOwedPoll stage = (stage ≡ scheduled) ⊎ (stage ≡ notified)
+
+mod _ (P : Type 0) where
+  -- A wake is never lost: until another poll begins, the task is owed one or it is done.
+  abbrev pub NoWakeIsLost : Type 0
+  NoWakeIsLost = (old new : State P) (later : List Event) → History (woken ∷ later) old new → Never began later
+      → IsOwedPoll (stage_of new.phase) ⊎ (stage_of new.phase ≡ done)
+
+  -- Once a task is canceled, every thread that takes it sees that.
+  abbrev pub CancelSticks : Type 0
+  CancelSticks = (old new : State P) (later : List Event) → History (canceled ∷ later) old new
+      → new.is_canceled ≡ true
+
+  -- Between two polls, the first one ends.
+  abbrev pub PollsAreApart : Type 0
+  PollsAreApart = (old new : State P) (later : List Event) → History (began ∷ later) old new
+      → Never settled later → Never began later
+
+  -- A task finishes at most once, and isn't polled after that.
+  abbrev pub EndIsFinal : Type 0
+  EndIsFinal = (old new : State P) (later : List Event) → History (finished ∷ later) old new
+      → (stage_of new.phase ≡ done) × Never began later × Never finished later

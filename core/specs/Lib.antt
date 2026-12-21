@@ -2,3 +2,4 @@ pub mod Pools
 pub mod Sources
 pub mod Stages
 pub mod Tables
+pub mod TaskHistory

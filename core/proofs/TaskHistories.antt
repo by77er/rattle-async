@@ -1,0 +1,95 @@
+-- Each is by induction on the history.
+from Rattle.async_core.specs.Stages use Stage, done, idle, notified, running, scheduled, settle, stage_of, wake
+from Rattle.async_core.specs.TaskHistory use
+    CancelSticks, EndIsFinal, Event, History, IsBusy, IsOwedPoll, Moves, Never, NoWakeIsLost, PollsAreApart, began,
+    canceled, finished, settled, woken
+from Rattle.async_core.types use state-State as State
+from RattleGenerated.Prelude use ◌≡◌, ◌⊎◌
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+
+mod _ {P : Type 0} where
+  stays_owed : (old new : State P) (later : List Event) → History later old new → Never began later
+      → IsOwedPoll (stage_of old.phase) ⊎ (stage_of old.phase ≡ done)
+      → IsOwedPoll (stage_of new.phase) ⊎ (stage_of new.phase ≡ done)
+  unfolding History Never
+  stays_owed old new [] same _ owed = grind only (same, owed)
+  stays_owed old new (woken ∷ later) (next, step, rest) never owed =
+      stays_owed next new later rest never.1 (grind only (step, owed))
+  stays_owed old new (canceled ∷ later) (next, step, rest) never owed =
+      stays_owed next new later rest never.1 (grind only (step, owed))
+  stays_owed old new (began ∷ later) _ never _ = absurd (grind only never)
+  stays_owed old new (settled ∷ later) (next, step, rest) never owed =
+      stays_owed next new later rest never.1 (grind only (step, owed))
+  stays_owed old new (finished ∷ later) (next, step, rest) never owed =
+      stays_owed next new later rest never.1 (grind only (step, owed))
+
+  owed_by_wake : (stage : Stage) → IsOwedPoll (wake stage) ⊎ (wake stage ≡ done)
+  owed_by_wake idle = grind
+  owed_by_wake scheduled = grind
+  owed_by_wake running = grind
+  owed_by_wake notified = grind
+  owed_by_wake done = grind
+
+  stays_canceled : (old new : State P) (later : List Event) → History later old new
+      → old.is_canceled ≡ true → new.is_canceled ≡ true
+  unfolding History Never
+  stays_canceled old new [] same is = grind only (same, is)
+  stays_canceled old new (woken ∷ later) (next, step, rest) is =
+      stays_canceled next new later rest (grind only (step, is))
+  stays_canceled old new (canceled ∷ later) (next, step, rest) is =
+      stays_canceled next new later rest (grind only (step, is))
+  stays_canceled old new (began ∷ later) (next, step, rest) is =
+      stays_canceled next new later rest (grind only (step, is))
+  stays_canceled old new (settled ∷ later) (next, step, rest) is =
+      stays_canceled next new later rest (grind only (step, is))
+  stays_canceled old new (finished ∷ later) (next, step, rest) is =
+      stays_canceled next new later rest (grind only (step, is))
+
+  -- Neither of these is ever scheduled again without a `settled`.
+  stays_busy : (old new : State P) (later : List Event) → History later old new → Never settled later
+      → IsBusy (stage_of old.phase) ⊎ (stage_of old.phase ≡ done)
+      → Never began later
+  unfolding History Never
+  stays_busy old new [] _ _ _ = tt
+  stays_busy old new (woken ∷ later) (next, step, rest) never busy =
+      (grind, stays_busy next new later rest never.1 (grind only (step, busy)))
+  stays_busy old new (canceled ∷ later) (next, step, rest) never busy =
+      (grind, stays_busy next new later rest never.1 (grind only (step, busy)))
+  stays_busy old new (began ∷ later) (next, step, rest) never busy = absurd (grind only (step, busy))
+  stays_busy old new (settled ∷ later) _ never _ = absurd (grind only never)
+  stays_busy old new (finished ∷ later) (next, step, rest) never busy =
+      (grind, stays_busy next new later rest never.1 (grind only (step, busy)))
+
+  stays_done : (old new : State P) (later : List Event) → History later old new
+      → stage_of old.phase ≡ done
+      → (stage_of new.phase ≡ done) × Never began later × Never finished later
+  unfolding History Never
+  stays_done old new [] same is = (grind only (same, is), tt, tt)
+  stays_done old new (woken ∷ later) (next, step, rest) is =
+      let after = stays_done next new later rest (grind only (step, is)) in
+      (after.0, (grind, after.1), (grind, after.2))
+  stays_done old new (canceled ∷ later) (next, step, rest) is =
+      let after = stays_done next new later rest (grind only (step, is)) in
+      (after.0, (grind, after.1), (grind, after.2))
+  stays_done old new (began ∷ later) (next, step, rest) is = absurd (grind only (step, is))
+  stays_done old new (settled ∷ later) (next, step, rest) is = absurd (grind only (step, is))
+  stays_done old new (finished ∷ later) (next, step, rest) is = absurd (grind only (step, is))
+
+mod _ (P : Type 0) where
+  pub no_wake_is_lost : NoWakeIsLost P
+  unfolding History Never
+  no_wake_is_lost old new later (next, step, rest) never =
+      stays_owed next new later rest never (grind only (step, owed_by_wake (stage_of old.phase)))
+
+  pub cancel_sticks : CancelSticks P
+  unfolding History Never
+  cancel_sticks old new later (next, step, rest) = stays_canceled next new later rest (grind only step)
+
+  pub polls_are_apart : PollsAreApart P
+  unfolding History Never
+  polls_are_apart old new later (next, step, rest) never = stays_busy next new later rest never (grind only step)
+
+  pub end_is_final : EndIsFinal P
+  unfolding History Never
+  end_is_final old new later (next, step, rest) = stays_done next new later rest (grind only step)

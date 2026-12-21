@@ -6,7 +6,8 @@
 //! Nothing here asks that a future can be dropped. So the compiler would refuse a path that loses one.
 
 ghost { from Rattle.async_core.types use Done };
-ghost { from Rattle.async_core.specs.Stages use Agrees, GivesIfIdle, IsPolling, IsToken, Settles, done, idle, running, scheduled, settle, stage_of, wake };
+ghost { from Rattle.async_core.specs.Stages use Agrees, GivesIfIdle, IsToken, Settles, idle, running, scheduled, stage_of };
+ghost { from Rattle.async_core.specs.TaskHistory use Moves, began, canceled, finished, settled, woken };
 ghost { from Rattle.core.specs.Threads.Algebra.Halves use Updates };
 
 use std::algebra::Half;
@@ -67,10 +68,9 @@ impl<P> State<P> {
 
     /// Asks for another poll. If the task was idle, the caller gets it and has to queue it.
     pub fn wake(&mut self) -> Option<(P, Half)>
-        ensures stage { stage_of self.new.phase ≡ wake (stage_of self.old.phase) }
+        ensures step { Moves woken self.old self.new }
         ensures gives { GivesIfIdle self.old.phase self.new.mine result }
         ensures name { self.new.mine.name ≡ self.old.mine.name }
-        ensures same { self.new.is_canceled ≡ self.old.is_canceled }
     {
         let (next, given) = match mem::replace(&mut self.phase, Phase::Done) {
             Phase::Idle(future, mut token) => {
@@ -87,10 +87,9 @@ impl<P> State<P> {
 
     /// As `wake`, so that a thread sees that the task is canceled.
     pub fn cancel(&mut self) -> Option<(P, Half)>
-        ensures stage { stage_of self.new.phase ≡ wake (stage_of self.old.phase) }
+        ensures step { Moves canceled self.old self.new }
         ensures gives { GivesIfIdle self.old.phase self.new.mine result }
         ensures name { self.new.mine.name ≡ self.old.mine.name }
-        ensures canceled { self.new.is_canceled ≡ true }
     {
         self.is_canceled = true;
         self.wake()
@@ -99,10 +98,10 @@ impl<P> State<P> {
     /// Begins a poll, unless the task is canceled. The caller then has to drop the future, and finish.
     pub fn begin(&mut self, token: &mut Half) -> bool
         requires { IsToken scheduled self.old.mine token.old }
-        ensures stage { (stage_of self.old.phase ≡ scheduled) × (stage_of self.new.phase ≡ running) }
+        ensures step { Moves began self.old self.new }
         ensures token { IsToken running self.new.mine token.new }
         ensures name { self.new.mine.name ≡ self.old.mine.name }
-        ensures canceled { (result ≡ self.old.is_canceled) × (self.new.is_canceled ≡ self.old.is_canceled) }
+        ensures canceled { result ≡ self.old.is_canceled }
     {
         token.advance(&mut self.mine);
         put_over(&mut self.phase, Phase::Running);
@@ -112,10 +111,9 @@ impl<P> State<P> {
     /// Ends a poll that was pending. If the task was woken meanwhile, the caller gets it back and has to queue it.
     pub fn settle(&mut self, future: P, token: Half) -> Option<(P, Half)>
         requires { IsToken running self.old.mine token }
-        ensures stage { IsPolling self.old.phase × (stage_of self.new.phase ≡ settle (stage_of self.old.phase)) }
+        ensures step { Moves settled self.old self.new }
         ensures kept { Settles self.old.phase future self.new.phase self.new.mine result }
         ensures name { self.new.mine.name ≡ self.old.mine.name }
-        ensures same { self.new.is_canceled ≡ self.old.is_canceled }
     {
         let mut token = token;
         compare(&mut token, &mut self.mine);
@@ -138,7 +136,7 @@ impl<P> State<P> {
     /// The future is gone, so nothing will ever poll this task again.
     pub fn finish(&mut self, token: Half)
         requires { IsToken running self.old.mine token }
-        ensures stage { IsPolling self.old.phase × (stage_of self.new.phase ≡ done) }
+        ensures step { Moves finished self.old self.new }
         ensures name { self.new.mine.name ≡ self.old.mine.name }
     {
         let mut token = token;

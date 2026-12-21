@@ -54,11 +54,6 @@ settle running = idle
 settle notified = scheduled
 settle other = other
 
-abbrev pub IsPolling : {P : Type 0} → Phase P → Type 0
-IsPolling Running = Unit {0}
-IsPolling Notified = Unit {0}
-IsPolling _ = ⊥
-
 abbrev pub Settles : {P : Type 0} → (old : Phase P) → P → (new : Phase P) → Owned → Option (P × Owned) → Type 0
 Settles Notified future _ mine (Some given) = (given.0 ≡ future) × IsToken scheduled mine given.1
 Settles Running future (Idle kept _) _ None = kept ≡ future

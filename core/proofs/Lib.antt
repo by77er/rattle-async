@@ -1,5 +1,6 @@
 pub mod Clones
 pub mod Slots
+pub mod TaskHistories
 from Rattle.async_core.crate.proofs.Clones use clones_empty, clones_full, clones_start, pointed, unpointed
 from Rattle.async_core.crate.proofs.Slots use at_last, at_longer, at_set, in_bounds
 from Rattle.core.specs.Lemmas.Auto use auto
