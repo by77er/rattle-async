@@ -359,6 +359,61 @@ fn sockets() {
     check("every byte comes back in order", good == 32);
 }
 
+/// Waits for a byte that never comes, and for a timer, so it is in both of the reactor's lists.
+#[partial]
+#[unconfined]
+async fn listen_for(handle: Handle, mut stream: TcpStream) {
+    let mut buffer = vec![0; 10];
+    let _ = timeout(&handle, Duration::from_secs(3600), stream.read(&mut buffer)).await;
+}
+
+#[partial]
+#[unconfined]
+async fn hold_all(handle: Handle, clients: Arc<Mutex<Vec<std::net::TcpStream>>>) -> bool {
+    let Ok(mut listener) = handle.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))) else {
+        return false;
+    };
+    let Ok(address) = listener.local_addr() else {
+        return false;
+    };
+    let mut handles = Vec::new();
+    for _ in 0..100 {
+        let Ok(client) = std::net::TcpStream::connect(address) else {
+            return false;
+        };
+        clients.lock().push(client);
+        let Ok((stream, _)) = listener.accept().await else {
+            return false;
+        };
+        handles.push(handle.spawn(listen_for(handle.clone(), stream)));
+    }
+    handle.sleep(Duration::from_millis(50)).await;
+    while let Some(handle) = handles.pop() {
+        handle.cancel();
+        if handle.await.is_ok() {
+            return false;
+        }
+    }
+    true
+}
+
+/// A canceled task that waits for a socket and a time leaves neither behind.
+#[partial]
+#[unconfined]
+fn leftovers() {
+    let runtime = start(4);
+    let clients = Arc::new(Mutex::new(Vec::new()));
+    let held = runtime.run(hold_all(runtime.handle().clone(), clients.clone()));
+    check("tasks are canceled while they wait for sockets", held == Ok(true));
+    // A handle hears of its task's end just before the task leaves the list.
+    let mut tries = 0;
+    while !runtime.handle().is_idle() && tries < 1000 {
+        thread::sleep(Duration::from_millis(1));
+        tries += 1;
+    }
+    check("nothing is left in the queue, the reactor or the timers", runtime.handle().is_idle());
+}
+
 #[partial]
 #[unconfined]
 fn main() {
@@ -367,5 +422,6 @@ fn main() {
     timers();
     wakes();
     sockets();
+    leftovers();
     println!("all is well");
 }

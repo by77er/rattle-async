@@ -147,6 +147,13 @@ impl Reactor {
     }
 
     #[partial]
+    #[never_panics]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.sources.with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.is_empty() })
+            && self.timers.with(|timers| total_if { ⊤ } panics_only_if { ⊥ } { timers.is_empty() })
+    }
+
+    #[partial]
     pub(crate) fn timer_id(&self) -> u64 {
         self.timers.with(Timers::take_id)
     }

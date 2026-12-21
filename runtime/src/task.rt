@@ -24,17 +24,17 @@ impl Task {
     /// If the task was idle, the caller has to queue it.
     #[partial]
     #[never_panics]
-    fn wake(self: &Arc<Task>) -> Option<Job> {
+    fn wake(self: &Arc<Task>) -> Option<Woken> {
         let (future, token) = self.state.with(State::wake)?;
-        Some(Job { task: self.clone(), future, token })
+        Some(Woken(Job { task: self.clone(), future, token }))
     }
 
     /// The next thread that gets the job drops the future, and doesn't poll it.
     #[partial]
     #[never_panics]
-    pub(crate) fn cancel(self: &Arc<Task>) -> Option<Job> {
+    pub(crate) fn cancel(self: &Arc<Task>) -> Option<Woken> {
         let (future, token) = self.state.with(State::cancel)?;
-        Some(Job { task: self.clone(), future, token })
+        Some(Woken(Job { task: self.clone(), future, token }))
     }
 }
 
@@ -47,6 +47,9 @@ pub(crate) struct Job {
     ghost fits: { IsToken scheduled task.state.value.first.mine token },
 }
 
+/// A job that isn't in the queue yet. It has no `Drop`, so the compiler refuses code that forgets to queue it.
+pub(crate) struct Woken(pub(crate) Job);
+
 impl Job {
     pub(crate) fn new(id: u64, future: Boxed) -> Job {
         let (state, token) = State::new();
@@ -56,7 +59,7 @@ impl Job {
     /// Polls the task once, or drops its future if it is canceled. The job comes back if the task is still ready.
     #[partial]
     #[unconfined]
-    pub(crate) fn run(self, shared: &Arc<Shared>) -> Option<Job> {
+    pub(crate) fn run(self, shared: &Arc<Shared>) -> Option<Woken> {
         let Job { task, mut future, mut token } = self;
         let is_canceled = task.state.with(|state| requires { IsToken scheduled state.old.mine token.old } total_if { ⊤ } panics_only_if { ⊥ } { state.begin(&mut token) });
         if !is_canceled {
@@ -64,7 +67,7 @@ impl Job {
             let mut context = Context::from_waker(&waker);
             if let Poll::Pending = future.as_mut().poll(&mut context) {
                 let (future, token) = task.state.with(move |state| requires { IsToken running state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.settle(future, token) })?;
-                return Some(Job { task, future, token });
+                return Some(Woken(Job { task, future, token }));
             }
         }
         drop(future);

@@ -1,7 +1,7 @@
 //! What the threads share: the tasks, and the reactor.
 
 use crate::reactor::Reactor;
-use crate::task::{Boxed, Job, Task};
+use crate::task::{Boxed, Job, Task, Woken};
 use crate::lock::Lock;
 use async_core::pool::{Next, Pool, Refused};
 use std::sync::{Arc, Condvar};
@@ -43,7 +43,8 @@ impl Shared {
 
     #[partial]
     #[never_panics]
-    pub(crate) fn push(&self, job: Job) {
+    pub(crate) fn push(&self, woken: Woken) {
+        let Woken(job) = woken;
         self.pool.with(move |pool| total_if { ⊤ } panics_only_if { ⊥ } { pool.push(job) });
         self.changed.notify_one();
     }
@@ -83,6 +84,14 @@ impl Shared {
                 Next::Stop => return,
             }
         }
+    }
+
+    /// Whether every task is done, and nobody waits for a socket or a time.
+    #[partial]
+    #[never_panics]
+    pub(crate) fn is_idle(&self) -> bool {
+        let has_tasks = self.pool.with(|pool| total_if { ⊤ } panics_only_if { ⊥ } { pool.has_tasks() });
+        !has_tasks && self.reactor.is_idle()
     }
 
     /// Cancels every task, and refuses new ones.

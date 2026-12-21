@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# It asks the kernel for each thing that the reactor assumes of epoll. SPEC.md lists them.
+rattle_binary(
+    name = "kernel",
+    o3 = True,
+    proved = False,
+    deps = [
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "kernel_test",
+    timeout = "short",
+    srcs = ["//tests:run.sh"],
+    args = ["$(rootpath :kernel)"],
+    data = [":kernel"],
+    tags = ["requires-network"],
+)

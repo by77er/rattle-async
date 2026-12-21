@@ -15,7 +15,7 @@ rattle_binary(
 sh_test(
     name = "stress_test",
     timeout = "short",
-    srcs = ["run.sh"],
+    srcs = ["//tests:run.sh"],
     args = ["$(rootpath :stress)"],
     data = [":stress"],
     tags = ["requires-network"],

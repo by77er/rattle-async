@@ -1,0 +1,186 @@
+//! Asks the running kernel for each thing that the reactor assumes of `epoll`. The numbers are those in SPEC.md.
+
+#![targets("x86_64-linux")]
+
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::os::unix::net::UnixStream;
+use std::println;
+use std::process;
+use std::thread;
+use std::time::{Duration, Instant};
+use std::vec;
+use std::vec::Vec;
+
+const IN: u32 = 1;
+const OUT: u32 = 4;
+const RDHUP: u32 = 0x2000;
+const EDGE: u32 = 0x8000_0000;
+const ALL: u32 = IN | OUT | RDHUP | EDGE;
+
+#[partial]
+#[unconfined]
+fn check(name: &str, holds: bool) {
+    if !holds {
+        println!("FAILED: {name}");
+        process::exit(1);
+    }
+    println!("ok: {name}");
+}
+
+#[partial]
+#[unconfined]
+fn pair() -> (UnixStream, UnixStream) {
+    let Ok((left, right)) = UnixStream::pair() else {
+        println!("no sockets");
+        process::exit(1)
+    };
+    let _ = left.set_nonblocking(true);
+    let _ = right.set_nonblocking(true);
+    (left, right)
+}
+
+#[partial]
+#[unconfined]
+fn epoll() -> u32 {
+    linux::epoll_create1(0x8_0000) as u32
+}
+
+#[partial]
+#[unconfined]
+fn add(epoll: u32, socket: &UnixStream, flags: u32, id: u64) -> isize {
+    let mut entry = [0u8; 12];
+    entry[..4].copy_from_slice(&flags.to_le_bytes());
+    entry[4..].copy_from_slice(&id.to_le_bytes());
+    linux::epoll_ctl_add(epoll, 1, socket.as_raw_fd() as u32, Some(&entry))
+}
+
+/// The flags and the number of each event.
+#[partial]
+#[unconfined]
+fn wait(epoll: u32, millis: u32) -> Vec<(u32, u64)> {
+    let mut bytes = [0u8; 64 * 12];
+    let count = linux::epoll_wait(epoll, &mut bytes, 64, millis);
+    let mut events = Vec::new();
+    for index in 0..count {
+        let start = index as usize * 12;
+        let mut flags = [0; 4];
+        flags.copy_from_slice(&bytes[start..start + 4]);
+        let mut id = [0; 8];
+        id.copy_from_slice(&bytes[start + 4..start + 12]);
+        events.push((u32::from_le_bytes(flags), u64::from_le_bytes(id)));
+    }
+    events
+}
+
+#[partial]
+#[unconfined]
+fn has(events: &Vec<(u32, u64)>, flag: u32, id: u64) -> bool {
+    events.iter().any(|event| event.0 & flag != 0 && event.1 == id)
+}
+
+/// Reads until the socket has nothing.
+#[partial]
+#[unconfined]
+fn drain(mut socket: &UnixStream) -> usize {
+    let mut buffer = vec![0u8; 65_536];
+    let mut total = 0;
+    while let Ok(count) = socket.read(&mut buffer) {
+        if count == 0 {
+            break;
+        }
+        total += count;
+    }
+    total
+}
+
+/// Writes until the socket's buffer is full.
+#[partial]
+#[unconfined]
+fn fill(mut socket: &UnixStream) -> usize {
+    let bytes = vec![7u8; 65_536];
+    let mut total = 0;
+    while let Ok(count) = socket.write(&bytes) {
+        total += count;
+    }
+    total
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    const ID: u64 = 0xfedc_ba98_7654_3210;
+    let poll = epoll();
+    let (left, right) = pair();
+    let _ = (&right).write(&[1]);
+    check("E1 a socket can be added", add(poll, &left, ALL, ID) == 0);
+    let events = wait(poll, 1000);
+    check("E1 what is ready already is reported, with its number", has(&events, IN, ID) && has(&events, OUT, ID));
+    check("E2 with no news, there is no event", wait(poll, 0).is_empty());
+
+    let _ = (&right).write(&[2]);
+    check("E3 new bytes are news, even if older ones are unread", has(&wait(poll, 1000), IN, ID));
+    check("the bytes are there", drain(&left) == 2);
+    let _ = (&right).write(&[3]);
+    check("E3 new bytes are news after the socket was empty", has(&wait(poll, 1000), IN, ID));
+    drain(&left);
+
+    let _ = wait(poll, 0);
+    let written = fill(&left);
+    let _ = wait(poll, 0);
+    check("the peer gets every byte", drain(&right) == written);
+    check("E4 room is news after the buffer was full", has(&wait(poll, 1000), OUT, ID));
+
+    drop(right);
+    check("E5 a peer that has gone makes a socket readable", has(&wait(poll, 1000), IN, ID));
+
+    let (second, other) = pair();
+    let _ = add(poll, &second, ALL, 5);
+    let _ = wait(poll, 0);
+    check("E6 a socket can be deleted", linux::epoll_ctl_del(poll, 2, second.as_raw_fd() as u32) == 0);
+    let _ = (&other).write(&[1]);
+    check("E6 and then has no events", !has(&wait(poll, 20), u32::MAX, 5));
+
+    let bell_poll = epoll();
+    let (bell, heard) = pair();
+    let _ = add(bell_poll, &heard, IN, u64::MAX);
+    check("E7 the bell is silent at first", wait(bell_poll, 0).is_empty());
+    let _ = (&bell).write(&[1]);
+    check("E7 the bell is heard", has(&wait(bell_poll, 1000), IN, u64::MAX));
+    check("E7 until its byte is read", has(&wait(bell_poll, 1000), IN, u64::MAX));
+    drain(&heard);
+    check("E7 and not after", wait(bell_poll, 0).is_empty());
+
+    let start = Instant::now();
+    check("E8 a wait ends without events", wait(bell_poll, 30).is_empty());
+    check("E8 and not before its time", start.elapsed() >= Duration::from_millis(29));
+
+    let start = Instant::now();
+    let ringing = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        let _ = (&bell).write(&[1]);
+        bell
+    });
+    check("E9 the bell ends a sleep", has(&wait(bell_poll, u32::MAX), IN, u64::MAX));
+    check("E9 at once", start.elapsed() < Duration::from_secs(5));
+    let _bell = ringing.join();
+
+    let many = epoll();
+    let mut pairs = Vec::new();
+    for id in 0..200u64 {
+        let (left, right) = pair();
+        let _ = add(many, &left, ALL, id);
+        pairs.push((left, right));
+    }
+    let mut seen = vec![0u32; 200];
+    for _ in 0..10 {
+        for (_, id) in wait(many, 0) {
+            if id < 200 {
+                seen[id as usize] += 1;
+            }
+        }
+    }
+    check("E10 events beyond the buffer wait for the next call", seen.iter().all(|count| *count == 1));
+    println!("the kernel does all that the reactor assumes");
+}

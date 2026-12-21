@@ -82,6 +82,12 @@ impl<W> Sources<W> {
         self.all.remove(id as u128)
     }
 
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ true → HasNone self.now.all }
+    {
+        self.all.first_key().is_none()
+    }
+
     /// Say this before each try.
     pub fn clear(&mut self, id: u64, side: Side)
         ensures { Puts id (changed (cleared side) (held id self.old.all)) self.old.all self.new.all }

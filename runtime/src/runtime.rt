@@ -99,6 +99,13 @@ impl Handle {
         JoinHandle::new(cell, task, self.shared.clone())
     }
 
+    /// Whether every task is done, and no socket or timer is left in the reactor.
+    #[partial]
+    #[never_panics]
+    pub fn is_idle(&self) -> bool {
+        self.shared.is_idle()
+    }
+
     #[partial]
     #[unconfined]
     pub fn sleep(&self, duration: Duration) -> Sleep {
