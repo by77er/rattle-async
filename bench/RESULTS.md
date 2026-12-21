@@ -1,6 +1,6 @@
 # Measurements
 
-21 December 2026, 12:15 to 12:21, on a PC with 20 logical processors, under WSL 2 on Windows 11. All other work had been stopped for this. Commit c5a9c71, Tokio 1.54, and `main` at 71ea209, which has one queue and a thread for the reactor.
+21 December 2026, 12:15 to 12:21, on a PC with 20 logical processors, under WSL 2 on Windows 11. All other work had been stopped for this. Commit 042af72, Tokio 1.54, and `main` at 71ea209, which has one queue and a thread for the reactor.
 
 Each cell is the median of the rounds, with the fastest and the slowest. The three programs take turns. The clients of the TCP tests are threads of the same program, so they need processors too. "Over the ideal" is against the time that the work would take if the threads shared it perfectly.
 
