@@ -17,7 +17,7 @@ This is the specification, first in plain words and then where Rattle's logic sa
 - A **job** is a task that is ready, with its future and a **token**. The token is half of a ghost number, and the other half stays with the task. There are only ever two halves, so there is only one token.
 - A **worker** is a thread that polls tasks. Each has a **queue** behind a lock of its own, and takes the oldest job there. If there is none, it **steals** the older half of another worker's queue.
 - A **bell** wakes one worker that sleeps. The worker leaves it in its queue before it sleeps, and whoever puts a job there gets the bell and has to ring it.
-- The **reactor** is one more thread. It sleeps in `epoll_wait` until a socket is ready or a timer is due, and wakes the tasks that wait for that.
+- The **reactor** knows the sockets and timers, and who waits for them. It has one **seat**. The worker that has it sleeps in `epoll_wait` until a socket is ready, a timer is due or its bell rings, and wakes the tasks that wait for that. The others sleep in `thread::park`. While nobody has the seat, it lies on the **desk**.
 
 The decisions that the promises need are in the crate `core`, which starts no thread and takes no lock. The crate `runtime` calls it under locks. Every function of `core` is proved never to panic, and to end, except that `place.rt` reads a thread local, of which the library doesn't say that it ends.
 
@@ -50,11 +50,20 @@ The other decisions are which queue a new job joins, who steals from whom, and w
 
 For sockets the same is `NoEventIsLost`, and the contracts of [Direction](core/src/direction.rt): if an event came after the last `clear`, `wait` refuses to store a waker, so the future tries again. If a waker is stored, the next event gives it back to be woken.
 
+*Somebody always looks for events.* A worker has to go to the desk before it sleeps, and also after it has polled 61 times. It takes the seat if it is there, and has to give it back before it polls again. The values that `Shelf` and [Desk](core/src/seat.rt) give see to this order: `Due`, `Tired`, `Ready`, `Asleep` and `Risen` have no `Drop`, and no other crate can make one.
+
+- `SomebodyWatches` in [Watching.antt](core/specs/Watching.antt): at any time, a worker has the seat, or it lies on the desk and a worker is awake. So the workers can't all sleep in `park`.
+- `EventsAreCollected`: from any time on, some worker has the seat again. That needs each worker that is awake to go to the desk in the end, so it needs what promise 6 needs of threads and polls. It is about a runtime that goes on, and says nothing about one that is over.
+- That a worker which has the seat calls `epoll_wait`, wakes whom that names, and then the timers that are due, is in the code of `executor.rt` and `reactor.rt`, and no theorem says it. Both ask for the seat, so a worker without it can't.
+- The worker with the seat leaves a bell that writes a byte to the socket it waits for, and any other one a bell for `park`: `rest` has this in its contract.
+
+An event can still wait for a long poll. The worker that had the seat may run one, while the others sleep.
+
 **6. Every ready task gets its turn.** There are two parts.
 
 *No worker sleeps on a job.* `none_waits` is an invariant of `Shelf`: if the worker's bell is there, the queue is empty and the runtime isn't over. A push takes the bell out in the same step that puts the job in. The bell is then an `Owed`, which has no `Drop`, so the compiler refuses code that doesn't ring it.
 
-*Every job in a queue is run in the end, whatever the thieves do and whoever sleeps*: `EveryReadyTaskRuns` in [Workers.antt](core/specs/Workers.antt). It is about every endless history of all queues and workers. A step is one call of a method of `Shelf`, and what it does to the queue is that method's own contract, by the same definitions in [Shelves.antt](core/specs/Shelves.antt). What a worker may do next is a value that the method before gave it: `Turn`, `Held`, `Search`, `Stolen`, `Tired` or `Asleep`. None has a `Drop`, and no other file can make one, so the compiler refuses a worker that leaves the loop that the theorem is about.
+*Every job in a queue is run in the end, whatever the thieves do and whoever sleeps*: `EveryReadyTaskRuns` in [Workers.antt](core/specs/Workers.antt). It is about every endless history of all queues and workers. A step is one call of a method of `Shelf`, and what it does to the queue is that method's own contract, by the same definitions in [Shelves.antt](core/specs/Shelves.antt). What a worker may do next is a value that the method before gave it: `Turn`, `Held`, `Busy`, `Search`, `Stolen`, `Tired`, `Ready`, `Asleep` or `Risen`. None has a `Drop`, and no other file can make one, so the compiler refuses a worker that leaves the loop that the theorem is about.
 
 The history has to be a fair one: a worker that can do something does it in the end. One that sleeps can as soon as its bell is gone. That is so if
 
@@ -101,7 +110,7 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 
 **D. That the pieces are put together right.** Each theorem is about the methods of one piece, by their contracts. That the pieces make the whole promise is an argument in words, for 4, 6 and 7:
 
-- that dropping a future forgets its timers and sockets, and that `Runtime`'s `Drop` closes the pool, joins each thread and then stops the reactor, is plain from the code and tested, but no single theorem says it;
+- that dropping a future forgets its timers and sockets, and that `Runtime`'s `Drop` closes the pool and then joins each thread, is plain from the code and tested, but no single theorem says it;
 - that a history of calls under one lock is a sequence is what a lock means, and the logic has no statement of it here;
 - that the running threads are a history as `IsRun` in `Workers.antt` wants it: the steps are the real contracts, but that there is such a history, and that it is fair, is about threads and not about one call.
 

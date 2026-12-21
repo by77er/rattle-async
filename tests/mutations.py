@@ -70,7 +70,7 @@ MUTATIONS = [
     ("a push forgets to ring", EXECUTOR, "        self.ring(bell);\n        if count > 1", "        if count > 1"),
     ("a thief loses what it took", SHELF, "put_first(&mut self.jobs, rest);", "let _rest = rest;"),
     ("a thief leaves what it took out", SHELF,
-     "Haul::Took(Stolen { first, rest: taken })", "Haul::Took(Stolen { first, rest: VecDeque::new() })"),
+     "Haul::Took(Stolen { first, rest: taken, polls })", "Haul::Took(Stolen { first, rest: VecDeque::new(), polls })"),
     ("a worker searches on after the end", SHELF, "            None if self.is_over => Next::Stop,\n", ""),
     ("a worker's thread ends while the runtime goes on", EXECUTOR,
      "                Done::Go(turn) => turn,", "                Done::Go(_turn) => return,"),
@@ -143,7 +143,7 @@ MUTATIONS = [
      "{ let _ = self.tasks.with(|tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.has_tasks() });"
      " (shelf.push(job), shelf.len()) });"),
     ("a worker is woken under a lock", EXECUTOR,
-     "{ shelf.rest(ready, thread) }", "{ thread.unpark(); shelf.rest(ready, thread) }"),
+     "{ shelf.stop(&over) }", "{ self.ring(shelf.stop(&over)); None }"),
     ("a waker rings under a lock", JOIN,
      "let (outcome, _waker) = self.slot.with(move |slot| total_if { ⊤ } panics_only_if { ⊥ } { slot.take(waker) });",
      "let outcome = self.slot.with(move |slot| total_if { ⊤ } panics_only_if { ⊥ } { slot.take(waker).0 });"),
