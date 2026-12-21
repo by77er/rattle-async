@@ -1,19 +1,8 @@
--- How the list of tasks changes.
-from Rattle.async_core.specs.Tables use Puts, place_of
-from Rattle.async_core.types use pool-Pool as Pool, pool-Refused as Refused, table-Table as Table
-from RattleGenerated.Prelude use Err, None, Ok, Result, Some, ℕ, ◌+◌, ◌≡◌, ◌≤◌
-from std.Bool use Bool, false, true
-from std.List use [], ◌++◌, ◌∷◌
+-- The numbers of the tasks and the sockets.
+from Rattle.async_core.specs.Tables use place_of
+from Rattle.async_core.types use table-Table as Table
+from RattleGenerated.Prelude use None, ℕ, ◌≡◌, ◌≤◌
 
 -- The table has nothing under any number from this one on.
 abbrev pub HoldsNoneFrom : {V : Type 0} → ℕ → Table V → Type 0
 HoldsNoneFrom start table = (key : ℕ) → start ≤ key → place_of key table.index ≡ None
-
-mod _ {J H : Type 0} where
-  -- The task is in both lists, or the pool is the same and gives the task back.
-  abbrev pub Admits : (id : ℕ) → H → J → (old new : Pool J H) → Result Unit (Bool × Refused J H) → Type 0
-  Admits id handle job old new (Ok _) =
-      (id ≡ old.next_id) × (old.is_closing ≡ false) × (new.is_closing ≡ false) × (new.next_id ≡ old.next_id + 1)
-      × (new.jobs ≡ old.jobs ++ [ job ]) × Puts id (Some handle) old.live new.live
-  Admits id handle job old new (Err (again, refused)) =
-      (new ≡ old) × (refused.field-0 ≡ job) × (refused.field-1 ≡ handle)

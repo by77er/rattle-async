@@ -1,0 +1,74 @@
+-- Each is by induction on the history.
+from Prim.Native.Nat use suc, zero
+from Rattle.async_core.specs.PoolHistory use
+    CloseIsFinal, EachJobGetsItsTurn, Event, History, Moves, NumbersAreNew, QueueIsExact, admissions, admitted, closed,
+    ins, outs, pushed, refused, removed, stopped, taken, waited
+from Rattle.async_core.specs.Tables use held
+from Rattle.async_core.types use pool-Pool as Pool
+from RattleGenerated.Prelude use None, Some, ℕ, ◌+◌, ◌<◌, ◌≡◌
+from native.List use get_elem?, length
+from std.Bool use true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use refl
+
+mod _ (J H : Type 0) where
+  pub queue_is_exact : QueueIsExact J H
+  unfolding History ins outs
+  queue_is_exact old new [] same = grind (append-nil old.jobs)
+  queue_is_exact old new (admitted _ _ job ∷ later) (next, step, rest) =
+      grind (queue_is_exact next new later rest, append_assoc old.jobs [ job ] (ins later))
+  queue_is_exact old new (refused ∷ later) (next, step, rest) = grind (queue_is_exact next new later rest)
+  queue_is_exact old new (pushed job ∷ later) (next, step, rest) =
+      grind (queue_is_exact next new later rest, append_assoc old.jobs [ job ] (ins later))
+  queue_is_exact old new (taken _ ∷ later) (next, step, rest) = grind (queue_is_exact next new later rest)
+  queue_is_exact old new (waited ∷ later) (next, step, rest) = grind (queue_is_exact next new later rest)
+  queue_is_exact old new (stopped ∷ later) (next, step, rest) = grind (queue_is_exact next new later rest)
+  queue_is_exact old new (removed _ ∷ later) (next, step, rest) = grind (queue_is_exact next new later rest)
+  queue_is_exact old new (closed ∷ later) (next, step, rest) = grind (queue_is_exact next new later rest)
+
+  in_front : (first later : List J) (place : ℕ) → place < length first
+      → get_elem? (first ++ later) place ≡ get_elem? first place
+  in_front [] later place below = absurd (grind only below)
+  in_front (_ ∷ first) later zero below = refl
+  in_front (_ ∷ first) later (suc place) below = in_front first later place (grind only below)
+
+  has_place : (list : List J) (place : ℕ) (job : J) → get_elem? list place ≡ Some job → place < length list
+  has_place [] place job found = absurd (grind only found)
+  has_place (_ ∷ list) zero job found = grind
+  has_place (_ ∷ list) (suc place) job found = grind only (has_place list place job found)
+
+  pub each_job_gets_its_turn : EachJobGetsItsTurn J H
+  each_job_gets_its_turn old new events history place job found below =
+      grind only (queue_is_exact old new events history, in_front (outs events) new.jobs place below,
+        in_front old.jobs (ins events) place (has_place old.jobs place job found), found)
+
+  pub numbers_are_new : NumbersAreNew J H
+  unfolding History admissions
+  numbers_are_new old new [] same = grind
+  numbers_are_new old new (admitted _ _ _ ∷ later) (next, step, rest) = grind (numbers_are_new next new later rest)
+  numbers_are_new old new (refused ∷ later) (next, step, rest) = grind (numbers_are_new next new later rest)
+  numbers_are_new old new (pushed _ ∷ later) (next, step, rest) = grind (numbers_are_new next new later rest)
+  numbers_are_new old new (taken _ ∷ later) (next, step, rest) = grind (numbers_are_new next new later rest)
+  numbers_are_new old new (waited ∷ later) (next, step, rest) = grind (numbers_are_new next new later rest)
+  numbers_are_new old new (stopped ∷ later) (next, step, rest) = grind (numbers_are_new next new later rest)
+  numbers_are_new old new (removed _ ∷ later) (next, step, rest) = grind (numbers_are_new next new later rest)
+  numbers_are_new old new (closed ∷ later) (next, step, rest) = grind (numbers_are_new next new later rest)
+
+  pub close_is_final : CloseIsFinal J H
+  unfolding History admissions
+  close_is_final old new [] same is = grind
+  close_is_final old new (admitted _ _ _ ∷ later) (next, step, rest) is = absurd (grind only (step, is))
+  close_is_final old new (refused ∷ later) (next, step, rest) is =
+      grind (close_is_final next new later rest (grind only (step, is)))
+  close_is_final old new (pushed _ ∷ later) (next, step, rest) is =
+      grind (close_is_final next new later rest (grind only (step, is)))
+  close_is_final old new (taken _ ∷ later) (next, step, rest) is =
+      grind (close_is_final next new later rest (grind only (step, is)))
+  close_is_final old new (waited ∷ later) (next, step, rest) is =
+      grind (close_is_final next new later rest (grind only (step, is)))
+  close_is_final old new (stopped ∷ later) (next, step, rest) is =
+      grind (close_is_final next new later rest (grind only (step, is)))
+  close_is_final old new (removed _ ∷ later) (next, step, rest) is =
+      grind (close_is_final next new later rest (grind only (step, is)))
+  close_is_final old new (closed ∷ later) (next, step, rest) is =
+      grind (close_is_final next new later rest (grind only (step, is)))

@@ -1,4 +1,5 @@
 pub mod Clones
+pub mod PoolHistories
 pub mod Slots
 pub mod TaskHistories
 from Rattle.async_core.crate.proofs.Clones use clones_empty, clones_full, clones_start, pointed, unpointed

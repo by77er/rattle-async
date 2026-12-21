@@ -1,3 +1,4 @@
+pub mod PoolHistory
 pub mod Pools
 pub mod Sources
 pub mod Stages

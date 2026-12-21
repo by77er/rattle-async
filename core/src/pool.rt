@@ -3,8 +3,9 @@
 //! Nothing here asks that a job can be dropped. So the compiler would refuse a path that loses one.
 
 ghost { from Rattle.async_core.types use Run, Stop, Wait };
-ghost { from Rattle.async_core.specs.Pools use Admits, HoldsNoneFrom };
-ghost { from Rattle.async_core.specs.Tables use HasClones, HasNone, Puts, held };
+ghost { from Rattle.async_core.specs.Pools use HoldsNoneFrom };
+ghost { from Rattle.async_core.specs.PoolHistory use Moves, admitted, closed, pushed, refused, removed, stopped, taken, waited };
+ghost { from Rattle.async_core.specs.Tables use HasClones, HasNone, held };
 
 use crate::table::Table;
 use std::cell::HasKey;
@@ -58,7 +59,13 @@ impl<J, H> Pool<J, H> {
     /// Adds a new task to both lists, if its number is still the next one. If the pool is closing or has had
     /// 2^64 - 1 tasks, it gives the task back. The first result is whether to try again with another number.
     pub fn admit(&mut self, id: u64, handle: H, job: J) -> Result<(), (bool, Refused<J, H>)>
-        ensures { Admits id handle job self.old self.new result }
+        ensures {
+            elim result [
+                | Ok _ ↦ Moves (admitted id handle job) self.old self.new
+                | Err (again, given) ↦ Moves refused self.old self.new × (given.field-0 ≡ job) × (given.field-1 ≡ handle)
+                    × (again ≡ false → (self.old.is_closing ≡ true) ⊎ (self.old.next_id ≡ 2 ^ 64 - 1))
+            ]
+        }
     {
         if self.is_closing || self.next_id == u64::MAX {
             return Err((false, Refused(job, handle)));
@@ -76,7 +83,7 @@ impl<J, H> Pool<J, H> {
 
     /// Queues a task that was woken.
     pub fn push(&mut self, job: J)
-        ensures { self.new ≡ record self.old { jobs = self.old.jobs ++ [ job ] } }
+        ensures { Moves (pushed job) self.old self.new }
     {
         self.jobs.push_back(job);
     }
@@ -85,10 +92,9 @@ impl<J, H> Pool<J, H> {
     pub fn next(&mut self) -> Next<J>
         ensures {
             elim result [
-                | Run job ↦ self.old ≡ record self.new { jobs = job ∷ self.new.jobs }
-                | Wait ↦ (self.new ≡ self.old) × (self.old.jobs ≡ [])
-                | Stop ↦ (self.new ≡ self.old) × (self.old.jobs ≡ []) × (self.old.is_closing ≡ true)
-                    × HasNone self.old.live
+                | Run job ↦ Moves (taken job) self.old self.new
+                | Wait ↦ Moves waited self.old self.new
+                | Stop ↦ Moves stopped self.old self.new
             ]
         }
     {
@@ -102,11 +108,7 @@ impl<J, H> Pool<J, H> {
     /// Takes a task that is done from the list. Also says whether every thread can stop now.
     pub fn remove(&mut self, id: u64) -> (Option<H>, bool)
         ensures gives { result.0 ≡ held id self.old.live }
-        ensures gone { Puts id None self.old.live self.new.live }
-        ensures same {
-            (self.new.jobs ≡ self.old.jobs) × (self.new.is_closing ≡ self.old.is_closing)
-            × (self.new.next_id ≡ self.old.next_id)
-        }
+        ensures step { Moves (removed id) self.old self.new }
         ensures last { self.old.is_closing ≡ true → HasNone self.new.live → result.1 ≡ true }
     {
         let handle = self.live.remove(id as u128);
@@ -117,7 +119,7 @@ impl<J, H> Pool<J, H> {
     pub fn close(&mut self) -> Vec<H>
     where
         H: Clone,
-        ensures same { self.new ≡ record self.old { is_closing = true } }
+        ensures step { Moves closed self.old self.new }
         ensures all { HasClones H-Clone.is_clone self.old.live result }
     {
         self.is_closing = true;
