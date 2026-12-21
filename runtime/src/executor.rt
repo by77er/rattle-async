@@ -9,7 +9,7 @@ use crate::lock::Lock;
 use crate::reactor::Reactor;
 use crate::task::{Boxed, Job, Task, Woken};
 use async_core::place;
-use async_core::shelf::{Asleep, Haul, Held, Next, Owed, Rest, Search, Shelf, Tired, Turn};
+use async_core::shelf::{Asleep, Done, Haul, Held, Next, Owed, Ready, Rest, Risen, Search, Shelf, Tired, Turn};
 use async_core::state::Finished;
 use async_core::tasks::{Emptied, Open, Tasks};
 use std::hint;
@@ -29,7 +29,7 @@ static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
 #[derive(Drop)]
 #[repr(align(128))]
 struct Worker {
-    shelf: Lock<Shelf<Job, Thread>>,
+    shelf: Lock<Shelf<Job, Bell>>,
     /// How many jobs there were in the queue a moment ago.
     count: AtomicUsize,
     /// It was woken to search, and `searching` has counted it.
@@ -53,12 +53,12 @@ pub(crate) struct Shared {
     ghost some: { 0 < length workers },
 }
 
-#[partial]
-#[never_panics]
-fn ring(bell: Option<Owed<Thread>>) {
-    if let Some(Owed(sleeper)) = bell {
-        sleeper.unpark();
-    }
+/// What ends a worker's sleep.
+#[derive(Drop)]
+enum Bell {
+    Thread(Thread),
+    /// It has the seat, and waits for events.
+    Reactor,
 }
 
 #[never_panics]
@@ -73,14 +73,13 @@ impl Worker {
         (Worker { shelf: Lock::new(shelf), count: AtomicUsize::new(0), is_called: AtomicBool::new(false), tasks: Lock::new(Tasks::new()) }, turn)
     }
 
-    /// Also says whether other jobs wait there.
+    /// Gives the bell if the worker sleeps, and says how many jobs there are.
     #[partial]
     #[never_panics]
-    fn push(&self, job: Job) -> bool {
+    fn push(&self, job: Job) -> (Option<Owed<Bell>>, usize) {
         let (bell, count) = self.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { (shelf.push(job), shelf.len()) });
         self.count.store(count, Ordering::Relaxed);
-        ring(bell);
-        count > 1
+        (bell, count)
     }
 
     #[partial]
@@ -105,20 +104,6 @@ impl Worker {
         });
         self.count.store(count, Ordering::Relaxed);
         haul
-    }
-
-    /// Sleeps until somebody has taken the bell.
-    #[partial]
-    #[never_panics]
-    fn wait(&self, asleep: Asleep) -> Turn {
-        let mut asleep = asleep;
-        loop {
-            match self.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.wake_up(asleep) }) {
-                Ok(turn) => return turn,
-                Err(still) => asleep = still,
-            }
-            thread::park();
-        }
     }
 }
 
@@ -175,23 +160,48 @@ impl Shared {
     }
 
     #[partial]
+    #[unconfined]
     #[never_panics]
     pub(crate) fn push(&self, woken: Woken) {
         let Woken(job) = woken;
-        let place = match self.me() {
+        let me = self.me();
+        let place = match me {
             Some(me) => me,
             None => self.place(),
         };
-        if self.worker(place).push(job) {
+        let (bell, count) = self.worker(place).push(job);
+        match (me, bell) {
+            // It is this worker's own, which is awake: it handles events, and looks for its bell after that.
+            (Some(_), Some(Owed(_bell))) => {}
+            (_, bell) => self.ring(bell),
+        }
+        if count > 1 {
             self.call_thief();
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    #[never_panics]
+    fn ring(&self, bell: Option<Owed<Bell>>) {
+        match bell {
+            Some(Owed(Bell::Thread(sleeper))) => sleeper.unpark(),
+            Some(Owed(Bell::Reactor)) => self.reactor.ring(),
+            None => {}
         }
     }
 
     /// Wakes a worker that sleeps, so that it comes to steal, unless one is looking already.
     #[partial]
+    #[unconfined]
     #[never_panics]
     fn call_thief(&self) {
-        let sleepers = self.sleepers.load(Ordering::Relaxed);
+        // While this worker handles events, it is marked as asleep.
+        let mine = match self.me() {
+            Some(me) => bit(me),
+            None => 0,
+        };
+        let sleepers = self.sleepers.load(Ordering::Relaxed) & !mine;
         if sleepers == 0 || self.searching.load(Ordering::Relaxed) != 0 {
             return;
         }
@@ -207,7 +217,7 @@ impl Shared {
             if bell.is_none() {
                 self.uncount(sleeper);
             }
-            ring(bell);
+            self.ring(bell);
         }
     }
 
@@ -247,6 +257,7 @@ impl Shared {
     }
 
     #[partial]
+    #[unconfined]
     #[never_panics]
     pub(crate) fn cancel(&self, task: &Arc<Task>) {
         if let Some(job) = task.cancel() {
@@ -256,6 +267,7 @@ impl Shared {
 
     /// Gives what the list held, since its drop may drop a future.
     #[partial]
+    #[unconfined]
     #[never_panics]
     pub(crate) fn remove(&self, task: &Task, finished: Finished) -> Option<Arc<Task>> {
         let id = task.id;
@@ -268,11 +280,12 @@ impl Shared {
 
     /// One more list is closed and empty. After the last one, every worker can stop.
     #[partial]
+    #[unconfined]
     #[never_panics]
     fn close_one(&self, emptied: Emptied) {
         if let Some(over) = self.open.with(move |open| total_if { ⊤ } panics_only_if { ⊥ } { open.count(emptied) }) {
             for worker in &self.workers {
-                ring(worker.shelf.with(|shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.stop(&over) }));
+                self.ring(worker.shelf.with(|shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.stop(&over) }));
             }
             over.told();
         }
@@ -302,8 +315,9 @@ impl Shared {
     }
 
     #[partial]
+    #[unconfined]
     #[never_panics]
-    fn search(&self, me: usize, search: Search) -> Result<Held<Job>, Turn> {
+    fn search(&self, me: usize, search: Search) -> Result<Held<Job>, Tired> {
         let mine = self.worker(me);
         if !mine.is_called.swap(false, Ordering::Relaxed) {
             self.searching.fetch_add(1, Ordering::Relaxed);
@@ -319,31 +333,46 @@ impl Shared {
             Haul::Took(stolen) => {
                 let ((held, bell), count) = mine.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { (shelf.land(stolen), shelf.len()) });
                 mine.count.store(count, Ordering::Relaxed);
-                ring(bell);
+                self.ring(bell);
                 // One thief calls the next, while there is something to steal.
                 if is_last {
                     self.call_thief();
                 }
                 Ok(held)
             }
-            Haul::Nothing(search) => Err(self.sleep(me, search.give_up())),
+            Haul::Nothing(search) => Err(search.give_up()),
         }
     }
 
     /// Sleeps until somebody has taken the bell, or not at all if there is something to do.
     #[partial]
-    #[never_panics]
-    fn sleep(&self, me: usize, tired: Tired) -> Turn {
+    #[unconfined]
+    fn sleep(&self, me: usize, ready: Ready) -> Risen {
+        let bell = if ready.seat().is_some() { Bell::Reactor } else { Bell::Thread(thread::current()) };
+        match self.worker(me).shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.rest(ready, bell) }) {
+            Rest::Look(risen, _bell) => risen,
+            Rest::Sleep(asleep) => self.wait(me, asleep),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn wait(&self, me: usize, asleep: Asleep) -> Risen {
         let mine = self.worker(me);
-        let bell = thread::current();
-        match mine.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.rest(tired, bell) }) {
-            Rest::Look(turn, _bell) => turn,
-            Rest::Sleep(asleep) => {
-                // The bell is there now, so whoever sees this can ring it.
-                self.sleepers.fetch_or(bit(me), Ordering::Relaxed);
-                let turn = mine.wait(asleep);
-                self.sleepers.fetch_and(!bit(me), Ordering::Relaxed);
-                turn
+        let mut asleep = asleep;
+        loop {
+            match mine.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.wake_up(asleep) }) {
+                Ok(risen) => {
+                    self.sleepers.fetch_and(!bit(me), Ordering::Relaxed);
+                    return risen;
+                }
+                Err(still) => asleep = still,
+            }
+            // The bell is there now, so whoever sees this can ring it.
+            self.sleepers.fetch_or(bit(me), Ordering::Relaxed);
+            match asleep.seat() {
+                Some(seat) => self.reactor.look(seat, true),
+                None => thread::park(),
             }
         }
     }
@@ -364,8 +393,8 @@ impl Shared {
                 }
                 Next::Search(search) => match self.search(me, search) {
                     Ok(held) => held,
-                    Err(again) => {
-                        turn = again;
+                    Err(tired) => {
+                        turn = self.reactor.leave(self.sleep(me, self.reactor.ask(tired)));
                         continue;
                     }
                 },
@@ -375,7 +404,16 @@ impl Shared {
             if let Some(job) = job.run(self) {
                 self.push(job);
             }
-            turn = busy.done();
+            turn = match busy.done() {
+                Done::Go(turn) => turn,
+                Done::Visit(due) => {
+                    let risen = self.reactor.visit(due);
+                    if let Some(seat) = risen.seat() {
+                        self.reactor.look(seat, false);
+                    }
+                    self.reactor.leave(risen)
+                }
+            };
         }
     }
 
@@ -393,6 +431,7 @@ impl Shared {
 
     /// Cancels every task, and refuses new ones. The caller drops what it gets, since that may drop a future.
     #[partial]
+    #[unconfined]
     #[never_panics]
     pub(crate) fn close(&self) -> Vec<Vec<Arc<Task>>> {
         let mut all = Vec::new();

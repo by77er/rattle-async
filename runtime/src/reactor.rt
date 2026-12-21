@@ -1,14 +1,15 @@
-//! Watches sockets and the clock, and wakes the tasks that wait for them.
+//! Watches sockets and the clock, and wakes the tasks that wait for them. Whichever worker has the seat does it.
 
 use crate::lock::Lock;
 use async_core::direction::Wait;
+use async_core::seat::{Desk, Seat};
+use async_core::shelf::{Due, Ready, Risen, Tired, Turn};
 use async_core::sources::{Side, Sources};
 use async_core::timers::{self, Timers};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::linux;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Waker;
 use std::time::Instant;
 
@@ -30,12 +31,12 @@ const EVENT_SIZE: usize = 12;
 #[derive(Drop)]
 pub(crate) struct Reactor {
     epoll: OwnedFd,
-    /// A byte on it ends the reactor's sleep.
+    desk: Lock<Desk>,
+    /// A byte on it ends the wait of the worker that has the seat.
     bell: UnixStream,
     heard: UnixStream,
     sources: Lock<Sources<Waker>>,
     timers: Lock<Timers<Waker>>,
-    is_over: AtomicBool,
     start: Instant,
 }
 
@@ -70,11 +71,11 @@ impl Reactor {
         heard.set_nonblocking(true)?;
         let reactor = Reactor {
             epoll,
+            desk: Lock::new(Desk::new()),
             bell,
             heard,
             sources: Lock::new(Sources::new()),
             timers: Lock::new(Timers::new()),
-            is_over: AtomicBool::new(false),
             start: Instant::now(),
         };
         // This one isn't edge-triggered, so a byte that is still there ends the next sleep too.
@@ -169,7 +170,8 @@ impl Reactor {
             };
             (timers.set(key, waker), is_first)
         });
-        if is_first {
+        // A worker that takes the seat later sees the timer.
+        if is_first && self.desk.with(|desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.is_taken() }) {
             self.ring();
         }
     }
@@ -180,39 +182,52 @@ impl Reactor {
         let _waker = self.timers.with(move |timers| total_if { ⊤ } panics_only_if { ⊥ } { timers.forget(key) });
     }
 
-    /// Ends the reactor's sleep, or its next one. If the socket is full, it has bytes that do that.
+    /// Ends the wait for events, or the next one. If the socket is full, it has bytes that do that.
     #[partial]
     #[unconfined]
-    fn ring(&self) {
+    #[never_panics]
+    pub(crate) fn ring(&self) {
         let _ = (&self.bell).write(&[1]);
     }
 
     #[partial]
-    #[unconfined]
-    pub(crate) fn stop(&self) {
-        self.is_over.store(true, Ordering::Release);
-        self.ring();
+    #[never_panics]
+    pub(crate) fn ask(&self, tired: Tired) -> Ready {
+        self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.ask(tired) })
     }
 
-    /// Runs on its own thread, until `stop`.
+    #[partial]
+    #[never_panics]
+    pub(crate) fn visit(&self, due: Due) -> Risen {
+        self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.visit(due) })
+    }
+
+    #[partial]
+    #[never_panics]
+    pub(crate) fn leave(&self, risen: Risen) -> Turn {
+        match risen.go() {
+            Ok(turn) => turn,
+            Err(risen) => self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.leave(risen) }),
+        }
+    }
+
+    /// Wakes the tasks whose sockets or times are ready. If it may wait, it waits for the first, or for the bell.
     #[partial]
     #[unconfined]
-    pub(crate) fn run(&self) {
+    pub(crate) fn look(&self, _seat: &Seat, may_wait: bool) {
         let mut events = [0; EVENTS * EVENT_SIZE];
-        while !self.is_over.load(Ordering::Acquire) {
-            let timeout = self.timeout();
-            let result = linux::epoll_wait(self.epoll.as_raw_fd().cast_unsigned(), &mut events, EVENTS as u32, timeout);
-            // The only likely error is `EINTR`, and then there are no events.
-            let count = if result < 0 { 0 } else { result as usize };
-            let mut index = 0;
-            while index < count && index < EVENTS {
-                self.handle(&events, index);
-                index += 1;
-            }
-            let now = self.now();
-            while let Some(waker) = self.timers.with(|timers| total_if { ⊤ } panics_only_if { ⊥ } { timers.take_due(now) }) {
-                waker.wake();
-            }
+        let timeout = if may_wait { self.timeout() } else { 0 };
+        let result = linux::epoll_wait(self.epoll.as_raw_fd().cast_unsigned(), &mut events, EVENTS as u32, timeout);
+        // The only likely error is `EINTR`, and then there are no events.
+        let count = if result < 0 { 0 } else { result as usize };
+        let mut index = 0;
+        while index < count && index < EVENTS {
+            self.handle(&events, index);
+            index += 1;
+        }
+        let now = self.now();
+        while let Some(waker) = self.timers.with(|timers| total_if { ⊤ } panics_only_if { ⊥ } { timers.take_due(now) }) {
+            waker.wake();
         }
     }
 

@@ -3,16 +3,19 @@
 //! A worker that finds nothing to do leaves its bell here before it sleeps, and whoever brings a job gets the bell. The
 //! invariant `none_waits` says that a worker which sleeps has no job here. So a wake-up can't be lost.
 //!
-//! What a worker may do next is a value: `Turn`, `Held`, `Search`, `Stolen`, `Tired` or `Asleep`. Each method takes one
+//! What a worker may do next is a value: `Turn`, `Held`, `Busy`, `Due`, `Search`, `Stolen`, `Tired`, `Ready`, `Asleep` or
+//! `Risen`. The desk in `seat.rt` has three of the steps between them. Each method takes one
 //! and gives the next. None has a `Drop` and only this file makes them, so the compiler refuses a worker that sleeps
 //! without a last look, steals twice without landing, or ends while the runtime goes on.
 //!
 //! `EveryReadyTaskRuns` in `specs/Workers.antt` is about every history of these calls. Nothing here asks that a job can
 //! be dropped, so the compiler would refuse a path that loses one.
 
+ghost { from Rattle.async_core.types use Go, Look, Nothing, Run, Search, Sleep, Stop, Took, Visit };
 ghost { from Rattle.async_core.specs.Shelves use Called, Closed, Landed, Looked, NoneWaits, Pushed, Rested, Robbed, Woke };
 ghost { from native.List use length };
 
+use crate::seat::Seat;
 use crate::tasks::Over;
 use std::cell::HasKey;
 use std::collections::VecDeque;
@@ -34,31 +37,67 @@ impl<J, B> HasKey for Shelf<J, B> {
     ghost key = { λ _. tt };
 }
 
+/// A worker may poll this often before it has to ask for the seat, and look for events.
+pub const POLLS: usize = 61;
+
+/// How often the worker has polled since it was at the desk.
+#[derive(Clone, Copy, Drop)]
+struct Polls {
+    count: usize,
+    ghost few: { count < 61 },
+}
+
 /// The worker has to look at its own queue.
-pub struct Turn(());
+pub struct Turn {
+    polls: Polls,
+}
 
 /// The worker has a job, and has to run it.
-pub struct Held<J>(J);
+pub struct Held<J>(J, Polls);
 
 /// The worker runs a job.
-pub struct Busy(());
+pub struct Busy {
+    polls: Polls,
+}
+
+/// The worker has to go to the desk, since it has polled often.
+pub struct Due(pub(crate) ());
+
+pub enum Done {
+    Go(Turn),
+    Visit(Due),
+}
 
 /// The worker may still look at this many other queues.
 pub struct Search {
     left: usize,
+    polls: Polls,
 }
 
 /// Jobs from another worker's queue. They have to `land` in the thief's own.
 pub struct Stolen<J> {
     first: J,
     rest: VecDeque<J>,
+    polls: Polls,
 }
 
-/// The worker found nothing, and has to `rest`.
-pub struct Tired(());
+/// The worker found nothing, and has to go to the desk before it sleeps.
+pub struct Tired(pub(crate) ());
+
+/// The worker has been at the desk, and has to `rest`. With the seat, it waits for events instead of only sleeping.
+pub struct Ready {
+    pub(crate) seat: Option<Seat>,
+}
 
 /// The worker's bell is in its queue.
-pub struct Asleep(());
+pub struct Asleep {
+    seat: Option<Seat>,
+}
+
+/// The worker is awake. If it has the seat, it has to give it back before its next turn.
+pub struct Risen {
+    pub(crate) seat: Option<Seat>,
+}
 
 /// The bell of a worker that has to be woken. It has no `Drop`, so the compiler refuses code that forgets to.
 pub struct Owed<B>(pub B);
@@ -78,22 +117,68 @@ pub enum Haul<J> {
 pub enum Rest<B> {
     Sleep(Asleep),
     /// There is something to do, so the bell comes back.
-    Look(Turn, B),
+    Look(Risen, B),
 }
 
 impl<J> Held<J> {
     pub fn take(self) -> (J, Busy)
-        ensures { result.0 ≡ self.field-0 }
+        ensures { (result.0 ≡ self.field-0) × (result.1.polls ≡ self.field-1) }
     {
-        let Held(job) = self;
-        (job, Busy(()))
+        let Held(job, polls) = self;
+        (job, Busy { polls })
     }
 }
 
 impl Busy {
-    pub fn done(self) -> Turn {
-        let Busy(()) = self;
-        Turn(())
+    pub fn done(self) -> Done
+        ensures {
+            elim result [
+                | Go turn ↦ turn.polls.count ≡ self.polls.count + 1
+                | Visit _ ↦ self.polls.count + 1 ≡ 61
+            ]
+        }
+    {
+        let Busy { polls } = self;
+        let count = polls.count + 1;
+        if count < POLLS { Done::Go(Turn { polls: Polls { count } }) } else { Done::Visit(Due(())) }
+    }
+}
+
+impl Turn {
+    /// The worker comes from the desk.
+    pub(crate) fn fresh() -> Turn
+        ensures { result.polls.count ≡ 0 }
+    {
+        Turn { polls: Polls { count: 0 } }
+    }
+}
+
+impl Ready {
+    pub fn seat(&self) -> Option<&Seat> {
+        self.seat.as_ref()
+    }
+}
+
+impl Asleep {
+    pub fn seat(&self) -> Option<&Seat> {
+        self.seat.as_ref()
+    }
+}
+
+impl Risen {
+    pub fn seat(&self) -> Option<&Seat> {
+        self.seat.as_ref()
+    }
+
+    /// A worker without the seat has nothing to give back.
+    pub fn go(self) -> Result<Turn, Risen>
+        ensures { elim result [ | Ok _ ↦ self.seat ≡ None | Err risen ↦ risen ≡ self ] }
+    {
+        let Risen { seat } = self;
+        match seat {
+            None => Ok(Turn::fresh()),
+            Some(seat) => Err(Risen { seat: Some(seat) }),
+        }
     }
 }
 
@@ -107,14 +192,14 @@ impl Search {
     /// For a queue that seems to be empty.
     pub fn skip(self) -> Search
         requires { 0 < self.left }
-        ensures { result.left + 1 ≡ self.left }
+        ensures { (result.left + 1 ≡ self.left) × (result.polls ≡ self.polls) }
     {
-        let Search { left } = self;
-        Search { left: left - 1 }
+        let Search { left, polls } = self;
+        Search { left: left - 1, polls }
     }
 
     pub fn give_up(self) -> Tired {
-        let Search { left: _ } = self;
+        let Search { left: _, polls: _ } = self;
         Tired(())
     }
 }
@@ -124,7 +209,7 @@ impl<J, B> Shelf<J, B> {
     pub fn new() -> (Shelf<J, B>, Turn)
         ensures { (result.0.jobs ≡ []) × (result.0.is_over ≡ false) }
     {
-        (Shelf { jobs: VecDeque::new(), sleeper: None, is_over: false }, Turn(()))
+        (Shelf { jobs: VecDeque::new(), sleeper: None, is_over: false }, Turn::fresh())
     }
 
     pub fn push(&mut self, job: J) -> Option<Owed<B>>
@@ -138,28 +223,32 @@ impl<J, B> Shelf<J, B> {
 
     /// The job that has been here for the longest time. If there is none, the worker may look at so many other queues.
     pub fn next(&mut self, turn: Turn, others: usize) -> Next<J>
-        ensures { Looked result others self.old self.new }
+        ensures step { Looked result others self.old self.new }
+        ensures polls {
+            elim result [ | Run held ↦ held.field-1 ≡ turn.polls | Search search ↦ search.polls ≡ turn.polls | Stop ↦ ⊤ ]
+        }
     {
-        let Turn(()) = turn;
+        let Turn { polls } = turn;
         match self.jobs.pop_front() {
-            Some(job) => Next::Run(Held(job)),
+            Some(job) => Next::Run(Held(job, polls)),
             None if self.is_over => Next::Stop,
-            None => Next::Search(Search { left: others }),
+            None => Next::Search(Search { left: others, polls }),
         }
     }
 
     /// Takes the older half, rounded up. The order is kept, so a stolen job is as near to the front as before.
     pub fn steal(&mut self, search: Search) -> Haul<J>
         requires { 0 < search.left }
-        ensures { Robbed result search.left self.old self.new }
+        ensures step { Robbed result search.left self.old self.new }
+        ensures polls { elim result [ | Took stolen ↦ stolen.polls ≡ search.polls | Nothing rest ↦ rest.polls ≡ search.polls ] }
     {
-        let Search { left } = search;
+        let Search { left, polls } = search;
         let mut taken = split_half(&mut self.jobs);
         match taken.pop_front() {
-            Some(first) => Haul::Took(Stolen { first, rest: taken }),
+            Some(first) => Haul::Took(Stolen { first, rest: taken, polls }),
             None => {
                 taken.destroy_empty();
-                Haul::Nothing(Search { left: left - 1 })
+                Haul::Nothing(Search { left: left - 1, polls })
             }
         }
     }
@@ -168,29 +257,30 @@ impl<J, B> Shelf<J, B> {
     /// again and again, and never run.
     pub fn land(&mut self, stolen: Stolen<J>) -> (Held<J>, Option<Owed<B>>)
         ensures step { Landed stolen.rest self.old self.new }
-        ensures holds { result.0.field-0 ≡ stolen.first }
+        ensures holds { (result.0.field-0 ≡ stolen.first) × (result.0.field-1 ≡ stolen.polls) }
         ensures gives { elim result.1 [ | Some owed ↦ self.old.sleeper ≡ Some owed.field-0 | None ↦ self.old.sleeper ≡ None ] }
     {
         let bell = self.take_bell();
-        let Stolen { first, rest } = stolen;
+        let Stolen { first, rest, polls } = stolen;
         put_first(&mut self.jobs, rest);
-        (Held(first), bell)
+        (Held(first, polls), bell)
     }
 
     /// Leaves the bell here, and then the worker may sleep.
-    pub fn rest(&mut self, tired: Tired, bell: B) -> Rest<B>
-        ensures { Rested result bell self.old self.new }
+    pub fn rest(&mut self, ready: Ready, bell: B) -> Rest<B>
+        ensures step { Rested result bell self.old self.new }
+        ensures seat { elim result [ | Sleep asleep ↦ asleep.seat ≡ ready.seat | Look risen _ ↦ risen.seat ≡ ready.seat ] }
     {
-        let Tired(()) = tired;
+        let Ready { seat } = ready;
         if !self.jobs.is_empty() || self.is_over {
-            return Rest::Look(Turn(()), bell);
+            return Rest::Look(Risen { seat }, bell);
         }
         match mem::replace(&mut self.sleeper, Some(bell)) {
-            None => Rest::Sleep(Asleep(())),
+            None => Rest::Sleep(Asleep { seat }),
             // Another worker's bell, if two shared a queue. Both stay awake.
             Some(other) => {
                 match mem::replace(&mut self.sleeper, Some(other)) {
-                    Some(bell) => Rest::Look(Turn(()), bell),
+                    Some(bell) => Rest::Look(Risen { seat }, bell),
                     None => unreachable!(),
                 }
             }
@@ -198,14 +288,15 @@ impl<J, B> Shelf<J, B> {
     }
 
     /// Whether somebody has taken the bell.
-    pub fn wake_up(&self, asleep: Asleep) -> Result<Turn, Asleep>
-        ensures { Woke result self.now }
+    pub fn wake_up(&self, asleep: Asleep) -> Result<Risen, Asleep>
+        ensures step { Woke result self.now }
+        ensures seat { elim result [ | Ok risen ↦ risen.seat ≡ asleep.seat | Err still ↦ still ≡ asleep ] }
     {
         if self.sleeper.is_some() {
             return Err(asleep);
         }
-        let Asleep(()) = asleep;
-        Ok(Turn(()))
+        let Asleep { seat } = asleep;
+        Ok(Risen { seat })
     }
 
     /// Wakes the worker for no job here, so that it looks for one to steal.

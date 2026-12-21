@@ -1,0 +1,82 @@
+from Rattle.async_core.specs.Stealing use set
+from Rattle.async_core.specs.Watching use
+    EventsAreCollected, IsRun, Moves, Role, SomebodyWatches, Step, World, asks, leaves, rests, up, visits, wakes, watches
+from RattleGenerated.Prelude use None, Option, Some, ⊤, ℕ, ◌+◌, ◌≡◌, ◌≤◌
+from Prim.Native.Nat use suc, zero
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+mod _ {S : Type 0} where
+  abbrev Held : World S → Type 0
+  Held it = (w : ℕ) × (seat : S) × (it.role w ≡ watches seat)
+
+  abbrev Free : World S → Type 0
+  Free it = (it.desk ≡ true) × ((w : ℕ) × (it.role w ≡ up))
+
+  same : (a b : ℕ) → (a ≡ b) ⊎ ¬ (a ≡ b)
+  same a b = grind
+
+  now : (old new : ℕ → Role S) (w : ℕ) (it : Role S) → new ≡ set old w it → new w ≡ it
+  now old new w it is = grind only is
+
+  -- A worker that holds the seat isn't the one that took this step.
+  stays : (old new : World S) (w v : ℕ) (it before : Role S) (seat : S) → new.role ≡ set old.role w it
+      → old.role w ≡ before → ¬ (before ≡ watches seat) → old.role v ≡ watches seat → new.role v ≡ watches seat
+  stays old new w v it before seat is was differs holds = elim (same v w) [
+      | inl here ↦ absurd (differs (sym was ∙ ap old.role (sym here) ∙ holds))
+      | inr other ↦ grind only (is, other, holds)
+    ]
+
+  kept : (step : Step) (old new : World S) → Moves step old new → Held old ⊎ Free old → Held new ⊎ Free new
+  kept (asks w) old new (was, (Some seat, (_, _), is)) _ = inl (w, seat, now old.role new.role w _ is)
+  kept (asks w) old new (was, (None, (none, _), is)) (inl (v, seat, holds)) =
+      inl (v, seat, stays old new w v _ up seat is was (λ e. cc only e) holds)
+  kept (asks w) old new (was, (None, (none, _), is)) (inr (lies, _)) = absurd (grind only (none, lies))
+  kept (visits w) old new (was, (Some seat, (_, _), is)) _ = inl (w, seat, now old.role new.role w _ is)
+  kept (visits w) old new (was, (None, (none, _), is)) (inl (v, seat, holds)) =
+      inl (v, seat, stays old new w v _ up seat is was (λ e. cc only e) holds)
+  kept (visits w) old new (was, (None, (none, _), is)) (inr (lies, _)) = absurd (grind only (none, lies))
+  kept (leaves w) old new (seat, was, lies, is) _ = inr (lies, (w, now old.role new.role w up is))
+  kept (wakes w) old new (was, desk, is) (inl (v, seat, holds)) =
+      inl (v, seat, stays old new w v _ rests seat is was (λ e. cc only e) holds)
+  kept (wakes w) old new (was, desk, is) (inr (lies, _)) =
+      inr (desk ∙ lies, (w, now old.role new.role w up is))
+
+  pub somebody_watches : SomebodyWatches {S = S}
+  somebody_watches worlds steps run zero = inr (run.starts.0, (0, run.starts.1))
+  somebody_watches worlds steps run (suc n) =
+      kept (steps n) (worlds n) (worlds (suc n)) (run.moves n) (somebody_watches worlds steps run n)
+
+  abbrev AtDesk : Step → Type 0
+  AtDesk (asks _) = ⊤
+  AtDesk (visits _) = ⊤
+  AtDesk (leaves _) = ⊥
+  AtDesk (wakes _) = ⊥
+
+  emptied : (step : Step) (old new : World S) → Moves step old new → AtDesk step → new.desk ≡ false
+  emptied (asks w) old new (_, (None, (_, empty), _)) _ = empty
+  emptied (asks w) old new (_, (Some _, (_, empty), _)) _ = empty
+  emptied (visits w) old new (_, (None, (_, empty), _)) _ = empty
+  emptied (visits w) old new (_, (Some _, (_, empty), _)) _ = empty
+  emptied (leaves w) old new _ never = absurd never
+  emptied (wakes w) old new _ never = absurd never
+
+  -- Right after a worker was at the desk, some worker has the seat.
+  taken : (old new : World S) (w : ℕ) (otherwise : Role S) → Held old ⊎ Free old → Held new ⊎ Free new → new.desk ≡ false → Held new
+  taken old new w otherwise _ (inl holds) empty = holds
+  taken old new w otherwise _ (inr (lies, _)) empty = absurd (grind only (lies, empty))
+
+  pub events_are_collected : EventsAreCollected {S = S}
+  events_are_collected worlds steps run n = elim (somebody_watches worlds steps run n) [
+      | inl (w, seat, holds) ↦ (0, w, seat, subst (λ m. (worlds m).role w ≡ watches seat) omega holds)
+      | inr (_, (w, awake)) ↦
+          let (k, comes) = run.is_fair n w awake in
+          let empty : (worlds (suc (n + k))).desk ≡ false = elim comes [
+              | inl asks' ↦ emptied (asks w) _ _ (subst (λ step. Moves step (worlds (n + k)) (worlds (suc (n + k)))) asks' (run.moves (n + k))) tt
+              | inr visits' ↦ emptied (visits w) _ _ (subst (λ step. Moves step (worlds (n + k)) (worlds (suc (n + k)))) visits' (run.moves (n + k))) tt
+            ] in
+          let (v, seat, holds) = taken (worlds (n + k)) (worlds (suc (n + k))) w up (somebody_watches worlds steps run (n + k))
+            (somebody_watches worlds steps run (suc (n + k))) empty in
+          (suc k, v, seat, subst (λ m. (worlds m).role v ≡ watches seat) omega holds)
+    ]

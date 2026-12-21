@@ -1,0 +1,69 @@
+-- Somebody always waits for events, or is awake and will.
+--
+-- A step is a call of one of the methods of `Desk`, by its contract, or a worker without the seat that wakes. What a
+-- worker does in between is in `Workers.antt`.
+from Rattle.async_core.specs.Stealing use set
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ◌+◌, ◌≡◌, ◌⊎◌
+from Prim.Native.Nat use suc
+from std.Bool use Bool, false, true
+
+mod _ {S : Type 0} where
+  -- The worker gets what lies on the desk, which may be nothing.
+  abbrev pub Visited : (given : Option S) → (old new : Bool) → Type 0
+  Visited None old new = (old ≡ false) × (new ≡ false)
+  Visited (Some _) old new = (old ≡ true) × (new ≡ false)
+
+  abbrev pub Returned : (given : Option S) → (old new : Bool) → Type 0
+  Returned None old new = new ≡ old
+  Returned (Some _) old new = new ≡ true
+
+pub data Role (S : Type 0) : Type 0 where
+  -- It is awake, and goes to the desk before it sleeps.
+  up : Role S
+  -- It has the seat, and waits for events or has just stopped.
+  watches : S → Role S
+  -- It sleeps, or is about to, without the seat.
+  rests : Role S
+
+pub data Step : Type 0 where
+  asks : (w : ℕ) → Step
+  visits : (w : ℕ) → Step
+  leaves : (w : ℕ) → Step
+  wakes : (w : ℕ) → Step
+
+pub record World (S : Type 0) : Type 0 where
+  -- Whether the seat is there.
+  pub desk : Bool
+  pub role : ℕ → Role S
+
+mod _ {S : Type 0} where
+  abbrev pub with : Role S → Option S → Role S
+  with otherwise None = otherwise
+  with otherwise (Some seat) = watches seat
+
+  abbrev pub Moves : Step → (old new : World S) → Type 0
+  Moves (asks w) old new =
+      (old.role w ≡ up) × ((given : Option S) × Visited given old.desk new.desk × (new.role ≡ set old.role w (with rests given)))
+  Moves (visits w) old new =
+      (old.role w ≡ up) × ((given : Option S) × Visited given old.desk new.desk × (new.role ≡ set old.role w (with up given)))
+  Moves (leaves w) old new =
+      (seat : S) × (old.role w ≡ watches seat) × Returned (Some seat) old.desk new.desk × (new.role ≡ set old.role w up)
+  Moves (wakes w) old new = (old.role w ≡ rests) × (new.desk ≡ old.desk) × (new.role ≡ set old.role w up)
+
+  pub record IsRun (worlds : ℕ → World S) (steps : ℕ → Step) : Type 0 where
+    pub starts : ((worlds 0).desk ≡ true) × ((worlds 0).role 0 ≡ up)
+    pub moves : (n : ℕ) → Moves (steps n) (worlds n) (worlds (suc n))
+    -- A worker that is awake goes to the desk in the end: after 61 polls at most, or when it finds nothing to do.
+    pub is_fair : (n w : ℕ) → (worlds n).role w ≡ up
+        → (k : ℕ) × ((steps (n + k) ≡ asks w) ⊎ (steps (n + k) ≡ visits w))
+
+  -- At any time, a worker has the seat, or it lies on the desk and a worker is awake.
+  abbrev pub SomebodyWatches : Type 0
+  SomebodyWatches = (worlds : ℕ → World S) (steps : ℕ → Step) → IsRun worlds steps → (n : ℕ)
+      → ((w : ℕ) × (seat : S) × ((worlds n).role w ≡ watches seat))
+        ⊎ (((worlds n).desk ≡ true) × ((w : ℕ) × ((worlds n).role w ≡ up)))
+
+  -- So from any time on, some worker looks for events again.
+  abbrev pub EventsAreCollected : Type 0
+  EventsAreCollected = (worlds : ℕ → World S) (steps : ℕ → Step) → IsRun worlds steps → (n : ℕ)
+      → (k w : ℕ) × (seat : S) × ((worlds (n + k)).role w ≡ watches seat)

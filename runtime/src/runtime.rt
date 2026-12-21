@@ -20,18 +20,15 @@ use std::vec::Vec;
 pub struct Runtime {
     handle: Handle,
     workers: Vec<thread::JoinHandle<()>>,
-    reactor: Option<thread::JoinHandle<()>>,
 }
 
 impl Runtime {
-    /// This many threads poll tasks, or one if it is 0. Another one watches sockets and timers.
+    /// This many threads poll tasks, or one if it is 0. One that has nothing to do watches sockets and timers.
     #[partial]
     #[unconfined]
     pub fn new(threads: usize) -> io::Result<Runtime> {
         let (shared, mut turns) = Shared::new(threads, Reactor::new()?);
         let shared = Arc::new(shared);
-        let watching = shared.clone();
-        let reactor = Some(thread::spawn(move || watching.reactor.run()));
         let mut workers = Vec::new();
         while let Some(turn) = turns.pop() {
             let working = shared.clone();
@@ -39,7 +36,7 @@ impl Runtime {
             workers.push(thread::spawn(move || working.work(me, turn)));
         }
         turns.destroy_empty();
-        Ok(Runtime { handle: Handle { shared }, workers, reactor })
+        Ok(Runtime { handle: Handle { shared }, workers })
     }
 
     pub fn handle(&self) -> &Handle {
@@ -64,10 +61,6 @@ impl Runtime {
         let _tasks = self.handle.shared.close();
         while let Some(worker) = self.workers.pop() {
             worker.join();
-        }
-        self.handle.shared.reactor.stop();
-        if let Some(reactor) = self.reactor.take() {
-            reactor.join();
         }
     }
 }

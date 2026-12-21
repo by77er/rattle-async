@@ -5,6 +5,7 @@
 use rattle_async::net::TcpStream;
 use rattle_async::time::timeout;
 use rattle_async::{Handle, Runtime};
+use std::env;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr};
@@ -31,6 +32,11 @@ fn check(name: &str, holds: bool) {
 #[partial]
 #[unconfined]
 fn start(threads: usize) -> Runtime {
+    // An argument is the number of threads for every test.
+    let threads = match env::args().nth(1) {
+        Some(text) => text.parse::<usize>().unwrap_or(threads),
+        None => threads,
+    };
     match Runtime::new(threads) {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -416,6 +422,38 @@ fn leftovers() {
 
 #[partial]
 #[unconfined]
+async fn spin(is_over: Arc<AtomicU64>) {
+    while is_over.load(Ordering::SeqCst) == 0 {
+        Yield(1).await;
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn end_after(handle: Handle, is_over: Arc<AtomicU64>) {
+    handle.sleep(Duration::from_millis(20)).await;
+    is_over.store(1, Ordering::SeqCst);
+}
+
+/// No worker ever has nothing to do, and still the timer has to be heard.
+#[partial]
+#[unconfined]
+fn always_busy() {
+    let runtime = start(2);
+    let is_over = Arc::new(AtomicU64::new(0));
+    let _task = runtime.handle().spawn(end_after(runtime.handle().clone(), is_over.clone()));
+    let mut spinners = Vec::new();
+    for _ in 0..100 {
+        spinners.push(runtime.handle().spawn(spin(is_over.clone())));
+    }
+    while let Some(spinner) = spinners.pop() {
+        let _ = spinner.wait();
+    }
+    check("a timer fires while every worker is busy", is_over.load(Ordering::SeqCst) == 1);
+}
+
+#[partial]
+#[unconfined]
 fn main() {
     many_tasks();
     cancellation();
@@ -423,5 +461,6 @@ fn main() {
     wakes();
     sockets();
     leftovers();
+    always_busy();
     println!("all is well");
 }

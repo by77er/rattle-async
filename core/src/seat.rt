@@ -1,0 +1,78 @@
+//! Who waits for events.
+//!
+//! There is one seat, and the worker that has it waits for sockets and times while it sleeps. It lies on the desk while
+//! nobody has it. A worker goes to the desk before it sleeps, and when it has polled often. So while the seat lies there,
+//! some worker is awake and will come for it: `SomebodyWatches` in `specs/Watching.antt`.
+//!
+//! The values from `shelf.rt` see to the order. No worker sleeps before it has asked for the seat, and none that has it
+//! gets another turn before it gives it back.
+
+ghost { from Rattle.async_core.specs.Watching use Returned, Visited };
+
+use crate::shelf::{Due, Ready, Risen, Tired, Turn};
+use std::cell::HasKey;
+
+/// The right to wait for events. A desk has one, and only gives it out while it is there. It has no `Drop`.
+pub struct Seat(());
+
+#[derive(Drop)]
+pub struct Desk {
+    has_seat: bool,
+}
+
+impl HasKey for Desk {
+    ghost Key = { ⊤ };
+    ghost key = { λ _. tt };
+}
+
+impl Desk {
+    pub fn new() -> Desk
+        ensures { result.has_seat ≡ true }
+    {
+        Desk { has_seat: true }
+    }
+
+    /// A worker that is about to sleep takes the seat, if it is there.
+    pub fn ask(&mut self, tired: Tired) -> Ready
+        ensures { Visited result.seat self.old.has_seat self.new.has_seat }
+    {
+        let Tired(()) = tired;
+        Ready { seat: self.take() }
+    }
+
+    /// A worker that has polled often takes the seat for a moment, if it is there.
+    pub fn visit(&mut self, due: Due) -> Risen
+        ensures { Visited result.seat self.old.has_seat self.new.has_seat }
+    {
+        let Due(()) = due;
+        Risen { seat: self.take() }
+    }
+
+    pub fn leave(&mut self, risen: Risen) -> Turn
+        ensures { Returned risen.seat self.old.has_seat self.new.has_seat }
+    {
+        let Risen { seat } = risen;
+        if let Some(Seat(())) = seat {
+            self.has_seat = true;
+        }
+        Turn::fresh()
+    }
+
+    /// Whether a worker has the seat, and may wait for events.
+    pub fn is_taken(&self) -> bool
+        ensures { (result ≡ true) ↔ (self.now.has_seat ≡ false) }
+    {
+        !self.has_seat
+    }
+
+    fn take(&mut self) -> Option<Seat>
+        ensures { Visited result self.old.has_seat self.new.has_seat }
+    {
+        if self.has_seat {
+            self.has_seat = false;
+            Some(Seat(()))
+        } else {
+            None
+        }
+    }
+}

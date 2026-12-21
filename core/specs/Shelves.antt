@@ -1,7 +1,7 @@
 -- What each call does to a worker's queue. `shelf.rt` has these in its contracts, and `Workers.antt` in its steps.
 from Rattle.async_core.types use
-    Look, Nothing, Run, Search, Sleep, Stop, Took, shelf-Asleep as Asleep, shelf-Haul as Haul, shelf-Next as Next,
-    shelf-Rest as Rest, shelf-Shelf as Shelf, shelf-Turn as Turn
+    Look, Nothing, Run, Search, Sleep, Stop, Took, shelf-Asleep as Asleep, shelf-Risen as Risen, shelf-Haul as Haul, shelf-Next as Next,
+    shelf-Rest as Rest, shelf-Shelf as Shelf
 from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, ℕ, ◌+◌, ◌≡◌, ◌⊎◌
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -41,7 +41,7 @@ mod _ {J B : Type 0} where
   Rested (Sleep _) bell old new = LeftBell bell old new
   Rested (Look _ given) bell old new = (new ≡ old) × (given ≡ bell)
 
-  abbrev pub Woke : Result Turn Asleep → Shelf J B → Type 0
+  abbrev pub Woke : Result Risen Asleep → Shelf J B → Type 0
   Woke (Ok _) it = it.sleeper ≡ None
   Woke (Err _) it = it.sleeper ≡ None → ⊥
 

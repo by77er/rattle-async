@@ -7,6 +7,7 @@ pub mod Stealing
 pub mod TableGoals
 pub mod TaskHistories
 pub mod TasksHistories
+pub mod Watching
 pub mod Workers
 pub from Rattle.async_core.crate.proofs.Rules use default_tactic
 pub from Rattle.async_core.crate.proofs.TableGoals use *

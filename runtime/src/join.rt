@@ -209,6 +209,7 @@ where
 
     /// Asks the runtime to drop the task's future. It may finish first.
     #[partial]
+    #[unconfined]
     pub fn cancel(&self) {
         if let Some(task) = &self.task {
             self.shared.cancel(task);

@@ -6,6 +6,7 @@
 
 pub mod direction;
 pub mod place;
+pub mod seat;
 pub mod shelf;
 pub mod sources;
 pub mod state;
