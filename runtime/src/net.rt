@@ -117,6 +117,44 @@ impl TcpListener {
 pub struct TcpStream(Watched<net::TcpStream>);
 
 impl TcpStream {
+    /// The same as [`TcpStream::read`], for code that polls by hand.
+    #[partial]
+    #[unconfined]
+    pub fn poll_read(&mut self, context: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>>
+        ensures { (count : ℕ) → result ≡ Ready (Ok count) → count ≤ length buffer.new }
+    {
+        loop {
+            self.0.clear(Side::Read);
+            let result = (&self.0.socket).read(buffer);
+            if !would_block(&result) {
+                return Poll::Ready(result);
+            }
+            let waker = context.waker().clone();
+            if !self.0.shared.reactor.wait(self.0.id, Side::Read, waker) {
+                return Poll::Pending;
+            }
+        }
+    }
+
+    /// The same as [`TcpStream::write`], for code that polls by hand.
+    #[partial]
+    #[unconfined]
+    pub fn poll_write(&mut self, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>>
+        ensures { (count : ℕ) → result ≡ Ready (Ok count) → count ≤ length bytes.now }
+    {
+        loop {
+            self.0.clear(Side::Write);
+            let result = (&self.0.socket).write(bytes);
+            if !would_block(&result) {
+                return Poll::Ready(result);
+            }
+            let waker = context.waker().clone();
+            if !self.0.shared.reactor.wait(self.0.id, Side::Write, waker) {
+                return Poll::Pending;
+            }
+        }
+    }
+
     /// Reads at least one byte, unless the peer has closed its side or the buffer is empty.
     #[partial]
     #[unconfined]
