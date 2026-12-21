@@ -3,7 +3,7 @@
 -- A step is a call of one of the methods of `Desk`, by its contract, or a worker without the seat that wakes. What a
 -- worker does in between is in `Workers.antt`.
 from Rattle.async_core.specs.Stealing use set
-from RattleGenerated.Prelude use None, Option, Some, ℕ, ◌+◌, ◌≡◌, ◌⊎◌
+from RattleGenerated.Prelude use None, Option, Some, ⊤, ℕ, ◌+◌, ◌≡◌, ◌⊎◌
 from Prim.Native.Nat use suc
 from std.Bool use Bool, false, true
 
@@ -51,7 +51,9 @@ mod _ {S : Type 0} where
   Moves (wakes w) old new = (old.role w ≡ rests) × (new.desk ≡ old.desk) × (new.role ≡ set old.role w up)
 
   pub record IsRun (worlds : ℕ → World S) (steps : ℕ → Step) : Type 0 where
+    -- The seat is on the desk, worker 0 is awake, and no worker has a seat.
     pub starts : ((worlds 0).desk ≡ true) × ((worlds 0).role 0 ≡ up)
+        × ((w : ℕ) → ((worlds 0).role w ≡ up) ⊎ ((worlds 0).role w ≡ rests))
     pub moves : (n : ℕ) → Moves (steps n) (worlds n) (worlds (suc n))
     -- A worker that is awake goes to the desk in the end: after 61 polls at most, or when it finds nothing to do.
     pub is_fair : (n w : ℕ) → (worlds n).role w ≡ up
@@ -63,7 +65,19 @@ mod _ {S : Type 0} where
       → ((w : ℕ) × (seat : S) × ((worlds n).role w ≡ watches seat))
         ⊎ (((worlds n).desk ≡ true) × ((w : ℕ) × ((worlds n).role w ≡ up)))
 
+  -- There is one seat: while it is on the desk nobody has one, and no two workers have one.
+  abbrev pub Single : World S → Type 0
+  Single it = ((it.desk ≡ true) → (w : ℕ) (seat : S) → it.role w ≡ watches seat → ⊥)
+      × ((v w : ℕ) (s t : S) → it.role v ≡ watches s → it.role w ≡ watches t → v ≡ w)
+
+  abbrev pub OneSeat : Type 0
+  OneSeat = (worlds : ℕ → World S) (steps : ℕ → Step) → IsRun worlds steps → (n : ℕ) → Single (worlds n)
+
   -- So from any time on, some worker looks for events again.
   abbrev pub EventsAreCollected : Type 0
   EventsAreCollected = (worlds : ℕ → World S) (steps : ℕ → Step) → IsRun worlds steps → (n : ℕ)
       → (k w : ℕ) × (seat : S) × ((worlds (n + k)).role w ≡ watches seat)
+
+-- The theorems above aren't about nothing: there is a run. One worker takes the seat and gives it back, for ever.
+abbrev pub SomeRunExists : Type 0
+SomeRunExists = (worlds : ℕ → World ⊤) × (steps : ℕ → Step) × IsRun worlds steps

@@ -23,7 +23,7 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// This many threads poll tasks, or one if it is 0. One that has nothing to do watches sockets and timers.
+    /// This many threads poll tasks: at least one, and at most 64. One that has nothing to do watches sockets and timers.
     #[partial]
     #[unconfined]
     pub fn new(threads: usize) -> io::Result<Runtime> {

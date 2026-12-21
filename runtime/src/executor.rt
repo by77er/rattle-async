@@ -21,6 +21,9 @@ use std::vec::Vec;
 /// How often a worker looks at the other queues before it sleeps.
 const ROUNDS: usize = 8;
 
+/// At most this many workers, one for each bit of `sleepers`.
+const MOST: usize = 64;
+
 /// How many jobs in a row from outside go to the same busy worker.
 const RUN: usize = 32;
 
@@ -46,7 +49,8 @@ pub(crate) struct Shared {
     runtime: u64,
     /// A bit for each worker that may be asleep.
     sleepers: AtomicU64,
-    /// The bit of the one that waits for events. It is slower to wake, and then nobody waits for them.
+    /// The bit of the one that waits for events, or did last. It is slower to wake, and then nobody waits for them.
+    /// It isn't cleared when the seat moves on, so it may be old: then a worker that sleeps is woken last for nothing.
     watcher: AtomicU64,
     /// How many workers look for a job to steal.
     searching: AtomicUsize,
@@ -102,7 +106,7 @@ impl Worker {
 }
 
 impl Shared {
-    /// There is always at least one worker. Each begins with one of the turns.
+    /// There is always at least one worker, and at most 64. Each begins with one of the turns.
     #[partial]
     #[never_panics]
     pub(crate) fn new(count: usize, reactor: Reactor) -> (Shared, Vec<Turn>) {
@@ -111,7 +115,7 @@ impl Shared {
         let mut turns = Vec::new();
         workers.push(worker);
         turns.push(turn);
-        while workers.len() < count {
+        while workers.len() < count && workers.len() < MOST {
             let (worker, turn) = Worker::new();
             workers.push(worker);
             turns.push(turn);
@@ -362,7 +366,8 @@ impl Shared {
             if let Some(seat) = asleep.seat() {
                 self.watcher.store(bit(me), Ordering::Relaxed);
                 let events = self.reactor.wait_for_events(seat, true);
-                let (risen, _bell) = shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.rise(asleep) });
+                // The bell that it gives is this worker's own: only a worker sleeps on its own shelf.
+            let (risen, _bell) = shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.rise(asleep) });
                 self.handle(me, &risen, &events);
                 return risen;
             }

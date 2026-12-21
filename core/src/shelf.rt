@@ -321,10 +321,13 @@ impl<J, B> Shelf<J, B> {
         Ok(Risen { seat })
     }
 
-    /// The worker is awake by itself, because of an event. If its bell is still there, it takes it back.
+    /// The worker is awake by itself, because of an event. If its bell is still there, it takes it back. It is the
+    /// caller's own bell if only the queue's own worker sleeps on it, which the runtime sees to: `rest` and `rise` are
+    /// called only on the shelf of the worker that calls them.
     pub fn rise(&mut self, asleep: Asleep) -> (Risen, Option<B>)
         ensures step { Rose self.old self.new }
         ensures seat { result.0.seat ≡ asleep.seat }
+        ensures gives { result.1 ≡ self.old.sleeper }
     {
         let Asleep { seat } = asleep;
         (Risen { seat }, mem::replace(&mut self.sleeper, None))

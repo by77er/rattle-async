@@ -35,7 +35,8 @@ async fn serve(handle: Handle) -> io::Result<()> {
 | 4. Dropping a future forgets what it waited for | Tested, and plain from the code | The `Drop`s in `time.rt` and `net.rt`, `tests/stress` | Rattle's rule for `Drop` (D) |
 | 5. A wake during or after a poll leads to another poll | **Proved** of the task | `NoWakeIsLost`, and `Woken` has no `Drop` | Promise 6 for the poll to happen |
 | 5. An event between a try and a wait isn't lost | **Proved** | `NoEventIsLost`, `core/src/direction.rt` | That `epoll` reports it (A) |
-| 5. A worker waits for events, or one is awake and will: again and again, for as long as the runtime goes on | **Proved** of every history of the real contracts of the seat | `SomebodyWatches`, `EventsAreCollected`, and `Seat` has no `Drop` | Fair threads, and polls return (B). That calls under a lock are a history (D) |
+| 5. A worker waits for events, or one is awake and will: again and again, for as long as the runtime goes on | **Proved** of every history of the real contracts of the seat, and such a history exists | `SomebodyWatches`, `EventsAreCollected`, `SomeRunExists`, and `Seat` has no `Drop` | Fair threads, and every poll returns (B). That calls under a lock are a history (D). One desk per runtime (D) |
+| 5. There is one seat: nobody has it while it is on the desk, and no two workers have it | **Proved** of every history of the real contracts | `OneSeat` | As above |
 | 5. A worker that polls task after task asks for the seat after 61 polls | **Proved** of the count | `Busy::done` in `core/src/shelf.rt`, and `Due` has no `Drop` | – |
 | 5. The worker with the seat then looks at `epoll` and the timers | Plain from the code, tested | `runtime/src/executor.rt`, `tests/stress` | – |
 | 5. The bell of a worker fits the place where it waits | **Proved** | `bell_for` in `core/specs/Shelves.antt` | That a byte ends `epoll_wait` (A) |
@@ -123,6 +124,7 @@ Twenty threads:
 
 - **A slot for the task that was woken last**, which runs next. Messages between two tasks are faster with it.
 - **A limit on how much one task may do in one poll.** Here a future that is always ready keeps its worker. Other workers steal the tasks behind it. In both runtimes, a long poll can delay events, if the worker that waited for them runs it and the others sleep.
+- **More than 64 workers.** `Runtime::new` makes 64 at most.
 - **Threads for blocking work**, `spawn_local`, a runtime on the current thread, channels, `select!`, files, processes, signals, UDP and Unix sockets.
 - **Other systems than Linux on x86-64.**
 

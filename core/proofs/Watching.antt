@@ -1,11 +1,12 @@
 from Rattle.async_core.specs.Stealing use set
 from Rattle.async_core.specs.Watching use
-    EventsAreCollected, IsRun, Moves, Role, SomebodyWatches, Step, World, asks, leaves, rests, up, visits, wakes, watches
+    EventsAreCollected, IsRun, Moves, OneSeat, Role, Single, SomeRunExists, SomebodyWatches, Step, World, asks, leaves,
+    rests, up, visits, wakes, watches
 from RattleGenerated.Prelude use None, Option, Some, ⊤, ℕ, ◌+◌, ◌≡◌, ◌≤◌
 from Prim.Native.Nat use suc, zero
 from std.Bool use false, true
 from std.Logic use inl, inr, ◌⊎◌
-from std.Path use ap, refl, subst, sym, ◌∙◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
 
 mod _ {S : Type 0} where
   abbrev Held : World S → Type 0
@@ -80,3 +81,124 @@ mod _ {S : Type 0} where
             (somebody_watches worlds steps run (suc (n + k))) empty in
           (suc k, v, seat, subst (λ m. (worlds m).role v ≡ watches seat) omega holds)
     ]
+
+  -- What a step does to each worker that didn't take it.
+  others : (old new : ℕ → Role S) (w v : ℕ) (it : Role S) → new ≡ set old w it → ¬ (v ≡ w) → new v ≡ old v
+  others old new w v it is differs = grind only (is, differs)
+
+  single_starts : (it : World S) → (it.desk ≡ true) → ((w : ℕ) → (it.role w ≡ up) ⊎ (it.role w ≡ rests)) → Single it
+  single_starts it _ roles = (
+      λ _ w seat holds. elim (roles w) [ | inl awake ↦ cc only (awake, holds) | inr rests' ↦ cc only (rests', holds) ],
+      λ v w s t holds _. elim (roles v) [
+          | inl awake ↦ absurd (cc only (awake, holds))
+          | inr rests' ↦ absurd (cc only (rests', holds))
+        ])
+
+  -- A worker that steps to `rests` or `up`, without the seat.
+  without : (old new : World S) (w : ℕ) (it : Role S) → ¬ ((seat : S) × (it ≡ watches seat))
+      → new.role ≡ set old.role w it → (new.desk ≡ true → old.desk ≡ true) → Single old → Single new
+  without old new w it never is desk (free, apart) = (
+      λ lies v seat holds. elim (same v w) [
+          | inl here ↦ never (seat, sym (now old.role new.role w it is) ∙ ap new.role (sym here) ∙ holds)
+          | inr other ↦ free (desk lies) v seat (sym (others old.role new.role w v it is other) ∙ holds)
+        ],
+      λ v u s t hv hu. elim (same v w) [
+          | inl here ↦ absurd (never (s, sym (now old.role new.role w it is) ∙ ap new.role (sym here) ∙ hv))
+          | inr ov ↦ elim (same u w) [
+              | inl here ↦ absurd (never (t, sym (now old.role new.role w it is) ∙ ap new.role (sym here) ∙ hu))
+              | inr ou ↦ apart v u s t (sym (others old.role new.role w v it is ov) ∙ hv) (sym (others old.role new.role w u it is ou) ∙ hu)
+            ]
+        ])
+
+  -- A worker that takes the seat from the desk.
+  taking : (old new : World S) (w : ℕ) (seat : S) → new.role ≡ set old.role w (watches seat) → old.desk ≡ true
+      → new.desk ≡ false → Single old → Single new
+  taking old new w seat is lies empty (free, apart) = (
+      λ there. absurd (grind only (there, empty)),
+      λ v u s t hv hu. elim (same v w) [
+          | inl vw ↦ elim (same u w) [
+              | inl uw ↦ vw ∙ sym uw
+              | inr ou ↦ absurd (free lies u t (sym (others old.role new.role w u _ is ou) ∙ hu))
+            ]
+          | inr ov ↦ absurd (free lies v s (sym (others old.role new.role w v _ is ov) ∙ hv))
+        ])
+
+  kept_single : (step : Step) (old new : World S) → Moves step old new → Single old → Single new
+  kept_single (asks w) old new (was, (Some seat, (lies, empty), is)) inv = taking old new w seat is lies empty inv
+  kept_single (asks w) old new (was, (None, (none, empty), is)) inv =
+      without old new w rests (λ (s, e). cc only e) is (λ there. absurd (grind only (there, empty))) inv
+  kept_single (visits w) old new (was, (Some seat, (lies, empty), is)) inv = taking old new w seat is lies empty inv
+  kept_single (visits w) old new (was, (None, (none, empty), is)) inv =
+      without old new w up (λ (s, e). cc only e) is (λ there. absurd (grind only (there, empty))) inv
+  kept_single (wakes w) old new (was, desk, is) inv =
+      without old new w up (λ (s, e). cc only e) is (λ there. sym desk ∙ there) inv
+  kept_single (leaves w) old new (seat, was, back, is) (free, apart) = (
+      λ _ v s holds. elim (same v w) [
+          | inl here ↦ cc only (now old.role new.role w up is, ap new.role here, holds)
+          | inr other ↦ other (apart v w s seat (sym (others old.role new.role w v up is other) ∙ holds) was)
+        ],
+      λ v u s t hv hu. elim (same v w) [
+          | inl here ↦ absurd (cc only (now old.role new.role w up is, ap new.role here, hv))
+          | inr ov ↦ absurd (ov (apart v w s seat (sym (others old.role new.role w v up is ov) ∙ hv) was))
+        ])
+
+  pub one_seat : OneSeat {S = S}
+  one_seat worlds steps run zero = single_starts (worlds 0) run.starts.0 run.starts.2
+  one_seat worlds steps run (suc n) = kept_single (steps n) (worlds n) (worlds (suc n)) (run.moves n) (one_seat worlds steps run n)
+
+-- The witness: worker 0 takes the seat and gives it back, for ever. The others sleep.
+start : ℕ → Role ⊤
+start zero = up
+start (suc _) = rests
+
+holding : ℕ → Role ⊤
+holding = set start 0 (watches tt)
+
+free_world : World ⊤
+free_world = record { desk = true; role = start }
+
+held_world : World ⊤
+held_world = record { desk = false; role = holding }
+
+worlds_of : ℕ → World ⊤
+worlds_of zero = free_world
+worlds_of (suc zero) = held_world
+worlds_of (suc (suc n)) = worlds_of n
+
+steps_of : ℕ → Step
+steps_of zero = visits 0
+steps_of (suc zero) = leaves 0
+steps_of (suc (suc n)) = steps_of n
+
+back : (k : ℕ) → start k ≡ set holding 0 up k
+unfolding start holding
+back zero = refl
+back (suc k) = grind
+
+moves_of : (n : ℕ) → Moves (steps_of n) (worlds_of n) (worlds_of (suc n))
+unfolding steps_of worlds_of free_world held_world start holding
+moves_of zero = (refl, (Some tt, (refl, refl), refl))
+moves_of (suc zero) = (tt, refl, refl, fun_ext back)
+moves_of (suc (suc n)) = moves_of n
+
+roles_of : (w : ℕ) → (start w ≡ up) ⊎ (start w ≡ rests)
+unfolding start
+roles_of zero = inl refl
+roles_of (suc w) = inr refl
+
+fair_of : (n w : ℕ) → (worlds_of n).role w ≡ up → (k : ℕ) × ((steps_of (n + k) ≡ asks w) ⊎ (steps_of (n + k) ≡ visits w))
+unfolding steps_of worlds_of free_world held_world start holding
+fair_of zero zero _ =
+    let none : 0 ≡ 0 + 0 = omega in
+    (0, subst (λ m. (steps_of m ≡ asks 0) ⊎ (steps_of m ≡ visits 0)) none (inr refl))
+fair_of zero (suc w) awake = absurd (cc only awake)
+fair_of (suc zero) zero awake = absurd (cc only awake)
+fair_of (suc zero) (suc w) awake = absurd (grind only (awake))
+fair_of (suc (suc n)) w awake =
+    let (k, comes) = fair_of n w awake in
+    let moved : suc (suc (n + k)) ≡ suc (suc n) + k = omega in
+    (k, subst (λ m. (steps_of m ≡ asks w) ⊎ (steps_of m ≡ visits w)) moved comes)
+
+pub some_run_exists : SomeRunExists
+unfolding worlds_of free_world start
+some_run_exists = (worlds_of, steps_of, record { starts = (refl, refl, roles_of); moves = moves_of; is_fair = fair_of })

@@ -53,6 +53,8 @@ For sockets the same is `NoEventIsLost`, and the contracts of [Direction](core/s
 *Somebody always looks for events.* A worker has to go to the desk before it sleeps, and also after it has polled 61 times. It takes the seat if it is there, and has to give it back before it polls again. The values that `Shelf` and [Desk](core/src/seat.rt) give see to this order: `Due`, `Tired`, `Ready`, `Asleep` and `Risen` have no `Drop`, and no other crate can make one.
 
 - `SomebodyWatches` in [Watching.antt](core/specs/Watching.antt): at any time, a worker has the seat, or it lies on the desk and a worker is awake. So the workers can't all sleep in `park`.
+- `OneSeat`: while the seat is on the desk, no worker has it, and no two workers ever have it at once.
+- `SomeRunExists`: there is a history that meets every assumption, so the theorems aren't about nothing.
 - `EventsAreCollected`: from any time on, some worker has the seat again. That needs each worker that is awake to go to the desk in the end, so it needs what promise 6 needs of threads and polls. It is about a runtime that goes on, and says nothing about one that is over.
 - That a worker which has the seat calls `epoll_wait`, wakes whom that names, and then the timers that are due, is in the code of `executor.rt` and `reactor.rt`, and no theorem says it. Both ask for the seat, so a worker without it can't.
 - The worker with the seat leaves a bell that writes a byte to the socket it waits for, and any other one a bell for `park`: `rest` has this in its contract.
@@ -112,6 +114,10 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 
 - that dropping a future forgets its timers and sockets, and that `Runtime`'s `Drop` closes the pool and then joins each thread, is plain from the code and tested, but no single theorem says it;
 - that a history of calls under one lock is a sequence is what a lock means, and the logic has no statement of it here;
+- that each poll of a task returns, which the fairness of every history needs: a worker that polls for ever never comes to the desk;
+- that a seat goes back to the desk that gave it. Each runtime has one desk, but nothing in the types ties a seat to its desk;
+- that the worker with the seat calls `epoll_wait` and wakes whom it names, which is in the code and not in a theorem;
+- that shutdown, which rings the bell of the worker with the seat, ends: the theorems about the seat are about a runtime that goes on;
 - that the running threads are a history as `IsRun` in `Workers.antt` wants it: the steps are the real contracts, but that there is such a history, and that it is fair, is about threads and not about one call.
 
 **E. Memory and threads.** Running out of memory, or failing to start a thread in `Runtime::new`, ends the process.
