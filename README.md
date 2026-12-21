@@ -77,17 +77,11 @@ and `@rattle_async//runtime:rattle_async` in a target's `deps`.
 
 ## Speed against Tokio
 
-[bench](bench) does the same work on this runtime and, in [bench/tokio](bench/tokio/src/main.rs), on Tokio 1.54. Both have four worker threads. "Before" is the branch `main`, with one queue for all threads.
-
-@@TABLE@@
-
-In both kinds of work one task starts all the jobs, so the other workers have to steal them. Even work is 64 jobs of 100 turns of 10 µs. Uneven work is jobs of 5 µs, of which one in a hundred takes 1 ms. The number is the time beyond a perfect split.
-
-`rattle-h2`, an HTTP/2 server, passes its own tests, h2spec and a fuzzer on this branch.
+[bench](bench) does the same work on this runtime and, in [bench/tokio](bench/tokio/src/main.rs), on Tokio 1.54. [bench/compare.py](bench/compare.py) runs both in turn. Measurements to follow.
 
 ## What Tokio has and this doesn't
 
-- **The reactor on the workers.** Here it has a thread of its own, so a single quiet connection waits for two threads to wake instead of one. Under load that doesn't matter.
+- **The reactor on the workers.** Here it has a thread of its own, so a single quiet connection waits for two threads to wake instead of one.
 - **A slot for the task that was woken last**, which runs next. Messages between two tasks are faster with it.
 - **A limit on how much one task may do in one poll.** Here a future that is always ready keeps its worker. Other workers steal the tasks behind it.
 - **Threads for blocking work**, `spawn_local`, a runtime on the current thread, channels, `select!`, files, processes, signals, UDP and Unix sockets.

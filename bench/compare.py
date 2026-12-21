@@ -5,7 +5,8 @@ Usage, from the repository's root:  bench/compare.py [threads] [rounds] [more=pa
 Build both first:
   bazel build //bench:bench
   (cd bench/tokio && cargo build --release)
-The programs take turns, so that other work on the computer disturbs each about as much. The table has medians.
+The programs take turns, so that other work on the computer disturbs each about as much. A round counts only if the
+computer was quiet before and after it: other programs used at most a fifth of the processor. The table has medians.
 """
 
 import os
@@ -30,6 +31,10 @@ ROWS = [
 ]
 
 
+# The part of the processor that other programs may use.
+QUIET = 0.2
+
+
 def busy():
     """The part of the processor time that is in use, in the whole Linux system."""
     def read():
@@ -52,18 +57,29 @@ def main():
     programs = {"rattle-async": ROOT / "bazel-bin/bench/bench", "Tokio": ROOT / "bench/tokio/target/release/bench_tokio"}
     programs.update(it.split("=", 1) for it in sys.argv[1:] if "=" in it)
     results = {name: {} for name in programs}
-    loads = []
-    for _ in range(rounds):
-        loads.append(busy())
+    loads, dropped, before = [], 0, busy()
+    while len(loads) < rounds:
+        while before > QUIET:
+            time.sleep(2)
+            before = busy()
+        new = {}
         for name, path in programs.items():
             output = subprocess.run([path, threads], text=True, capture_output=True, timeout=120, check=True).stdout
             if "FAILED" in output:
                 sys.exit(f"{name}: {output}")
             for line in output.splitlines():
                 test, value = line.split("\t")
-                results[name].setdefault(test, []).append(int(value))
+                new[name, test] = int(value)
+        after = busy()
+        if after <= QUIET:
+            loads.append(max(before, after))
+            for (name, test), value in new.items():
+                results[name].setdefault(test, []).append(value)
+        else:
+            dropped += 1
+        before = after
     print(f"{threads} threads, {rounds} rounds, {os.cpu_count()} logical processors; "
-          f"between rounds {min(loads):.0%} to {max(loads):.0%} of the processor was in use by other programs")
+          f"other programs used {min(loads):.0%} to {max(loads):.0%} of the processor, and {dropped} rounds with more were dropped")
     print("\n| | " + " | ".join(programs) + " |\n| --- |" + " --- |" * len(programs))
     for test, text, unit in ROWS:
         cells = []
