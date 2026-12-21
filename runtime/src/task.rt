@@ -73,20 +73,35 @@ impl Job {
     #[partial]
     #[unconfined]
     pub(crate) fn run(self, shared: &Shared) -> Option<Woken> {
-        let Job { task, mut work, mut token } = self;
-        let is_canceled = task.state.with(|state| requires { IsToken scheduled state.old.mine token.old } total_if { ⊤ } panics_only_if { ⊥ } { state.begin(&mut token) });
-        if !is_canceled {
-            let mut context = Context::from_waker(&work.waker);
-            if let Poll::Pending = work.future.as_mut().poll(&mut context) {
-                let (work, token) = task.state.with(move |state| requires { IsToken running state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.settle(work, token) })?;
-                return Some(Woken(Job { task, work, token }));
+        let Job { task, mut work, token } = self;
+        let turn = task.state.with(move |state| requires { IsToken scheduled state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.begin(token) });
+        let finished = match turn {
+            Ok(token) => {
+                let mut context = Context::from_waker(&work.waker);
+                if let Poll::Pending = poll(&task, &token, &mut work.future, &mut context) {
+                    let (work, token) = task.state.with(move |state| requires { IsToken running state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.settle(work, token) })?;
+                    return Some(Woken(Job { task, work, token }));
+                }
+                drop(work);
+                task.state.with(move |state| requires { IsToken running state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.finish(token) })
             }
-        }
-        drop(work);
-        let finished = task.state.with(move |state| requires { IsToken running state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.finish(token) });
+            Err(finished) => {
+                drop(work);
+                finished
+            }
+        };
         let _handle = shared.remove(&task, finished);
         None
     }
+}
+
+/// The only place that polls a task. It asks for the task's token, which no canceled task gives.
+#[partial]
+#[unconfined]
+fn poll(_task: &Task, _token: &Half, future: &mut Boxed, context: &mut Context<'_>) -> Poll<()>
+    requires { IsToken running _task.now.state.value.first.mine _token.now }
+{
+    future.as_mut().poll(context)
 }
 
 /// What a task's waker owns.

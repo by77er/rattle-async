@@ -40,10 +40,21 @@ MUTATIONS = [
      "put_over(&mut self.phase, Phase::Running);", "put_over(&mut self.phase, Phase::Scheduled);"),
     ("a cancel isn't recorded", STATE, "self.is_canceled = true;", ""),
     ("a poll doesn't see the cancel", STATE,
-     "put_over(&mut self.phase, Phase::Running);\n        self.is_canceled",
-     "put_over(&mut self.phase, Phase::Running);\n        false"),
+     "if self.is_canceled {", "if false {"),
+    ("a canceled task is polled once more", TASK,
+     "            Err(finished) => {\n",
+     "            Err(finished) => {\n                let (_state, other) = State::<Work>::new();\n"
+     "                let mut context = Context::from_waker(Waker::noop());\n"
+     "                let _last = poll(&task, &other, &mut work.future, &mut context);\n"),
+    ("a task that was canceled isn't done", STATE,
+     "            put_over(&mut self.phase, Phase::Done);\n            return Err(Finished(()));",
+     "            put_over(&mut self.phase, Phase::Running);\n            return Err(Finished(()));"),
+    ("a new socket gets the number of an old one", SOURCES, "self.next_id = id + 1;", "self.next_id = id;"),
+    ("a waker comes back after an event", SIDE, "        self.is_ready = true;\n        self.waiter.take()",
+     "        self.is_ready = true;\n        None"),
     ("a task that is done may be polled again", STATE,
-     "put_over(&mut self.phase, Phase::Done);", "put_over(&mut self.phase, Phase::Scheduled);"),
+     "        token.advance(&mut self.mine);\n        put_over(&mut self.phase, Phase::Done);",
+     "        token.advance(&mut self.mine);\n        put_over(&mut self.phase, Phase::Scheduled);"),
     ("the last job that was woken goes first", SHELF,
      "        self.jobs.push_back(job);\n        bell", "        self.jobs.push_front(job);\n        bell"),
     ("the newest job is taken first", SHELF,
@@ -124,8 +135,9 @@ MUTATIONS = [
      "        let (_state, other) = State::<Work>::new();\n        let _token = token;\n"
      "        Job { task, work: Work { future, waker }, token: other }"),
     ("a task is polled after it finished", TASK,
-     "        drop(work);\n", "        let _again = work.future.as_mut().poll(&mut Context::from_waker(Waker::noop()));\n"
-     "        drop(work);\n        let _again = work.future.as_mut().poll(&mut Context::from_waker(Waker::noop()));\n"),
+     "                drop(work);\n                task.state",
+     "                drop(work);\n                let _again = work.future.as_mut().poll(&mut Context::from_waker(Waker::noop()));\n"
+     "                task.state"),
     ("a handle gets a result that its future didn't give", JOIN,
      "let slot = Slot { of: Seen::of(future), content: Content::Empty(None) };",
      "let slot = Slot { of: Seen::of(future), content: Content::Empty(None) };\n"
@@ -177,7 +189,7 @@ def main():
     chosen = [mutation for mutation in MUTATIONS if word in mutation[0]]
     missed = 0
     with (tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as states,
-          concurrent.futures.ThreadPoolExecutor(4) as pool):
+          concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", "4"))) as pool):
         # Each broken version starts from the state of the right one, so just what changed is checked again.
         states = pathlib.Path(states)
         for package, crate in CRATES.items():

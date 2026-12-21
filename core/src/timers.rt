@@ -1,7 +1,8 @@
 //! Who waits for which time. A time is in nanoseconds. A key is a time and then a number, as one `u128`, since two
 //! timers may have the same time.
 
-ghost { from Rattle.async_core.specs.Tables use HasNone, Puts, held };
+ghost { from Rattle.async_core.specs.ReactorHistory use Turns, counted, rang, timed, untimed };
+ghost { from Rattle.async_core.specs.Tables use HasNone, held };
 
 use crate::table::Table;
 use std::cell::HasKey;
@@ -42,7 +43,7 @@ impl<W> Timers<W> {
     pub fn take_id(&mut self) -> u64
         ensures { result ≡ self.old.next_id }
         ensures next { self.old.next_id < 2 ^ 64 - 1 → self.new.next_id ≡ self.old.next_id + 1 }
-        ensures same { self.new.waiting ≡ self.old.waiting }
+        ensures step { Turns counted self.old self.new }
     {
         let id = self.next_id;
         self.next_id = id.saturating_add(1);
@@ -51,7 +52,7 @@ impl<W> Timers<W> {
 
     /// Stores a waker, and gives the one that it replaces.
     pub fn set(&mut self, key: u128, waker: W) -> Option<W>
-        ensures { (result ≡ held key self.old.waiting) × Puts key (Some waker) self.old.waiting self.new.waiting }
+        ensures { (result ≡ held key self.old.waiting) × Turns (timed key waker) self.old self.new }
         ensures same { self.new.next_id ≡ self.old.next_id }
     {
         self.waiting.insert(key, waker)
@@ -59,7 +60,7 @@ impl<W> Timers<W> {
 
     /// The timer's future is gone.
     pub fn forget(&mut self, key: u128) -> Option<W>
-        ensures { (result ≡ held key self.old.waiting) × Puts key None self.old.waiting self.new.waiting }
+        ensures { (result ≡ held key self.old.waiting) × Turns (untimed key) self.old self.new }
         ensures same { self.new.next_id ≡ self.old.next_id }
     {
         self.waiting.remove(key)
@@ -71,7 +72,7 @@ impl<W> Timers<W> {
             elim result [
                 | None ↦ (self.new ≡ self.old) × ((key : ℕ) → key / 2 ^ 64 ≤ now → held key self.old.waiting ≡ None)
                 | Some waker ↦ (key : ℕ) × (key / 2 ^ 64 ≤ now) × (held key self.old.waiting ≡ Some waker)
-                    × Puts key None self.old.waiting self.new.waiting
+                    × Turns (rang key) self.old self.new
             ]
         }
     {

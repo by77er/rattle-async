@@ -1,4 +1,5 @@
 pub mod Pools
+pub mod ReactorHistory
 pub mod Shelves
 pub mod Sources
 pub mod Stages

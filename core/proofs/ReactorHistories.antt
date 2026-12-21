@@ -1,0 +1,232 @@
+-- Each is by induction on the history.
+from Rattle.async_core.specs.ReactorHistory use
+    Alters, ClosedSocketStaysGone, ForgottenTimerStaysGone, ForgottenWaiterStaysGone, NeverAwaited, NeverTimed,
+    NeverTried, NoEventIsLost, SourceEvent, SourceHistory, TimerEvent, TimerHistory, awaited, counted, full, opened,
+    rang, shut, sprang, timed, tried, unawaited, untimed
+from Rattle.async_core.specs.Sources use changed, cleared, fired, forgotten, side_of, waited
+from Rattle.async_core.specs.Tables use held
+from Rattle.async_core.types use
+    direction-Direction as Direction, sources-Side as Side, sources-Source as Source, sources-Sources as Sources,
+    timers-Timers as Timers, Read, Write
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ◌≡◌, ◌<◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl
+
+mod _ {W : Type 0} where
+  stays_untimed : (old new : Timers W) (key : ℕ) (later : List (TimerEvent W)) → TimerHistory later old new
+      → NeverTimed key later → held key old.waiting ≡ None → held key new.waiting ≡ None
+  unfolding TimerHistory NeverTimed
+  stays_untimed old new key [] same _ is = grind only (same, is)
+  stays_untimed old new key (timed other waker ∷ later) (next, step, rest) never is =
+      stays_untimed next new key later rest never.1 (grind (step key, is, λ (same : key ≡ other). never.0 (waker, grind only same)))
+  stays_untimed old new key (untimed other ∷ later) (next, step, rest) never is =
+      stays_untimed next new key later rest never.1 (grind (step key, is))
+  stays_untimed old new key (rang other ∷ later) (next, step, rest) never is =
+      stays_untimed next new key later rest never.1 (grind (step key, is))
+  stays_untimed old new key (counted ∷ later) (next, step, rest) never is =
+      stays_untimed next new key later rest never.1 (grind (step, is))
+
+  stays_shut : (old new : Sources W) (id : ℕ) (later : List (SourceEvent W)) → SourceHistory later old new
+      → id < old.next_id → held id old.all ≡ None → held id new.all ≡ None
+  unfolding SourceHistory
+  stays_shut old new id [] same _ is = grind only (same, is)
+  stays_shut old new id (opened _ ∷ later) (next, step, rest) below is =
+      stays_shut next new id later rest (grind only (step, below)) (grind (step.2 id, step, below, is))
+  stays_shut old new id (shut _ ∷ later) (next, step, rest) below is =
+      stays_shut next new id later rest (grind only (step, below)) (grind (step.0 id, step, below, is))
+  stays_shut old new id (tried _ _ ∷ later) (next, step, rest) below is =
+      stays_shut next new id later rest (grind only (step, below)) (grind (step.0 id, step, below, is))
+  stays_shut old new id (awaited _ _ _ ∷ later) (next, step, rest) below is =
+      stays_shut next new id later rest (grind only (step, below)) (grind (step.0 id, step, below, is))
+  stays_shut old new id (unawaited _ _ ∷ later) (next, step, rest) below is =
+      stays_shut next new id later rest (grind only (step, below)) (grind (step.0 id, step, below, is))
+  stays_shut old new id (sprang _ _ ∷ later) (next, step, rest) below is =
+      stays_shut next new id later rest (grind only (step, below)) (grind (step.0 id, step, below, is))
+  stays_shut old new id (full ∷ later) (next, step, rest) below is =
+      stays_shut next new id later rest (grind only (step, below)) (grind (step, step, below, is))
+
+  -- What `look` sees of a socket is `value`, if there is such a socket.
+  mod _ {X : Type 0} (look : Source W → X) (value : X) where
+    abbrev Sees : Option (Source W) → Type 0
+    Sees it = (source : Source W) → it ≡ Some source → look source ≡ value
+
+    sees_changed : (change : Source W → Source W) (before after : Option (Source W)) → after ≡ changed change before
+        → ((source : Source W) → look source ≡ value → look (change source) ≡ value)
+        → Sees before → Sees after
+    sees_changed change (Some it) after same keeps is source holds = grind only (same, holds, keeps it (is it refl))
+    sees_changed change None after same keeps is source holds = absurd (grind only (same, holds))
+
+    sees_altered_by : (is_same : Bool) (change : Source W → Source W) (old new : Sources W) (id other : ℕ)
+        → eqb id other ≡ is_same → Alters other change old new
+        → (id ≡ other → (source : Source W) → look source ≡ value → look (change source) ≡ value)
+        → Sees (held id old.all) → Sees (held id new.all)
+    sees_altered_by true change old new id other same step keeps is =
+        sees_changed change (held id old.all) (held id new.all) (grind (step.0 id, same)) (keeps (grind same)) is
+    sees_altered_by false change old new id other same step keeps is =
+        λ source holds. is source (grind (step.0 id, same, holds))
+
+    sees_altered : (change : Source W → Source W) (old new : Sources W) (id other : ℕ) → Alters other change old new
+        → (id ≡ other → (source : Source W) → look source ≡ value → look (change source) ≡ value)
+        → Sees (held id old.all) → Sees (held id new.all)
+    sees_altered change old new id other = sees_altered_by (eqb id other) change old new id other refl
+
+  waiter_cleared : (side other : Side) (source : Source W) → (side_of side source).waiter ≡ None
+      → (side_of side (cleared other source)).waiter ≡ None
+  waiter_cleared Read Read source is = grind
+  waiter_cleared Read Write source is = grind
+  waiter_cleared Write Read source is = grind
+  waiter_cleared Write Write source is = grind
+
+  waiter_waited : (side other : Side) (waker : W) (source : Source W) → (side ≡ other → ⊥) → (side_of side source).waiter ≡ None
+      → (side_of side ((waited other waker source).1)).waiter ≡ None
+  waiter_waited Read Read waker source differ is = absurd (differ refl)
+  waiter_waited Read Write waker source differ is = grind
+  waiter_waited Write Read waker source differ is = grind
+  waiter_waited Write Write waker source differ is = absurd (differ refl)
+
+  waiter_forgotten : (side other : Side) (source : Source W) → (side_of side source).waiter ≡ None
+      → (side_of side (forgotten other source)).waiter ≡ None
+  waiter_forgotten Read Read source is = grind
+  waiter_forgotten Read Write source is = grind
+  waiter_forgotten Write Read source is = grind
+  waiter_forgotten Write Write source is = grind
+
+  waiter_fired : (side other : Side) (source : Source W) → (side_of side source).waiter ≡ None
+      → (side_of side (fired other source)).waiter ≡ None
+  waiter_fired Read Read source is = grind
+  waiter_fired Read Write source is = grind
+  waiter_fired Write Read source is = grind
+  waiter_fired Write Write source is = grind
+
+  is_ready_cleared : (side other : Side) (source : Source W) → (side ≡ other → ⊥) → (side_of side source).is_ready ≡ true
+      → (side_of side (cleared other source)).is_ready ≡ true
+  is_ready_cleared Read Read source differ is = absurd (differ refl)
+  is_ready_cleared Read Write source differ is = grind
+  is_ready_cleared Write Read source differ is = grind
+  is_ready_cleared Write Write source differ is = absurd (differ refl)
+
+  is_ready_waited : (side other : Side) (waker : W) (source : Source W) → (side_of side source).is_ready ≡ true
+      → (side_of side ((waited other waker source).1)).is_ready ≡ true
+  is_ready_waited Read Read waker source is = grind
+  is_ready_waited Read Write waker source is = grind
+  is_ready_waited Write Read waker source is = grind
+  is_ready_waited Write Write waker source is = grind
+
+  is_ready_forgotten : (side other : Side) (source : Source W) → (side_of side source).is_ready ≡ true
+      → (side_of side (forgotten other source)).is_ready ≡ true
+  is_ready_forgotten Read Read source is = grind
+  is_ready_forgotten Read Write source is = grind
+  is_ready_forgotten Write Read source is = grind
+  is_ready_forgotten Write Write source is = grind
+
+  is_ready_fired : (side other : Side) (source : Source W) → (side_of side source).is_ready ≡ true
+      → (side_of side (fired other source)).is_ready ≡ true
+  is_ready_fired Read Read source is = grind
+  is_ready_fired Read Write source is = grind
+  is_ready_fired Write Read source is = grind
+  is_ready_fired Write Write source is = grind
+
+  stays_unawaited : (old new : Sources W) (id : ℕ) (side : Side) (later : List (SourceEvent W))
+      → SourceHistory later old new → id < old.next_id → NeverAwaited id side later
+      → Sees (λ it. (side_of side it).waiter) None (held id old.all) → Sees (λ it. (side_of side it).waiter) None (held id new.all)
+  unfolding SourceHistory NeverAwaited
+  stays_unawaited old new id side [] same _ _ is = λ source holds. is source (grind only (same, holds))
+  stays_unawaited old new id side (opened _ ∷ later) (next, step, rest) below never is =
+      stays_unawaited next new id side later rest (grind only (step, below)) never.1
+        (λ source holds. is source (grind (step.2 id, step.0, below, holds)))
+  stays_unawaited old new id side (shut other ∷ later) (next, step, rest) below never is =
+      stays_unawaited next new id side later rest (grind only (step, below)) never.1
+        (λ source holds. is source (grind (step.0 id, holds)))
+  stays_unawaited old new id side (full ∷ later) (next, step, rest) below never is =
+      stays_unawaited next new id side later rest (grind only (step, below)) never.1
+        (λ source holds. is source (grind only (step, holds)))
+  stays_unawaited old new id side (tried other which ∷ later) (next, step, rest) below never is =
+      stays_unawaited next new id side later rest (grind only (step, below)) never.1
+        (sees_altered (λ it. (side_of side it).waiter) None (cleared which) old next id other step
+          (λ _. waiter_cleared side which) is)
+  stays_unawaited old new id side (awaited other which waker ∷ later) (next, step, rest) below never is =
+      stays_unawaited next new id side later rest (grind only (step, below)) never.1
+        (sees_altered (λ it. (side_of side it).waiter) None (λ source. (waited which waker source).1) old next id other step
+          (λ at source. waiter_waited side which waker source (λ same. never.0 (waker, grind only (at, same)))) is)
+  stays_unawaited old new id side (unawaited other which ∷ later) (next, step, rest) below never is =
+      stays_unawaited next new id side later rest (grind only (step, below)) never.1
+        (sees_altered (λ it. (side_of side it).waiter) None (forgotten which) old next id other step
+          (λ _. waiter_forgotten side which) is)
+  stays_unawaited old new id side (sprang other which ∷ later) (next, step, rest) below never is =
+      stays_unawaited next new id side later rest (grind only (step, below)) never.1
+        (sees_altered (λ it. (side_of side it).waiter) None (fired which) old next id other step
+          (λ _. waiter_fired side which) is)
+
+  stays_ready : (old new : Sources W) (id : ℕ) (side : Side) (later : List (SourceEvent W))
+      → SourceHistory later old new → id < old.next_id → NeverTried id side later
+      → Sees (λ it. (side_of side it).is_ready) true (held id old.all) → Sees (λ it. (side_of side it).is_ready) true (held id new.all)
+  unfolding SourceHistory NeverTried
+  stays_ready old new id side [] same _ _ is = λ source holds. is source (grind only (same, holds))
+  stays_ready old new id side (opened _ ∷ later) (next, step, rest) below never is =
+      stays_ready next new id side later rest (grind only (step, below)) never.1
+        (λ source holds. is source (grind (step.2 id, step.0, below, holds)))
+  stays_ready old new id side (shut other ∷ later) (next, step, rest) below never is =
+      stays_ready next new id side later rest (grind only (step, below)) never.1
+        (λ source holds. is source (grind (step.0 id, holds)))
+  stays_ready old new id side (full ∷ later) (next, step, rest) below never is =
+      stays_ready next new id side later rest (grind only (step, below)) never.1
+        (λ source holds. is source (grind only (step, holds)))
+  stays_ready old new id side (tried other which ∷ later) (next, step, rest) below never is =
+      stays_ready next new id side later rest (grind only (step, below)) never.1
+        (sees_altered (λ it. (side_of side it).is_ready) true (cleared which) old next id other step
+          (λ at source. is_ready_cleared side which source (λ same. never.0 (grind only (at, same)))) is)
+  stays_ready old new id side (awaited other which waker ∷ later) (next, step, rest) below never is =
+      stays_ready next new id side later rest (grind only (step, below)) never.1
+        (sees_altered (λ it. (side_of side it).is_ready) true (λ source. (waited which waker source).1) old next id other step
+          (λ _. is_ready_waited side which waker) is)
+  stays_ready old new id side (unawaited other which ∷ later) (next, step, rest) below never is =
+      stays_ready next new id side later rest (grind only (step, below)) never.1
+        (sees_altered (λ it. (side_of side it).is_ready) true (forgotten which) old next id other step
+          (λ _. is_ready_forgotten side which) is)
+  stays_ready old new id side (sprang other which ∷ later) (next, step, rest) below never is =
+      stays_ready next new id side later rest (grind only (step, below)) never.1
+        (sees_altered (λ it. (side_of side it).is_ready) true (fired which) old next id other step
+          (λ _. is_ready_fired side which) is)
+
+  same_place : (change : Source W → Source W) (old new : Sources W) (id : ℕ) → Alters id change old new
+      → held id new.all ≡ changed change (held id old.all)
+  same_place change old new id step = grind (step.0 id)
+
+  is_forgotten : (side : Side) (before : Option (Source W))
+      → Sees (λ it. (side_of side it).waiter) None (changed (forgotten side) before)
+  is_forgotten Read (Some it) source holds = grind
+  is_forgotten Write (Some it) source holds = grind
+  is_forgotten _ None source holds = absurd (grind only holds)
+
+  is_fired : (side : Side) (before : Option (Source W))
+      → Sees (λ it. (side_of side it).is_ready) true (changed (fired side) before)
+  is_fired Read (Some it) source holds = grind
+  is_fired Write (Some it) source holds = grind
+  is_fired _ None source holds = absurd (grind only holds)
+
+mod _ (W : Type 0) where
+  pub forgotten_timer_stays_gone : ForgottenTimerStaysGone W
+  unfolding TimerHistory
+  forgotten_timer_stays_gone old new key later (next, step, rest) never =
+      stays_untimed next new key later rest never (grind (step key))
+
+  pub closed_socket_stays_gone : ClosedSocketStaysGone W
+  unfolding SourceHistory
+  closed_socket_stays_gone old new id later below (next, step, rest) =
+      stays_shut next new id later rest (grind only (step, below)) (grind (step.0 id))
+
+  pub forgotten_waiter_stays_gone : ForgottenWaiterStaysGone W
+  unfolding SourceHistory
+  forgotten_waiter_stays_gone old new id side later below (next, step, rest) never =
+      stays_unawaited next new id side later rest (grind only (step, below)) never
+        (λ source holds. is_forgotten side (held id old.all) source
+          (grind only (holds, same_place (forgotten side) old next id step)))
+
+  pub no_event_is_lost : NoEventIsLost W
+  unfolding SourceHistory
+  no_event_is_lost old new id side later below (next, step, rest) never =
+      stays_ready next new id side later rest (grind only (step, below)) never
+        (λ source holds. is_fired side (held id old.all) source
+          (grind only (holds, same_place (fired side) old next id step)))

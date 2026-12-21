@@ -5,21 +5,26 @@
 from Rattle.async_core.specs.Stages use Stage, done, idle, notified, running, scheduled, settle, stage_of, wake
 from Rattle.async_core.types use state-State as State
 from RattleGenerated.Prelude use ◌≡◌, ◌⊎◌
-from std.Bool use Bool, false, true
+from std.Bool use false, true
 from std.List use List, [], ◌∷◌
 
 pub data Event : Type 0 where
   woken : Event
   canceled : Event
-  -- A thread that has the token polls the future, or sees that the task is canceled.
+  -- A thread that has the token begins to poll the future.
   began : Event
+  -- A thread that has the token sees that the task is canceled, and drops the future.
+  dropped : Event
   -- The poll was pending.
   settled : Event
-  -- The future is gone.
+  -- The poll was the last, and the future is gone.
   finished : Event
 
 abbrev pub IsBusy : Stage → Type 0
 IsBusy stage = (stage ≡ running) ⊎ (stage ≡ notified)
+
+abbrev pub IsEnd : Event → Type 0
+IsEnd event = (event ≡ finished) ⊎ (event ≡ dropped)
 
 mod _ {P : Type 0} where
   abbrev pub Moves : Event → (old new : State P) → Type 0
@@ -27,7 +32,11 @@ mod _ {P : Type 0} where
       (stage_of new.phase ≡ wake (stage_of old.phase)) × (new.is_canceled ≡ old.is_canceled)
   Moves canceled old new = (stage_of new.phase ≡ wake (stage_of old.phase)) × (new.is_canceled ≡ true)
   Moves began old new =
-      (stage_of old.phase ≡ scheduled) × (stage_of new.phase ≡ running) × (new.is_canceled ≡ old.is_canceled)
+      (stage_of old.phase ≡ scheduled) × (stage_of new.phase ≡ running) × (old.is_canceled ≡ false)
+      × (new.is_canceled ≡ false)
+  Moves dropped old new =
+      (stage_of old.phase ≡ scheduled) × (stage_of new.phase ≡ done) × (old.is_canceled ≡ true)
+      × (new.is_canceled ≡ true)
   Moves settled old new =
       IsBusy (stage_of old.phase) × (stage_of new.phase ≡ settle (stage_of old.phase))
       × (new.is_canceled ≡ old.is_canceled)
@@ -52,17 +61,23 @@ mod _ (P : Type 0) where
   NoWakeIsLost = (old new : State P) (later : List Event) → History (woken ∷ later) old new → Never began later
       → IsOwedPoll (stage_of new.phase) ⊎ (stage_of new.phase ≡ done)
 
-  -- Once a task is canceled, every thread that takes it sees that.
-  abbrev pub CancelSticks : Type 0
-  CancelSticks = (old new : State P) (later : List Event) → History (canceled ∷ later) old new
-      → new.is_canceled ≡ true
+  -- After a cancel, no poll ever begins.
+  abbrev pub NoPollAfterCancel : Type 0
+  NoPollAfterCancel = (old new : State P) (later : List Event) → History (canceled ∷ later) old new
+      → Never began later
+
+  -- A canceled task never waits to be woken: it is in the queue, or the poll that ran at the time of the cancel puts it
+  -- there, or it is done. So the next thread that takes it drops its future, and nothing else has to happen first.
+  abbrev pub CanceledNeverSleeps : Type 0
+  CanceledNeverSleeps = (old new : State P) (later : List Event) → History (canceled ∷ later) old new
+      → IsOwedPoll (stage_of new.phase) ⊎ (stage_of new.phase ≡ done)
 
   -- Between two polls, the first one ends.
   abbrev pub PollsAreApart : Type 0
   PollsAreApart = (old new : State P) (later : List Event) → History (began ∷ later) old new
       → Never settled later → Never began later
 
-  -- A task finishes at most once, and isn't polled after that.
+  -- A task ends at most once, by its last poll or by a cancel, and isn't polled after that.
   abbrev pub EndIsFinal : Type 0
-  EndIsFinal = (old new : State P) (later : List Event) → History (finished ∷ later) old new
-      → (stage_of new.phase ≡ done) × Never began later × Never finished later
+  EndIsFinal = (old new : State P) (end : Event) (later : List Event) → IsEnd end → History (end ∷ later) old new
+      → (stage_of new.phase ≡ done) × Never began later × Never finished later × Never dropped later

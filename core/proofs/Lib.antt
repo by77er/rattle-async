@@ -1,5 +1,6 @@
 pub mod Clones
 pub mod Lists
+pub mod ReactorHistories
 pub mod Rules
 pub mod Slots
 pub mod Stealing

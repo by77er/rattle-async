@@ -1,0 +1,108 @@
+-- All that can happen to the timers and the sockets that are waited for, and what holds of every history.
+--
+-- `Changes` is in the contracts of the methods of `Timers` and `Sources`, so each call of the real code is one of these
+-- steps. The lock of each puts the calls in some order, and that order is its history.
+from Rattle.async_core.specs.Sources use changed, cleared, fired, forgotten, side_of, waited
+from Rattle.async_core.specs.Tables use Puts, held
+from Rattle.async_core.types use
+    sources-Side as Side, sources-Source as Source, sources-Sources as Sources, timers-Timers as Timers
+from RattleGenerated.Prelude use None, Some, ℕ, ◌+◌, ◌≡◌, ◌<◌
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+
+pub data TimerEvent (W : Type 0) : Type 0 where
+  -- A future waits for the time in the key.
+  timed : ℕ → W → TimerEvent W
+  -- The future is gone.
+  untimed : ℕ → TimerEvent W
+  -- The time has come, and the reactor takes the waker.
+  rang : ℕ → TimerEvent W
+  -- Nothing changes but the number of the next timer.
+  counted : TimerEvent W
+
+pub data SourceEvent (W : Type 0) : Type 0 where
+  -- A new socket gets this number.
+  opened : ℕ → SourceEvent W
+  -- The socket is gone.
+  shut : ℕ → SourceEvent W
+  tried : ℕ → Side → SourceEvent W
+  -- A future waits for the socket, or is told to try again.
+  awaited : ℕ → Side → W → SourceEvent W
+  -- The future that waited is gone.
+  unawaited : ℕ → Side → SourceEvent W
+  -- The socket became ready, and the reactor takes the waker.
+  sprang : ℕ → Side → SourceEvent W
+  -- There was no number left.
+  full : SourceEvent W
+
+mod _ {W : Type 0} where
+  abbrev pub Turns : TimerEvent W → (old new : Timers W) → Type 0
+  Turns (timed key waker) old new = Puts key (Some waker) old.waiting new.waiting
+  Turns (untimed key) old new = Puts key None old.waiting new.waiting
+  Turns (rang key) old new = Puts key None old.waiting new.waiting
+  Turns counted old new = new.waiting ≡ old.waiting
+
+  unfoldable pub TimerHistory : List (TimerEvent W) → (old new : Timers W) → Type 0
+  TimerHistory [] old new = new ≡ old
+  TimerHistory (event ∷ later) old new = (next : Timers W) × Turns event old next × TimerHistory later next new
+
+  abbrev pub IsTimed : ℕ → TimerEvent W → Type 0
+  IsTimed key event = (waker : W) × (event ≡ timed key waker)
+
+  unfoldable pub NeverTimed : ℕ → List (TimerEvent W) → Type 0
+  NeverTimed key [] = Unit {0}
+  NeverTimed key (event ∷ later) = (IsTimed key event → ⊥) × NeverTimed key later
+
+  -- What one step does to a socket's entry.
+  abbrev pub Alters : ℕ → (Source W → Source W) → (old new : Sources W) → Type 0
+  Alters id change old new =
+      Puts id (changed change (held id old.all)) old.all new.all × (new.next_id ≡ old.next_id)
+
+  abbrev pub Changes : SourceEvent W → (old new : Sources W) → Type 0
+  Changes (opened id) old new =
+      (id ≡ old.next_id) × (new.next_id ≡ old.next_id + 1)
+      × ((other : ℕ) → (other ≡ id → ⊥) → held other new.all ≡ held other old.all)
+  Changes (shut id) old new = Puts id None old.all new.all × (new.next_id ≡ old.next_id)
+  Changes (tried id side) old new = Alters id (cleared side) old new
+  Changes (awaited id side waker) old new = Alters id (λ source. (waited side waker source).1) old new
+  Changes (unawaited id side) old new = Alters id (forgotten side) old new
+  Changes (sprang id side) old new = Alters id (fired side) old new
+  Changes full old new = new ≡ old
+
+  unfoldable pub SourceHistory : List (SourceEvent W) → (old new : Sources W) → Type 0
+  SourceHistory [] old new = new ≡ old
+  SourceHistory (event ∷ later) old new = (next : Sources W) × Changes event old next × SourceHistory later next new
+
+  abbrev pub IsAwaited : ℕ → Side → SourceEvent W → Type 0
+  IsAwaited id side event = (waker : W) × (event ≡ awaited id side waker)
+
+  unfoldable pub NeverAwaited : ℕ → Side → List (SourceEvent W) → Type 0
+  NeverAwaited id side [] = Unit {0}
+  NeverAwaited id side (event ∷ later) = (IsAwaited id side event → ⊥) × NeverAwaited id side later
+
+  unfoldable pub NeverTried : ℕ → Side → List (SourceEvent W) → Type 0
+  NeverTried id side [] = Unit {0}
+  NeverTried id side (event ∷ later) = (event ≡ tried id side → ⊥) × NeverTried id side later
+
+mod _ (W : Type 0) where
+  -- Once a sleeping future is gone, the reactor has nothing of its timer, whatever the others do.
+  abbrev pub ForgottenTimerStaysGone : Type 0
+  ForgottenTimerStaysGone = (old new : Timers W) (key : ℕ) (later : List (TimerEvent W))
+      → TimerHistory (untimed key ∷ later) old new → NeverTimed key later → held key new.waiting ≡ None
+
+  -- Once a socket is gone, the reactor has nothing under its number, for good. No other socket ever gets that number.
+  abbrev pub ClosedSocketStaysGone : Type 0
+  ClosedSocketStaysGone = (old new : Sources W) (id : ℕ) (later : List (SourceEvent W)) → id < old.next_id
+      → SourceHistory (shut id ∷ later) old new → held id new.all ≡ None
+
+  -- Once a future that waited for a socket is gone, the reactor has no waker of it, though the socket is still there.
+  abbrev pub ForgottenWaiterStaysGone : Type 0
+  ForgottenWaiterStaysGone = (old new : Sources W) (id : ℕ) (side : Side) (later : List (SourceEvent W))
+      → id < old.next_id → SourceHistory (unawaited id side ∷ later) old new → NeverAwaited id side later
+      → (source : Source W) → held id new.all ≡ Some source → (side_of side source).waiter ≡ None
+
+  -- An event is remembered until the next try. So a future that then wants to wait is told to try again.
+  abbrev pub NoEventIsLost : Type 0
+  NoEventIsLost = (old new : Sources W) (id : ℕ) (side : Side) (later : List (SourceEvent W))
+      → id < old.next_id → SourceHistory (sprang id side ∷ later) old new → NeverTried id side later
+      → (source : Source W) → held id new.all ≡ Some source → (side_of side source).is_ready ≡ true
