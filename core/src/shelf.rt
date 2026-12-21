@@ -1,11 +1,16 @@
-//! One worker's queue, and the bell that wakes it.
+//! One worker's queue, the bell that wakes it, and what the worker may do next.
 //!
 //! A worker that finds nothing to do leaves its bell here before it sleeps, and whoever brings a job gets the bell. The
 //! invariant `none_waits` says that a worker which sleeps has no job here. So a wake-up can't be lost.
 //!
-//! Nothing here asks that a job can be dropped. So the compiler would refuse a path that loses one.
+//! What a worker may do next is a value: `Turn`, `Held`, `Search`, `Stolen`, `Tired` or `Asleep`. Each method takes one
+//! and gives the next. None has a `Drop` and only this file makes them, so the compiler refuses a worker that sleeps
+//! without a last look, steals twice without landing, or ends while the runtime goes on.
+//!
+//! `EveryReadyTaskRuns` in `specs/Workers.antt` is about every history of these calls. Nothing here asks that a job can
+//! be dropped, so the compiler would refuse a path that loses one.
 
-ghost { from Rattle.async_core.types use Run, Search, Stop };
+ghost { from Rattle.async_core.specs.Shelves use Called, Closed, Landed, Looked, NoneWaits, Pushed, Rested, Robbed, Woke };
 ghost { from native.List use length };
 
 use std::cell::HasKey;
@@ -20,7 +25,7 @@ pub struct Shelf<J, B> {
     sleeper: Option<B>,
     /// Every task is done, and none will come.
     is_over: bool,
-    ghost none_waits: { (sleeper ≡ None) ⊎ ((jobs ≡ []) × (is_over ≡ false)) },
+    ghost none_waits: { NoneWaits jobs sleeper is_over },
 }
 
 impl<J, B> HasKey for Shelf<J, B> {
@@ -28,76 +33,183 @@ impl<J, B> HasKey for Shelf<J, B> {
     ghost key = { λ _. tt };
 }
 
-/// What the worker has to do next.
-pub enum Next<J> {
-    Run(J),
-    /// Its queue is empty, but another one may not be.
-    Search,
-    Stop,
+/// The worker has to look at its own queue.
+pub struct Turn(());
+
+/// The worker has a job, and has to run it.
+pub struct Held<J>(J);
+
+/// The worker runs a job.
+pub struct Busy(());
+
+/// The worker may still look at this many other queues.
+pub struct Search {
+    left: usize,
 }
+
+/// Jobs from another worker's queue. They have to `land` in the thief's own.
+pub struct Stolen<J> {
+    first: J,
+    rest: VecDeque<J>,
+}
+
+/// The worker found nothing, and has to `rest`.
+pub struct Tired(());
+
+/// The worker's bell is in its queue.
+pub struct Asleep(());
 
 /// The bell of a worker that has to be woken. It has no `Drop`, so the compiler refuses code that forgets to.
 pub struct Owed<B>(pub B);
 
-/// Jobs from another worker's queue. It has no `Drop`, so the compiler refuses code that forgets to `land` them.
-pub struct Stolen<J>(pub VecDeque<J>);
+pub enum Next<J> {
+    Run(Held<J>),
+    /// Its queue is empty, but another one may not be.
+    Search(Search),
+    Stop,
+}
+
+pub enum Haul<J> {
+    Took(Stolen<J>),
+    Nothing(Search),
+}
+
+pub enum Rest<B> {
+    Sleep(Asleep),
+    /// There is something to do, so the bell comes back.
+    Look(Turn, B),
+}
+
+impl<J> Held<J> {
+    pub fn take(self) -> (J, Busy)
+        ensures { result.0 ≡ self.field-0 }
+    {
+        let Held(job) = self;
+        (job, Busy(()))
+    }
+}
+
+impl Busy {
+    pub fn done(self) -> Turn {
+        let Busy(()) = self;
+        Turn(())
+    }
+}
+
+impl Search {
+    pub fn left(&self) -> usize
+        ensures { result ≡ self.now.left }
+    {
+        self.left
+    }
+
+    /// For a queue that seems to be empty.
+    pub fn skip(self) -> Search
+        requires { 0 < self.left }
+        ensures { result.left + 1 ≡ self.left }
+    {
+        let Search { left } = self;
+        Search { left: left - 1 }
+    }
+
+    pub fn give_up(self) -> Tired {
+        let Search { left: _ } = self;
+        Tired(())
+    }
+}
 
 impl<J, B> Shelf<J, B> {
-    pub fn new() -> Shelf<J, B>
-        ensures { result.jobs ≡ [] }
+    /// Its worker begins with the `Turn`.
+    pub fn new() -> (Shelf<J, B>, Turn)
+        ensures { (result.0.jobs ≡ []) × (result.0.is_over ≡ false) }
     {
-        Shelf { jobs: VecDeque::new(), sleeper: None, is_over: false }
+        (Shelf { jobs: VecDeque::new(), sleeper: None, is_over: false }, Turn(()))
     }
 
     pub fn push(&mut self, job: J) -> Option<Owed<B>>
-        ensures puts { self.new.jobs ≡ self.old.jobs ++ [ job ] }
-        ensures same { self.new.is_over ≡ self.old.is_over }
+        ensures step { Pushed job self.old self.new }
+        ensures gives { elim result [ | Some owed ↦ self.old.sleeper ≡ Some owed.field-0 | None ↦ self.old.sleeper ≡ None ] }
     {
         let bell = self.take_bell();
         self.jobs.push_back(job);
         bell
     }
 
-    /// The job that has been here for the longest time.
-    pub fn next(&mut self) -> Next<J>
-        ensures {
-            elim result [
-                | Run job ↦ self.old.jobs ≡ job ∷ self.new.jobs
-                | Search ↦ (self.new ≡ self.old) × (self.old.jobs ≡ [])
-                | Stop ↦ (self.new ≡ self.old) × (self.old.jobs ≡ []) × (self.old.is_over ≡ true)
-            ]
-        }
+    /// The job that has been here for the longest time. If there is none, the worker may look at so many other queues.
+    pub fn next(&mut self, turn: Turn, others: usize) -> Next<J>
+        ensures { Looked result others self.old self.new }
     {
+        let Turn(()) = turn;
         match self.jobs.pop_front() {
-            Some(job) => Next::Run(job),
+            Some(job) => Next::Run(Held(job)),
             None if self.is_over => Next::Stop,
-            None => Next::Search,
+            None => Next::Search(Search { left: others }),
         }
     }
 
-    /// Leaves the bell here, and then the worker may sleep. If there is something to do, the bell comes back.
-    pub fn rest(&mut self, bell: B) -> Option<B>
-        ensures same { (self.new.jobs ≡ self.old.jobs) × (self.new.is_over ≡ self.old.is_over) }
-        ensures rests { result ≡ None → self.new.sleeper ≡ Some bell }
-        ensures refuses { ((self.old.jobs ≡ []) × (self.old.is_over ≡ false) → ⊥) → result ≡ Some bell }
+    /// Takes the older half, rounded up. The order is kept, so a stolen job is as near to the front as before.
+    pub fn steal(&mut self, search: Search) -> Haul<J>
+        requires { 0 < search.left }
+        ensures { Robbed result search.left self.old self.new }
     {
-        if self.jobs.is_empty() && !self.is_over {
-            mem::replace(&mut self.sleeper, Some(bell))
-        } else {
-            Some(bell)
+        let Search { left } = search;
+        let mut taken = split_half(&mut self.jobs);
+        match taken.pop_front() {
+            Some(first) => Haul::Took(Stolen { first, rest: taken }),
+            None => {
+                taken.destroy_empty();
+                Haul::Nothing(Search { left: left - 1 })
+            }
         }
     }
 
-    pub fn is_awake(&self) -> bool
-        ensures { result ≡ true → self.now.sleeper ≡ None }
+    /// Puts all but the first stolen job before those that came in the meantime. Behind them, a job could be stolen
+    /// again and again, and never run.
+    pub fn land(&mut self, stolen: Stolen<J>) -> (Held<J>, Option<Owed<B>>)
+        ensures step { Landed stolen.rest self.old self.new }
+        ensures holds { result.0.field-0 ≡ stolen.first }
+        ensures gives { elim result.1 [ | Some owed ↦ self.old.sleeper ≡ Some owed.field-0 | None ↦ self.old.sleeper ≡ None ] }
     {
-        self.sleeper.is_none()
+        let bell = self.take_bell();
+        let Stolen { first, rest } = stolen;
+        put_first(&mut self.jobs, rest);
+        (Held(first), bell)
+    }
+
+    /// Leaves the bell here, and then the worker may sleep.
+    pub fn rest(&mut self, tired: Tired, bell: B) -> Rest<B>
+        ensures { Rested result bell self.old self.new }
+    {
+        let Tired(()) = tired;
+        if !self.jobs.is_empty() || self.is_over {
+            return Rest::Look(Turn(()), bell);
+        }
+        match mem::replace(&mut self.sleeper, Some(bell)) {
+            None => Rest::Sleep(Asleep(())),
+            // Another worker's bell, if two shared a queue. Both stay awake.
+            Some(other) => {
+                match mem::replace(&mut self.sleeper, Some(other)) {
+                    Some(bell) => Rest::Look(Turn(()), bell),
+                    None => unreachable!(),
+                }
+            }
+        }
+    }
+
+    /// Whether somebody has taken the bell.
+    pub fn wake_up(&self, asleep: Asleep) -> Result<Turn, Asleep>
+        ensures { Woke result self.now }
+    {
+        if self.sleeper.is_some() {
+            return Err(asleep);
+        }
+        let Asleep(()) = asleep;
+        Ok(Turn(()))
     }
 
     /// Wakes the worker for no job here, so that it looks for one to steal.
     pub fn take_bell(&mut self) -> Option<Owed<B>>
-        ensures same { (self.new.jobs ≡ self.old.jobs) × (self.new.is_over ≡ self.old.is_over) }
-        ensures wakes { self.new.sleeper ≡ None }
+        ensures step { Called self.old self.new }
         ensures gives { elim result [ | Some owed ↦ self.old.sleeper ≡ Some owed.field-0 | None ↦ self.old.sleeper ≡ None ] }
     {
         match mem::replace(&mut self.sleeper, None) {
@@ -106,40 +218,10 @@ impl<J, B> Shelf<J, B> {
         }
     }
 
-    /// Takes the older half, rounded up. The order is kept, so a stolen job is as near to the front as before.
-    pub fn steal(&mut self) -> Option<(J, Stolen<J>)>
-        ensures {
-            elim result [
-                | Some (job, stolen) ↦ job ∷ (stolen.field-0 ++ self.new.jobs) ≡ self.old.jobs
-                | None ↦ (self.old.jobs ≡ []) × (self.new.jobs ≡ [])
-            ]
-        }
-    {
-        let mut taken = split_half(&mut self.jobs);
-        match taken.pop_front() {
-            Some(job) => Some((job, Stolen(taken))),
-            None => {
-                taken.destroy_empty();
-                None
-            }
-        }
-    }
-
-    /// Puts stolen jobs before those that came in the meantime. Behind them, a job could be stolen again and again, and
-    /// never run: see `EveryJobRuns`.
-    pub fn land(&mut self, stolen: Stolen<J>) -> Option<Owed<B>>
-        ensures puts { self.new.jobs ≡ stolen.field-0 ++ self.old.jobs }
-        ensures same { self.new.is_over ≡ self.old.is_over }
-    {
-        let bell = self.take_bell();
-        let Stolen(jobs) = stolen;
-        put_first(&mut self.jobs, jobs);
-        bell
-    }
-
     /// Every task is done, so the worker can stop.
     pub fn stop(&mut self) -> Option<Owed<B>>
-        ensures { (self.new.jobs ≡ self.old.jobs) × (self.new.is_over ≡ true) }
+        ensures step { Closed self.old self.new }
+        ensures gives { elim result [ | Some owed ↦ self.old.sleeper ≡ Some owed.field-0 | None ↦ self.old.sleeper ≡ None ] }
     {
         let bell = self.take_bell();
         self.is_over = true;

@@ -1,8 +1,8 @@
 -- Every ready job runs in the end, whatever the thieves do.
 --
--- This is a model of `Shared::work` and `Shared::push`, with one step for each call of `Shelf`'s `push`, `next`, `steal`
--- and `land`. The locks put the steps in some order.
+-- A model of the queues alone, with one step for each time that a lock is held. The locks put the steps in some order.
 -- Who steals, from whom, when, and how much isn't fixed here, so no choice of a stealing policy can break the claim.
+-- `Workers.antt` has the workers too, and its steps are the contracts of the code.
 from RattleGenerated.Prelude use None, Option, Some, ⊤, ℕ, ◌+◌, ◌≡◌
 from Prim.Native.Nat use suc, zero
 from native.Bool use eqb
@@ -23,6 +23,8 @@ pub data Step (J : Type 0) : Type 0 where
   steals : (v t more : ℕ) → Step J
   -- Worker w ends its search, and puts what is in its hand before what its queue got meanwhile.
   lands : (w : ℕ) → Step J
+  -- Nothing here changes.
+  idles : Step J
 
 pub record State (J : Type 0) : Type 0 where
   pub queues : ℕ → List J
@@ -49,6 +51,7 @@ mod _ {J : Type 0} where
     hands = set s.hands w [];
     searches = set s.searches w false;
   }
+  apply idles s = s
 
   -- What the code does: only a worker that searches steals, and it lands before it steals again.
   abbrev pub May : Step J → State J → Type 0
@@ -56,6 +59,7 @@ mod _ {J : Type 0} where
   May (turns w) s = s.searches w ≡ false
   May (steals _ t _) s = (s.searches t ≡ true) × (s.hands t ≡ [])
   May (lands w) s = s.searches w ≡ true
+  May idles _ = ⊤
 
   -- The job that the step runs.
   abbrev pub runs : Step J → State J → Option J
@@ -63,6 +67,7 @@ mod _ {J : Type 0} where
   runs (turns w) s = get_elem? (s.queues w) 0
   runs (steals v _ _) s = get_elem? (s.queues v) 0
   runs (lands _) _ = None
+  runs idles _ = None
 
   unfoldable pub after : (start : State J) (steps : ℕ → Step J) → ℕ → State J
   after start steps zero = start

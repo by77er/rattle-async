@@ -1,0 +1,580 @@
+-- The queues of `Workers.antt` make a run of `Stealing.antt`.
+from RattleGenerated.Prelude use None, Some, ℕ, ◌+◌, ◌≡◌, ◌<◌
+from Prim.Native.Nat use suc, zero, ◌-◌, ◌≤◌
+from Rattle.async_core.crate.proofs.Stealing use every_job_runs
+from Rattle.async_core.specs.Shelves use Called, Closed, Gave, Landed, LeftBell, Lost, NoneWaits, Pushed
+use Rattle.async_core.specs.Stealing as model
+from Rattle.async_core.specs.Stealing use set
+from Rattle.async_core.specs.Workers use
+    Act, Acts, Can, EveryReadyTaskRuns, From, IsRun, Moves, On, Phase, Step, World, acts, asleep, calls, closes, ends,
+    finds, finds_none, gives_up, holding, landing, lands, looking, misses, pushes, runs, searching, sleeps, stays, steals,
+    stopped, tired, wakes
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.async_core.types use shelf-Shelf as Shelf
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
+
+mod _ {J B : Type 0} where
+  abbrev hand : Phase J → List J
+  hand (landing _ rest) = rest
+  hand looking = []
+  hand (holding _) = []
+  hand (searching _) = []
+  hand tired = []
+  hand asleep = []
+  hand stopped = []
+
+  abbrev searches : Phase J → Bool
+  searches (landing _ _) = true
+  searches (searching _) = true
+  searches looking = false
+  searches (holding _) = false
+  searches tired = false
+  searches asleep = false
+  searches stopped = false
+
+  abbrev view : World J B → model.State J
+  view it = record {
+    queues = λ w. (it.shelf w).jobs;
+    hands = λ w. hand (it.phase w);
+    searches = λ w. searches (it.phase w);
+  }
+
+  abbrev viewed : Step J → model.Step J
+  viewed (pushes w job) = model.pushes w job
+  viewed (calls w) = model.idles
+  viewed (closes w) = model.idles
+  viewed (acts w (finds _)) = model.turns w
+  viewed (acts w (finds_none _)) = model.turns w
+  viewed (acts w ends) = model.idles
+  viewed (acts w (runs _)) = model.idles
+  viewed (acts w (steals v _ rest)) = model.steals v w (length rest)
+  viewed (acts w (misses _)) = model.idles
+  viewed (acts w (lands _ _)) = model.lands w
+  viewed (acts w (gives_up _)) = model.lands w
+  viewed (acts w sleeps) = model.idles
+  viewed (acts w stays) = model.idles
+  viewed (acts w wakes) = model.idles
+
+  -- ---- One step of the workers is one of the model
+
+  same_state : (a b : model.State J) → ((w : ℕ) → a.queues w ≡ b.queues w) → ((w : ℕ) → a.hands w ≡ b.hands w)
+      → ((w : ℕ) → a.searches w ≡ b.searches w) → a ≡ b
+  same_state a b queues hands searches =
+      λ i. record { queues = fun_ext queues i; hands = fun_ext hands i; searches = fun_ext searches i }
+
+  decide : (a b : ℕ) → (a ≡ b) ⊎ ¬ (a ≡ b)
+  decide a b = grind
+
+  -- A function of the queues or the phases, at a place that changes and at the others.
+  at_set : {A C : Type 0} (f : A → C) (old new : ℕ → A) (x : ℕ) (it : A) → new ≡ set old x it
+      → (w : ℕ) → f (new w) ≡ set (λ k. f (old k)) x (f it) w
+  at_set f old new x it is w = elim (decide w x) [
+      | inl same ↦ grind only (is, same)
+      | inr other ↦ grind only (is, other)
+    ]
+
+  unset : {C : Type 0} (f : ℕ → C) (x : ℕ) (value : C) → value ≡ f x → (w : ℕ) → set f x value w ≡ f w
+  unset f x value is w = elim (decide w x) [ | inl same ↦ grind only (is, same) | inr other ↦ grind only other ]
+
+  taken : (rest later : List J) → take (length rest) (rest ++ later) ≡ rest
+  taken [] later = grind
+  taken (_ ∷ rest) later = grind (taken rest later)
+
+  dropped : (rest later : List J) → drop (length rest) (rest ++ later) ≡ later
+  dropped [] later = grind
+  dropped (_ ∷ rest) later = grind (dropped rest later)
+
+  abbrev jobs_of : Shelf J B → List J
+  jobs_of it = it.jobs
+
+  -- A change that this function doesn't see.
+  still : {A C : Type 0} (f : A → C) (old new : ℕ → A) (x : ℕ) (it : A) → new ≡ set old x it → f it ≡ f (old x)
+      → (w : ℕ) → f (new w) ≡ f (old w)
+  still f old new x it is same w = at_set f old new x it is w ∙ unset (λ k. f (old k)) x (f it) same w
+
+  -- A worker's change of phase that the model doesn't see.
+  same_phases : (old new : World J B) (w : ℕ) (before after : Phase J) → From w before after old.phase new.phase
+      → hand after ≡ hand before → searches after ≡ searches before
+      → ((k : ℕ) → hand (new.phase k) ≡ hand (old.phase k)) × ((k : ℕ) → searches (new.phase k) ≡ searches (old.phase k))
+  same_phases old new w before after (was, is) hands seeks =
+      (still hand old.phase new.phase w after is (hands ∙ ap hand (sym was)),
+        still searches old.phase new.phase w after is (seeks ∙ ap searches (sym was)))
+
+  idle : (old new : World J B) (w : ℕ) (before after : Phase J) → From w before after old.phase new.phase
+      → hand after ≡ hand before → searches after ≡ searches before → new.shelf ≡ old.shelf → view new ≡ view old
+  idle old new w before after from hands seeks shelves =
+      let (same_hands, same_searches) = same_phases old new w before after from hands seeks in
+      same_state (view new) (view old) (λ k. ap (λ f. jobs_of (f k)) shelves) same_hands same_searches
+
+  follows : (step : Step J) (old new : World J B) → Moves step old new → view new ≡ model.apply (viewed step) (view old)
+  follows (pushes w job) old new (_, (it, (jobs, _, _), is), phases) = same_state _ _
+      (λ k. grind only (at_set jobs_of old.shelf new.shelf w it is k, jobs))
+      (λ k. ap (λ f. hand (f k)) phases) (λ k. ap (λ f. searches (f k)) phases)
+  follows (calls w) old new ((it, (jobs, _, _), is), phases) = same_state _ _
+      (still jobs_of old.shelf new.shelf w it is jobs)
+      (λ k. ap (λ f. hand (f k)) phases) (λ k. ap (λ f. searches (f k)) phases)
+  follows (closes w) old new ((it, (jobs, _, _), is), phases) = same_state _ _
+      (still jobs_of old.shelf new.shelf w it is jobs)
+      (λ k. ap (λ f. hand (f k)) phases) (λ k. ap (λ f. searches (f k)) phases)
+  follows (acts w (finds job)) old new ((was, phases), (it, (jobs, _, _), is)) = same_state _ _
+      (λ k. grind (at_set jobs_of old.shelf new.shelf w it is k, jobs))
+      (still hand old.phase new.phase w (holding job) phases (ap hand (sym was)))
+      (λ k. grind (at_set searches old.phase new.phase w (holding job) phases k, jobs))
+  follows (acts w (finds_none others)) old new ((was, phases), shelves, empty) = same_state _ _
+      (λ k. grind (unset (λ k. jobs_of (old.shelf k)) w (drop 1 (jobs_of (old.shelf w))) (grind only empty) k, shelves))
+      (still hand old.phase new.phase w (searching others) phases (ap hand (sym was)))
+      (λ k. grind (at_set searches old.phase new.phase w (searching others) phases k, empty))
+  follows (acts w ends) old new (from, shelves, _, _) = idle old new w _ _ from refl refl shelves
+  follows (acts w (runs job)) old new (from, shelves) = idle old new w _ _ from refl refl shelves
+  follows (acts w (steals v first rest)) old new ((left, (was, phases)), (it, (jobs, _, _), is)) = same_state _ _
+      (λ k. grind (at_set jobs_of old.shelf new.shelf v it is k, jobs, dropped rest it.jobs))
+      (λ k. grind (at_set hand old.phase new.phase w (landing first rest) phases k, jobs, taken rest it.jobs))
+      (still searches old.phase new.phase w (landing first rest) phases (ap searches (sym was)))
+  follows (acts w (misses left)) old new (from, shelves) = idle old new w _ _ from refl refl shelves
+  follows (acts w (lands first rest)) old new ((was, phases), (it, (jobs, _, _), is)) = same_state _ _
+      (λ k. grind only (at_set jobs_of old.shelf new.shelf w it is k, jobs, was))
+      (at_set hand old.phase new.phase w (holding first) phases)
+      (at_set searches old.phase new.phase w (holding first) phases)
+  follows (acts w (gives_up left)) old new ((was, phases), shelves) = same_state _ _
+      (λ k. grind (unset (λ k. jobs_of (old.shelf k)) w (hand (old.phase w) ++ jobs_of (old.shelf w)) (grind only was) k, shelves))
+      (at_set hand old.phase new.phase w tired phases)
+      (at_set searches old.phase new.phase w tired phases)
+  follows (acts w sleeps) old new (from, (bell, (it, (empty, jobs, _, _), is))) =
+      let (same_hands, same_searches) = same_phases old new w _ _ from refl refl in
+      same_state _ _ (still jobs_of old.shelf new.shelf w it is (grind only (empty, jobs))) same_hands same_searches
+  follows (acts w stays) old new (from, shelves) = idle old new w _ _ from refl refl shelves
+  follows (acts w wakes) old new (from, shelves, _) = idle old new w _ _ from refl refl shelves
+
+  allowed : (step : Step J) (old new : World J B) → Moves step old new → model.May (viewed step) (view old)
+  allowed (pushes w job) old new _ = tt
+  allowed (calls w) old new _ = tt
+  allowed (closes w) old new _ = tt
+  allowed (acts w (finds job)) old new ((was, _), _) = ap searches was
+  allowed (acts w (finds_none others)) old new ((was, _), _, _) = ap searches was
+  allowed (acts w ends) old new _ = tt
+  allowed (acts w (runs job)) old new _ = tt
+  allowed (acts w (steals v first rest)) old new ((left, (was, _)), _) = (ap searches was, ap hand was)
+  allowed (acts w (misses left)) old new _ = tt
+  allowed (acts w (lands first rest)) old new ((was, _), _) = ap searches was
+  allowed (acts w (gives_up left)) old new ((was, _), _) = ap searches was
+  allowed (acts w sleeps) old new _ = tt
+  allowed (acts w stays) old new _ = tt
+  allowed (acts w wakes) old new _ = tt
+
+  -- ---- What a worker does next
+
+  set_same : {A : Type 0} (f : ℕ → A) (x : ℕ) (value : A) → set f x value x ≡ value
+  set_same f x value = grind
+
+  changes : (v : ℕ) (act : Act J) (old new : World J B) → Acts v act old new
+      → (after : Phase J) × (new.phase ≡ set old.phase v after)
+  changes v (finds job) old new ((_, is), _) = (holding job, is)
+  changes v (finds_none others) old new ((_, is), _, _) = (searching others, is)
+  changes v ends old new ((_, is), _, _, _) = (stopped, is)
+  changes v (runs job) old new ((_, is), _) = (looking, is)
+  changes v (steals x first rest) old new ((left, (_, is)), _) = (landing first rest, is)
+  changes v (misses left) old new ((_, is), _) = (searching left, is)
+  changes v (lands first rest) old new ((_, is), _) = (holding first, is)
+  changes v (gives_up left) old new ((_, is), _) = (tired, is)
+  changes v sleeps old new ((_, is), _) = (asleep, is)
+  changes v stays old new ((_, is), _) = (looking, is)
+  changes v wakes old new ((_, is), _, _) = (looking, is)
+
+  -- A step is worker w's own, or it leaves what w is about to do.
+  mine : (w : ℕ) (step : Step J) → ((act : Act J) × (step ≡ acts w act))
+      ⊎ ((old new : World J B) → Moves step old new → new.phase w ≡ old.phase w)
+  mine w (pushes x job) = inr λ old new (_, _, phases). ap (λ f. f w) phases
+  mine w (calls x) = inr λ old new (_, phases). ap (λ f. f w) phases
+  mine w (closes x) = inr λ old new (_, phases). ap (λ f. f w) phases
+  mine w (acts x act) = elim (decide w x) [
+      | inl same ↦ inl (act, ap (λ y. acts y act) (sym same))
+      | inr other ↦ inr λ old new moves. let (after, is) = changes x act old new moves in
+          ap (λ f. f w) is ∙ grind only other
+    ]
+
+  looks_next : (w : ℕ) (act : Act J) (old new : World J B) → Acts w act old new → old.phase w ≡ looking
+      → (viewed (acts w act) ≡ model.turns w) ⊎ ((old.shelf w).jobs ≡ [])
+  looks_next w (finds job) old new _ is = inl refl
+  looks_next w (finds_none others) old new _ is = inl refl
+  looks_next w ends old new (_, _, empty, _) is = inr empty
+  looks_next w (runs job) old new ((was, _), _) is = absurd (grind only (was, is))
+  looks_next w (steals x first rest) old new ((left, (was, _)), _) is = absurd (grind only (was, is))
+  looks_next w (misses left) old new ((was, _), _) is = absurd (grind only (was, is))
+  looks_next w (lands first rest) old new ((was, _), _) is = absurd (grind only (was, is))
+  looks_next w (gives_up left) old new ((was, _), _) is = absurd (grind only (was, is))
+  looks_next w sleeps old new ((was, _), _) is = absurd (grind only (was, is))
+  looks_next w stays old new ((was, _), _) is = absurd (grind only (was, is))
+  looks_next w wakes old new ((was, _), _, _) is = absurd (grind only (was, is))
+
+  after_is : (old new : World J B) (w : ℕ) (after : Phase J) → new.phase ≡ set old.phase w after → new.phase w ≡ after
+  after_is old new w after is = ap (λ f. f w) is ∙ set_same old.phase w after
+
+  holds_next : (w : ℕ) (act : Act J) (job : J) (old new : World J B) → Acts w act old new → old.phase w ≡ holding job
+      → (act ≡ runs job) × (new.phase w ≡ looking)
+  holds_next w (runs it) job old new ((was, phases), _) is = (grind only (was, is), after_is old new w looking phases)
+  holds_next w (finds it) job old new ((was, _), _) is = absurd (grind only (was, is))
+  holds_next w (finds_none others) job old new ((was, _), _, _) is = absurd (grind only (was, is))
+  holds_next w ends job old new ((was, _), _, _, _) is = absurd (grind only (was, is))
+  holds_next w (steals x first rest) job old new ((left, (was, _)), _) is = absurd (grind only (was, is))
+  holds_next w (misses left) job old new ((was, _), _) is = absurd (grind only (was, is))
+  holds_next w (lands first rest) job old new ((was, _), _) is = absurd (grind only (was, is))
+  holds_next w (gives_up left) job old new ((was, _), _) is = absurd (grind only (was, is))
+  holds_next w sleeps job old new ((was, _), _) is = absurd (grind only (was, is))
+  holds_next w stays job old new ((was, _), _) is = absurd (grind only (was, is))
+  holds_next w wakes job old new ((was, _), _, _) is = absurd (grind only (was, is))
+
+  sleeps_next : (w : ℕ) (act : Act J) (old new : World J B) → Acts w act old new → old.phase w ≡ asleep
+      → new.phase w ≡ looking
+  sleeps_next w wakes old new ((was, phases), _, _) is = after_is old new w looking phases
+  sleeps_next w (runs it) old new ((was, _), _) is = absurd (grind only (was, is))
+  sleeps_next w (finds it) old new ((was, _), _) is = absurd (grind only (was, is))
+  sleeps_next w (finds_none others) old new ((was, _), _, _) is = absurd (grind only (was, is))
+  sleeps_next w ends old new ((was, _), _, _, _) is = absurd (grind only (was, is))
+  sleeps_next w (steals x first rest) old new ((left, (was, _)), _) is = absurd (grind only (was, is))
+  sleeps_next w (misses left) old new ((was, _), _) is = absurd (grind only (was, is))
+  sleeps_next w (lands first rest) old new ((was, _), _) is = absurd (grind only (was, is))
+  sleeps_next w (gives_up left) old new ((was, _), _) is = absurd (grind only (was, is))
+  sleeps_next w sleeps old new ((was, _), _) is = absurd (grind only (was, is))
+  sleeps_next w stays old new ((was, _), _) is = absurd (grind only (was, is))
+
+  tires_next : (w : ℕ) (act : Act J) (old new : World J B) → Acts w act old new → old.phase w ≡ tired
+      → (new.phase w ≡ looking) ⊎ (new.phase w ≡ asleep)
+  tires_next w sleeps old new ((was, phases), _) is = inr (after_is old new w asleep phases)
+  tires_next w stays old new ((was, phases), _) is = inl (after_is old new w looking phases)
+  tires_next w wakes old new ((was, _), _, _) is = absurd (grind only (was, is))
+  tires_next w (runs it) old new ((was, _), _) is = absurd (grind only (was, is))
+  tires_next w (finds it) old new ((was, _), _) is = absurd (grind only (was, is))
+  tires_next w (finds_none others) old new ((was, _), _, _) is = absurd (grind only (was, is))
+  tires_next w ends old new ((was, _), _, _, _) is = absurd (grind only (was, is))
+  tires_next w (steals x first rest) old new ((left, (was, _)), _) is = absurd (grind only (was, is))
+  tires_next w (misses left) old new ((was, _), _) is = absurd (grind only (was, is))
+  tires_next w (lands first rest) old new ((was, _), _) is = absurd (grind only (was, is))
+  tires_next w (gives_up left) old new ((was, _), _) is = absurd (grind only (was, is))
+
+  lands_next : (w : ℕ) (act : Act J) (first : J) (rest : List J) (old new : World J B) → Acts w act old new
+      → old.phase w ≡ landing first rest → (viewed (acts w act) ≡ model.lands w) × (new.phase w ≡ holding first)
+  lands_next w (lands one others) first rest old new ((was, phases), _) is =
+      (refl, after_is old new w (holding one) phases ∙ grind only (was, is))
+  lands_next w (runs it) first rest old new ((was, _), _) is = absurd (grind only (was, is))
+  lands_next w (finds it) first rest old new ((was, _), _) is = absurd (grind only (was, is))
+  lands_next w (finds_none others) first rest old new ((was, _), _, _) is = absurd (grind only (was, is))
+  lands_next w ends first rest old new ((was, _), _, _, _) is = absurd (grind only (was, is))
+  lands_next w (steals x one others) first rest old new ((left, (was, _)), _) is = absurd (grind only (was, is))
+  lands_next w (misses left) first rest old new ((was, _), _) is = absurd (grind only (was, is))
+  lands_next w (gives_up left) first rest old new ((was, _), _) is = absurd (grind only (was, is))
+  lands_next w sleeps first rest old new ((was, _), _) is = absurd (grind only (was, is))
+  lands_next w stays first rest old new ((was, _), _) is = absurd (grind only (was, is))
+  lands_next w wakes first rest old new ((was, _), _, _) is = absurd (grind only (was, is))
+
+  -- A search ends, or finds something, or has one queue less to look at.
+  Sought : ℕ → ℕ → Act J → World J B → Type 0
+  Sought w left act new = (viewed (acts w act) ≡ model.lands w)
+      ⊎ (((first : J) × (rest : List J) × (new.phase w ≡ landing first rest))
+        ⊎ ((fewer : ℕ) × (left ≡ suc fewer) × (new.phase w ≡ searching fewer)))
+
+  seeks_next : (w left : ℕ) (act : Act J) (old new : World J B) → Acts w act old new → old.phase w ≡ searching left
+      → Sought w left act new
+  unfolding Sought
+  seeks_next w left (steals x first rest) old new ((it, (was, phases)), _) is =
+      inr (inl (first, rest, after_is old new w (landing first rest) phases))
+  seeks_next w left (misses fewer) old new ((was, phases), _) is =
+      inr (inr (fewer, grind only (was, is), after_is old new w (searching fewer) phases))
+  seeks_next w left (gives_up it) old new _ is = inl refl
+  seeks_next w left (lands one others) old new ((was, phases), _) is = absurd (grind only (was, is))
+  seeks_next w left (runs it) old new ((was, _), _) is = absurd (grind only (was, is))
+  seeks_next w left (finds it) old new ((was, _), _) is = absurd (grind only (was, is))
+  seeks_next w left (finds_none others) old new ((was, _), _, _) is = absurd (grind only (was, is))
+  seeks_next w left ends old new ((was, _), _, _, _) is = absurd (grind only (was, is))
+  seeks_next w left sleeps old new ((was, _), _) is = absurd (grind only (was, is))
+  seeks_next w left stays old new ((was, _), _) is = absurd (grind only (was, is))
+  seeks_next w left wakes old new ((was, _), _, _) is = absurd (grind only (was, is))
+
+  -- A worker that has stopped has nothing to do, and gets nothing.
+  abbrev Over : World J B → ℕ → Type 0
+  Over it w = (it.phase w ≡ stopped) → ((it.shelf w).jobs ≡ []) × ((it.shelf w).is_over ≡ true)
+
+  over_kept : (step : Step J) (old new : World J B) (w : ℕ) → Moves step old new → Over old w → Over new w
+  over_kept (pushes x job) old new w (calm, (it, (jobs, over, _), is), phases) known now =
+      let before = known (grind only (now, phases)) in
+      elim (decide w x) [
+        | inl same ↦ absurd (grind only (before, calm, same))
+        | inr other ↦ grind only (before, is, other)
+      ]
+  over_kept (calls x) old new w ((it, (jobs, over, _), is), phases) known now =
+      let before = known (grind only (now, phases)) in
+      elim (decide w x) [ | inl same ↦ grind only (before, is, jobs, over, same) | inr other ↦ grind only (before, is, other) ]
+  over_kept (closes x) old new w ((it, (jobs, over, _), is), phases) known now =
+      let before = known (grind only (now, phases)) in
+      elim (decide w x) [ | inl same ↦ grind only (before, is, jobs, over, same) | inr other ↦ grind only (before, is, other) ]
+  over_kept (acts x (finds job)) old new w ((was, phases), (it, _, is)) known now =
+      elim (decide w x) [
+        | inl same ↦ absurd (grind only (now, phases, same))
+        | inr other ↦ grind only (known (grind only (now, phases, other)), is, other)
+      ]
+  over_kept (acts x (finds_none others)) old new w ((was, phases), is, _) known now =
+      elim (decide w x) [
+        | inl same ↦ absurd (grind only (now, phases, same))
+        | inr other ↦ grind only (known (grind only (now, phases, other)), is)
+      ]
+  over_kept (acts x ends) old new w ((was, phases), is, empty, over) known now =
+      elim (decide w x) [
+        | inl same ↦ grind only (empty, over, is, same)
+        | inr other ↦ grind only (known (grind only (now, phases, other)), is)
+      ]
+  over_kept (acts x (runs job)) old new w ((was, phases), is) known now =
+      elim (decide w x) [
+        | inl same ↦ absurd (grind only (now, phases, same))
+        | inr other ↦ grind only (known (grind only (now, phases, other)), is)
+      ]
+  over_kept (acts x (steals v first rest)) old new w ((left, (was, phases)), (it, (jobs, _, _), is)) known now =
+      elim (decide w x) [
+        | inl same ↦ absurd (grind only (now, phases, same))
+        | inr other ↦ let before = known (grind only (now, phases, other)) in
+            elim (decide w v) [
+              | inl robbed ↦ absurd (grind only (before, jobs, robbed))
+              | inr safe ↦ grind only (before, is, safe)
+            ]
+      ]
+  over_kept (acts x (misses left)) old new w ((was, phases), is) known now =
+      elim (decide w x) [
+        | inl same ↦ absurd (grind only (now, phases, same))
+        | inr other ↦ grind only (known (grind only (now, phases, other)), is)
+      ]
+  over_kept (acts x (lands first rest)) old new w ((was, phases), (it, _, is)) known now =
+      elim (decide w x) [
+        | inl same ↦ absurd (grind only (now, phases, same))
+        | inr other ↦ grind only (known (grind only (now, phases, other)), is, other)
+      ]
+  over_kept (acts x (gives_up left)) old new w ((was, phases), is) known now =
+      elim (decide w x) [
+        | inl same ↦ absurd (grind only (now, phases, same))
+        | inr other ↦ grind only (known (grind only (now, phases, other)), is)
+      ]
+  over_kept (acts x sleeps) old new w ((was, phases), (bell, (it, _, is))) known now =
+      elim (decide w x) [
+        | inl same ↦ absurd (grind only (now, phases, same))
+        | inr other ↦ grind only (known (grind only (now, phases, other)), is, other)
+      ]
+  over_kept (acts x stays) old new w ((was, phases), is) known now =
+      elim (decide w x) [
+        | inl same ↦ absurd (grind only (now, phases, same))
+        | inr other ↦ grind only (known (grind only (now, phases, other)), is)
+      ]
+  over_kept (acts x wakes) old new w ((was, phases), is, _) known now =
+      elim (decide w x) [
+        | inl same ↦ absurd (grind only (now, phases, same))
+        | inr other ↦ grind only (known (grind only (now, phases, other)), is)
+      ]
+
+  -- ---- Whole runs
+
+  mod _ (worlds : ℕ → World J B) (steps : ℕ → Step J) (run : IsRun worlds steps) where
+    abbrev phase_at : ℕ → ℕ → Phase J
+    phase_at n w = (worlds n).phase w
+
+    -- At some time from n on.
+    Later : ℕ → (ℕ → Type 0) → Type 0
+    Later n P = (m : ℕ) × (n ≤ m) × P m
+
+    first_act : (w k n : ℕ) (act : Act J) → steps (n + k) ≡ acts w act
+        → (m : ℕ) × (n ≤ m) × ((act' : Act J) × (steps m ≡ acts w act')) × (phase_at m w ≡ phase_at n w)
+    first_act w zero n act is = (n, omega, (act, subst (λ m. steps m ≡ acts w act) omega is), refl)
+    first_act w (suc k) n act is = elim (mine w (steps n)) [
+        | inl own ↦ (n, omega, own, refl)
+        | inr keeps ↦
+            let (m, after, own, same) = first_act w k (suc n) act (subst (λ m. steps m ≡ acts w act) omega is) in
+            (m, omega only after, own, same ∙ keeps (worlds n) (worlds (suc n)) (run.moves n))
+      ]
+
+    -- What w does next, and that until then it is about to do it.
+    next_act : (n w : ℕ) (phase : Phase J) → phase_at n w ≡ phase → Can phase ((worlds n).shelf w)
+        → (m : ℕ) × (n ≤ m) × ((act : Act J) × (steps m ≡ acts w act) × Acts w act (worlds m) (worlds (suc m)))
+          × (phase_at m w ≡ phase)
+    next_act n w phase is can =
+        let (k, act, does) = run.is_fair n w (subst (λ it. Can it ((worlds n).shelf w)) (sym is) can) in
+        let (m, after, (act', does'), same) = first_act w k n act does in
+        (m, after, (act', does', subst (λ step. Moves step (worlds m) (worlds (suc m))) does' (run.moves m)), same ∙ is)
+
+    abbrev Looks : ℕ → ℕ → Type 0
+    Looks w m = (viewed (steps m) ≡ model.turns w) ⊎ (((worlds m).shelf w).jobs ≡ [])
+
+    looks_soon : (w n : ℕ) → phase_at n w ≡ looking → Later n (Looks w)
+    unfolding Later
+    looks_soon w n is =
+        let (m, after, (act, does, acted), same) = next_act n w looking is tt in
+        (m, after, elim (looks_next w act _ _ acted same) [
+          | inl turn ↦ inl (ap viewed does ∙ turn)
+          | inr empty ↦ inr empty
+        ])
+
+    abbrev from_there : (w n m : ℕ) → n ≤ m → Later (suc m) (Looks w) → Later n (Looks w)
+    unfolding Later
+    from_there w n m after (m', after', looks) = (m', omega only (after, after'), looks)
+
+    wakes_soon : (w n : ℕ) → phase_at n w ≡ asleep → Later n (Looks w)
+    unfolding Later
+    wakes_soon w n is = elim (run.none_waits n w) [
+        | inl gone ↦
+            let (m, after, (act, does, acted), same) = next_act n w asleep is gone in
+            from_there w n m after (looks_soon w (suc m) (sleeps_next w act _ _ acted same))
+        | inr (empty, _) ↦ (n, omega, inr empty)
+      ]
+
+    over : (n w : ℕ) → Over (worlds n) w
+    over zero w = λ is. absurd (grind only (run.starts w, is))
+    over (suc n) w = over_kept (steps n) (worlds n) (worlds (suc n)) w (run.moves n) (over n w)
+
+    calm_soon : (w n : ℕ) (phase : Phase J) → phase_at n w ≡ phase → searches phase ≡ false → Later n (Looks w)
+    unfolding Later
+    calm_soon w n looking is calm = looks_soon w n is
+    calm_soon w n (holding job) is calm =
+        let (m, after, (act, does, acted), same) = next_act n w (holding job) is tt in
+        from_there w n m after (looks_soon w (suc m) (holds_next w act job _ _ acted same).1)
+    calm_soon w n (searching left) is calm = absurd (grind only calm)
+    calm_soon w n (landing first rest) is calm = absurd (grind only calm)
+    calm_soon w n tired is calm =
+        let (m, after, (act, does, acted), same) = next_act n w tired is tt in
+        elim (tires_next w act _ _ acted same) [
+          | inl look ↦ from_there w n m after (looks_soon w (suc m) look)
+          | inr sleep ↦ from_there w n m after (wakes_soon w (suc m) sleep)
+        ]
+    calm_soon w n asleep is calm = wakes_soon w n is
+    calm_soon w n stopped is calm = (n, omega, inr (over n w is).0)
+
+    abbrev Lands : ℕ → ℕ → Type 0
+    Lands w m = viewed (steps m) ≡ model.lands w
+
+    lands_soon : (w n : ℕ) (first : J) (rest : List J) → phase_at n w ≡ landing first rest → Later n (Lands w)
+    unfolding Later
+    lands_soon w n first rest is =
+        let (m, after, (act, does, acted), same) = next_act n w (landing first rest) is tt in
+        (m, after, ap viewed does ∙ (lands_next w act first rest _ _ acted same).0)
+
+    search_ends : (left w n : ℕ) → phase_at n w ≡ searching left → Later n (Lands w)
+    unfolding Later Sought
+    search_ends zero w n is =
+        let (m, after, (act, does, acted), same) = next_act n w (searching zero) is tt in
+        elim (seeks_next w zero act _ _ acted same) [
+          | inl gives ↦ (m, after, ap viewed does ∙ gives)
+          | inr (inl (first, rest, found)) ↦
+              let (m', after', lands') = lands_soon w (suc m) first rest found in (m', omega only (after, after'), lands')
+          | inr (inr (fewer, less, found)) ↦ absurd (omega only less)
+        ]
+    search_ends (suc left) w n is =
+        let (m, after, (act, does, acted), same) = next_act n w (searching (suc left)) is tt in
+        elim (seeks_next w (suc left) act _ _ acted same) [
+          | inl gives ↦ (m, after, ap viewed does ∙ gives)
+          | inr (inl (first, rest, found)) ↦
+              let (m', after', lands') = lands_soon w (suc m) first rest found in (m', omega only (after, after'), lands')
+          | inr (inr (fewer, less, found)) ↦ 
+              let (m', after', lands') = search_ends left w (suc m) (found ∙ ap searching (omega only less)) in
+              (m', omega only (after, after'), lands')
+        ]
+
+    seeks_soon : (w n : ℕ) (phase : Phase J) → phase_at n w ≡ phase → searches phase ≡ true → Later n (Lands w)
+    seeks_soon w n (searching left) is seeks = search_ends left w n is
+    seeks_soon w n (landing first rest) is seeks = lands_soon w n first rest is
+    seeks_soon w n looking is seeks = absurd (grind only seeks)
+    seeks_soon w n (holding _) is seeks = absurd (grind only seeks)
+    seeks_soon w n tired is seeks = absurd (grind only seeks)
+    seeks_soon w n asleep is seeks = absurd (grind only seeks)
+    seeks_soon w n stopped is seeks = absurd (grind only seeks)
+
+    -- ---- The model's run
+
+    states : ℕ → model.State J
+    states = model.after (view (worlds 0)) (λ n. viewed (steps n))
+
+    same_view : (n : ℕ) → states n ≡ view (worlds n)
+    unfolding states model.after
+    same_view zero = refl
+    same_view (suc n) = ap (model.apply (viewed (steps n))) (same_view n)
+        ∙ sym (follows (steps n) (worlds n) (worlds (suc n)) (run.moves n))
+
+    is_model_run : model.IsRun (view (worlds 0)) (λ n. viewed (steps n))
+    unfolding states Later
+    is_model_run = record {
+      may = λ n. subst (model.May (viewed (steps n))) (sym (same_view n)) (allowed (steps n) _ _ (run.moves n));
+      looks = λ w n calm.
+          let (m, after, looks) = calm_soon w n (phase_at n w) refl (ap (λ s. s.searches w) (sym (same_view n)) ∙ calm) in
+          (m - n, subst (λ m. (viewed (steps m) ≡ model.turns w) ⊎ ((states m).queues w ≡ [])) (omega only after)
+            (elim looks [
+              | inl turn ↦ inl turn
+              | inr empty ↦ inr (ap (λ s. s.queues w) (same_view m) ∙ empty)
+            ]));
+      ends = λ w n seeks.
+          let (m, after, lands') = seeks_soon w n (phase_at n w) refl (ap (λ s. s.searches w) (sym (same_view n)) ∙ seeks) in
+          (m - n, subst (λ m. viewed (steps m) ≡ model.lands w) (omega only after) lands');
+    }
+
+    -- ---- From the queue to the poll
+
+    abbrev Ran : J → ℕ → Type 0
+    Ran job m = (thread : ℕ) × (steps m ≡ acts thread (runs job))
+
+    held_runs : (w n : ℕ) (job : J) → phase_at n w ≡ holding job → Later n (Ran job)
+    unfolding Later
+    held_runs w n job is =
+        let (m, after, (act, does, acted), same) = next_act n w (holding job) is tt in
+        (m, after, (w, does ∙ ap (acts w) (holds_next w act job _ _ acted same).0))
+
+    -- A step in which the model runs a job is one in which a worker gets it.
+    Gets : J → Step J → World J B → Type 0
+    Gets job step new = (w : ℕ) × ((new.phase w ≡ holding job) ⊎ ((rest : List J) × (new.phase w ≡ landing job rest)))
+
+    gets : (step : Step J) (job : J) (old new : World J B) → Moves step old new
+        → model.runs (viewed step) (view old) ≡ Some job → Gets job step new
+    unfolding Gets
+    gets (pushes w it) job old new _ is = absurd (grind only is)
+    gets (calls w) job old new _ is = absurd (grind only is)
+    gets (closes w) job old new _ is = absurd (grind only is)
+    gets (acts w (finds it)) job old new ((_, phases), (_, (jobs, _, _), _)) is =
+        (w, inl (after_is old new w (holding it) phases ∙ ap holding (grind (jobs, is))))
+    gets (acts w (finds_none _)) job old new (_, _, empty) is = absurd (grind (empty, is))
+    gets (acts w ends) job old new _ is = absurd (grind only is)
+    gets (acts w (runs _)) job old new _ is = absurd (grind only is)
+    gets (acts w (steals v first rest)) job old new ((_, (_, phases)), (_, (jobs, _, _), _)) is =
+        (w, inr (rest, after_is old new w (landing first rest) phases ∙ ap (λ it. landing it rest) (grind (jobs, is))))
+    gets (acts w (misses _)) job old new _ is = absurd (grind only is)
+    gets (acts w (lands _ _)) job old new _ is = absurd (grind only is)
+    gets (acts w (gives_up _)) job old new _ is = absurd (grind only is)
+    gets (acts w sleeps) job old new _ is = absurd (grind only is)
+    gets (acts w stays) job old new _ is = absurd (grind only is)
+    gets (acts w wakes) job old new _ is = absurd (grind only is)
+
+    got_runs : (n : ℕ) (job : J) (step : Step J) → Gets job step (worlds (suc n)) → Later n (Ran job)
+    unfolding Later Gets
+    got_runs n job step (w, inl holds) =
+        let (m, after, ran) = held_runs w (suc n) job holds in (m, omega only after, ran)
+    got_runs n job step (w, inr (rest, lands')) =
+        let (m, after, (act, does, acted), same) = next_act (suc n) w (landing job rest) lands' tt in
+        let (m', after', ran) = held_runs w (suc m) job (lands_next w act job rest _ _ acted same).1 in
+        (m', omega only (after, after'), ran)
+
+    last_there : (list : List J) (job : J) → get_elem? (list ++ [ job ]) (length list) ≡ Some job
+    last_there [] job = grind
+    last_there (_ ∷ list) job = grind (last_there list job)
+
+    pushed_there : (n w : ℕ) (job : J) → Moves (pushes w job) (worlds n) (worlds (suc n))
+        → get_elem? ((states (suc n)).queues w) (length ((worlds n).shelf w).jobs) ≡ Some job
+    pushed_there n w job (_, (it, (jobs, _, _), is), _) =
+        grind only (same_view (suc n), is, jobs, last_there ((worlds n).shelf w).jobs job)
+
+    pushed_runs : (n w : ℕ) (job : J) → steps n ≡ pushes w job → Later n (Ran job)
+    unfolding Later states
+    pushed_runs n w job is =
+        let there = pushed_there n w job (subst (λ step. Moves step (worlds n) (worlds (suc n))) is (run.moves n)) in
+        let (k, found) = every_job_runs (view (worlds 0)) (λ n. viewed (steps n)) is_model_run (suc n) w _ job there in
+        let found' = subst (λ s. model.runs (viewed (steps (suc n + k))) s ≡ Some job) (same_view (suc n + k)) found in
+        let (m, after, ran) = got_runs (suc n + k) job (steps (suc n + k)) (gets _ job _ _ (run.moves (suc n + k)) found') in
+        (m, omega only after, ran)
+
+  pub every_ready_task_runs : EveryReadyTaskRuns {J = J} {B = B}
+  unfolding Later
+  every_ready_task_runs worlds steps run n w job is =
+      let (m, after, (thread, ran)) = pushed_runs worlds steps run n w job is in
+      (m - n, thread, subst (λ m. steps m ≡ acts thread (runs job)) (omega only after) ran)

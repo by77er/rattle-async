@@ -1,7 +1,9 @@
 pub mod Pools
+pub mod Shelves
 pub mod Sources
 pub mod Stages
 pub mod Stealing
 pub mod Tables
 pub mod TaskHistory
 pub mod TasksHistory
+pub mod Workers

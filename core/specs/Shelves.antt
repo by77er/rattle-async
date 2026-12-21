@@ -1,0 +1,52 @@
+-- What each call does to a worker's queue. `shelf.rt` has these in its contracts, and `Workers.antt` in its steps.
+from Rattle.async_core.types use
+    Look, Nothing, Run, Search, Sleep, Stop, Took, shelf-Asleep as Asleep, shelf-Haul as Haul, shelf-Next as Next,
+    shelf-Rest as Rest, shelf-Shelf as Shelf, shelf-Turn as Turn
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, ℕ, ◌+◌, ◌≡◌, ◌⊎◌
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- A worker that sleeps has no job, and the runtime isn't over.
+abbrev pub NoneWaits : {J B : Type 0} → List J → Option B → Bool → Type 0
+NoneWaits jobs sleeper is_over = (sleeper ≡ None) ⊎ ((jobs ≡ []) × (is_over ≡ false))
+
+mod _ {J B : Type 0} where
+  abbrev pub Pushed : J → (old new : Shelf J B) → Type 0
+  Pushed job old new = (new.jobs ≡ old.jobs ++ [ job ]) × (new.is_over ≡ old.is_over) × (new.sleeper ≡ None)
+
+  abbrev pub Gave : J → (old new : Shelf J B) → Type 0
+  Gave job old new = (old.jobs ≡ job ∷ new.jobs) × (new.is_over ≡ old.is_over) × (new.sleeper ≡ old.sleeper)
+
+  abbrev pub Looked : Next J → ℕ → (old new : Shelf J B) → Type 0
+  Looked (Run held) others old new = Gave held.field-0 old new
+  Looked (Search search) others old new = (new ≡ old) × (old.jobs ≡ []) × (search.left ≡ others)
+  Looked Stop others old new = (new ≡ old) × (old.jobs ≡ []) × (old.is_over ≡ true)
+
+  abbrev pub Lost : J → List J → (old new : Shelf J B) → Type 0
+  Lost first rest old new =
+      (old.jobs ≡ first ∷ (rest ++ new.jobs)) × (new.is_over ≡ old.is_over) × (new.sleeper ≡ old.sleeper)
+
+  abbrev pub Robbed : Haul J → ℕ → (old new : Shelf J B) → Type 0
+  Robbed (Took stolen) left old new = Lost stolen.first stolen.rest old new
+  Robbed (Nothing search) left old new = (new ≡ old) × (search.left + 1 ≡ left)
+
+  abbrev pub Landed : List J → (old new : Shelf J B) → Type 0
+  Landed rest old new = (new.jobs ≡ rest ++ old.jobs) × (new.is_over ≡ old.is_over) × (new.sleeper ≡ None)
+
+  abbrev pub LeftBell : B → (old new : Shelf J B) → Type 0
+  LeftBell bell old new =
+      (old.jobs ≡ []) × (new.jobs ≡ []) × (new.is_over ≡ old.is_over) × (new.sleeper ≡ Some bell)
+
+  abbrev pub Rested : Rest B → B → (old new : Shelf J B) → Type 0
+  Rested (Sleep _) bell old new = LeftBell bell old new
+  Rested (Look _ given) bell old new = (new ≡ old) × (given ≡ bell)
+
+  abbrev pub Woke : Result Turn Asleep → Shelf J B → Type 0
+  Woke (Ok _) it = it.sleeper ≡ None
+  Woke (Err _) it = it.sleeper ≡ None → ⊥
+
+  abbrev pub Called : (old new : Shelf J B) → Type 0
+  Called old new = (new.jobs ≡ old.jobs) × (new.is_over ≡ old.is_over) × (new.sleeper ≡ None)
+
+  abbrev pub Closed : (old new : Shelf J B) → Type 0
+  Closed old new = (new.jobs ≡ old.jobs) × (new.is_over ≡ true) × (new.sleeper ≡ None)

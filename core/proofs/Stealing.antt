@@ -2,7 +2,7 @@
 from RattleGenerated.Prelude use None, Option, Some, ℕ, ◌+◌, ◌*◌, ◌≡◌, ◌<◌, ◌≤◌
 from Prim.Native.Nat use suc, zero
 from Rattle.async_core.specs.Stealing use
-    EveryJobRuns, IsRun, May, State, Step, after, apply, is_none, lands, pushes, runs, set, steals, turns
+    EveryJobRuns, IsRun, May, State, Step, after, apply, idles, is_none, lands, pushes, runs, set, steals, turns
 from native.Bool use eqb
 from native.List use drop, get_elem?, length, take
 from std.Bool use Bool, cond, false, true
@@ -111,6 +111,8 @@ mod _ {J : Type 0} where
             grind (in_front (s.hands t) (s.queues t) place job is, same))))
         | inr other ↦ inr (inr ((grind only (searches, other), grind only (is, other)), λ e. grind only (e, other)))
       ]
+  one_step idles s (queue v) place job may at = inr (inr (at, λ e. cc only e))
+  one_step idles s (hand t) place job may at = inr (inr (at, λ e. cc only e))
 
   abbrev Searching : State J → (w place : ℕ) (job : J) → Type 0
   Searching s w place job = (s.searches w ≡ true) × (get_elem? (s.queues w) place ≡ Some job)
@@ -150,6 +152,7 @@ mod _ {J : Type 0} where
         | inr other ↦ inr (inr ((place, (grind only (searches, other), grind only (is, other))),
             λ e. grind only (e, other)))
       ]
+  one_search idles s w place job may at = inr (inr ((place, at), λ e. cc only e))
 
   mod _ (start : State J) (steps : ℕ → Step J) (run : IsRun start steps) (job : J) where
     abbrev at_time : ℕ → State J

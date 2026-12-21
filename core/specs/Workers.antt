@@ -1,0 +1,123 @@
+-- Every task that is ready runs in the end, whatever the thieves do and whoever sleeps.
+--
+-- A world is every worker's queue, as `shelf.rt` has it, and what each worker is about to do. A step is one call of a
+-- method of `Shelf`, and what it does to the queue is that method's contract, from `Shelves.antt`. The queues' locks put
+-- the calls in some order. What a worker is about to do is what its `Turn`, `Held`, `Search`, `Stolen`, `Tired` or
+-- `Asleep` allows.
+from Rattle.async_core.specs.Shelves use Called, Closed, Gave, Landed, LeftBell, Lost, NoneWaits, Pushed
+from Rattle.async_core.specs.Stealing use set
+from Rattle.async_core.types use shelf-Shelf as Shelf
+from RattleGenerated.Prelude use None, ⊤, ℕ, ◌+◌, ◌≡◌
+from Prim.Native.Nat use suc
+from std.Bool use false, true
+from std.List use List, []
+
+pub data Phase (J : Type 0) : Type 0 where
+  looking : Phase J
+  holding : J → Phase J
+  -- It may look at this many other queues.
+  searching : ℕ → Phase J
+  -- It has stolen these, and runs the first one after it lands.
+  landing : J → List J → Phase J
+  tired : Phase J
+  asleep : Phase J
+  stopped : Phase J
+
+-- What a worker does in one step.
+pub data Act (J : Type 0) : Type 0 where
+  -- It looks at its own queue, and finds a job, or none, or that all is over.
+  finds : J → Act J
+  finds_none : ℕ → Act J
+  ends : Act J
+  -- It polls the task, or drops its future if it is canceled.
+  runs : J → Act J
+  -- It takes jobs from this queue, or finds none there.
+  steals : ℕ → J → List J → Act J
+  misses : ℕ → Act J
+  lands : J → List J → Act J
+  gives_up : ℕ → Act J
+  -- It leaves its bell, or sees that there is something to do.
+  sleeps : Act J
+  stays : Act J
+  -- Its bell is gone.
+  wakes : Act J
+
+pub data Step (J : Type 0) : Type 0 where
+  -- Any thread gives worker w a job.
+  pushes : (w : ℕ) → J → Step J
+  -- Any thread rings worker w, so that it comes to steal.
+  calls : (w : ℕ) → Step J
+  -- The runtime tells worker w that all is over.
+  closes : (w : ℕ) → Step J
+  acts : (w : ℕ) → Act J → Step J
+
+pub record World (J B : Type 0) : Type 0 where
+  pub shelf : ℕ → Shelf J B
+  pub phase : ℕ → Phase J
+
+mod _ {J : Type 0} where
+  abbrev pub From : ℕ → (before after : Phase J) → (old new : ℕ → Phase J) → Type 0
+  From w before after old new = (old w ≡ before) × (new ≡ set old w after)
+
+mod _ {J B : Type 0} where
+  -- Queue x changes like this, and the others don't.
+  abbrev pub On : ℕ → (Shelf J B → Shelf J B → Type 0) → (old new : ℕ → Shelf J B) → Type 0
+  On x R old new = (it : Shelf J B) × R (old x) it × (new ≡ set old x it)
+
+  abbrev pub Acts : ℕ → Act J → (old new : World J B) → Type 0
+  Acts w (finds job) old new = From w looking (holding job) old.phase new.phase × On w (Gave job) old.shelf new.shelf
+  Acts w (finds_none others) old new =
+      From w looking (searching others) old.phase new.phase × (new.shelf ≡ old.shelf) × ((old.shelf w).jobs ≡ [])
+  Acts w ends old new =
+      From w looking stopped old.phase new.phase × (new.shelf ≡ old.shelf)
+      × ((old.shelf w).jobs ≡ []) × ((old.shelf w).is_over ≡ true)
+  Acts w (runs job) old new = From w (holding job) looking old.phase new.phase × (new.shelf ≡ old.shelf)
+  Acts w (steals v first rest) old new =
+      ((left : ℕ) × From w (searching (left + 1)) (landing first rest) old.phase new.phase)
+      × On v (Lost first rest) old.shelf new.shelf
+  Acts w (misses left) old new =
+      From w (searching (left + 1)) (searching left) old.phase new.phase × (new.shelf ≡ old.shelf)
+  Acts w (lands first rest) old new =
+      From w (landing first rest) (holding first) old.phase new.phase × On w (Landed rest) old.shelf new.shelf
+  Acts w (gives_up left) old new = From w (searching left) tired old.phase new.phase × (new.shelf ≡ old.shelf)
+  Acts w sleeps old new =
+      From w tired asleep old.phase new.phase × ((bell : B) × On w (LeftBell bell) old.shelf new.shelf)
+  Acts w stays old new = From w tired looking old.phase new.phase × (new.shelf ≡ old.shelf)
+  Acts w wakes old new =
+      From w asleep looking old.phase new.phase × (new.shelf ≡ old.shelf) × ((old.shelf w).sleeper ≡ None)
+
+  -- Nobody has a job for a worker after all is over, since every task is done then.
+  abbrev pub Moves : Step J → (old new : World J B) → Type 0
+  Moves (pushes w job) old new =
+      ((old.shelf w).is_over ≡ false) × On w (Pushed job) old.shelf new.shelf × (new.phase ≡ old.phase)
+  Moves (calls w) old new = On w Called old.shelf new.shelf × (new.phase ≡ old.phase)
+  Moves (closes w) old new = On w Closed old.shelf new.shelf × (new.phase ≡ old.phase)
+  Moves (acts w act) old new = Acts w act old new
+
+  -- Whether a worker can do something. One that sleeps can as soon as its bell is gone.
+  abbrev pub Can : Phase J → Shelf J B → Type 0
+  Can looking _ = ⊤
+  Can (holding _) _ = ⊤
+  Can (searching _) _ = ⊤
+  Can (landing _ _) _ = ⊤
+  Can tired _ = ⊤
+  Can asleep shelf = shelf.sleeper ≡ None
+  Can stopped _ = ⊥
+
+  pub record IsRun (worlds : ℕ → World J B) (steps : ℕ → Step J) : Type 0 where
+    pub starts : (w : ℕ) → (worlds 0).phase w ≡ looking
+    pub moves : (n : ℕ) → Moves (steps n) (worlds n) (worlds (suc n))
+    -- The invariant of `Shelf`, which the code keeps.
+    pub none_waits : (n w : ℕ) →
+        let it = (worlds n).shelf w in NoneWaits it.jobs it.sleeper it.is_over
+    -- What is asked of the threads, the locks and the polls: a worker that can do something does it in the end. For a
+    -- worker that runs a job this says that the poll returns. For one that sleeps it says that whoever took its bell
+    -- rings it.
+    pub is_fair : (n w : ℕ) → Can ((worlds n).phase w) ((worlds n).shelf w)
+        → (k : ℕ) × (act : Act J) × (steps (n + k) ≡ acts w act)
+
+  -- Whenever anybody gives a job to any worker, some worker runs it later.
+  abbrev pub EveryReadyTaskRuns : Type 0
+  EveryReadyTaskRuns = (worlds : ℕ → World J B) (steps : ℕ → Step J) → IsRun worlds steps
+      → (n w : ℕ) (job : J) → steps n ≡ pushes w job
+      → (k thread : ℕ) × (steps (n + k) ≡ acts thread (runs job))
