@@ -106,7 +106,7 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 
 **B. Linux's threads.** Its scheduler is fair in the sense of promise 6. `Thread::unpark` ends the thread's `park`, or its next one, and `Condvar` wakes whoever listened before the notice. Both are the library's, which proves that they are safe, and only tests that they wake.
 
-**C. One `unsafe` call,** in `Reactor::new`. It says that the descriptor that `epoll_create1` has just returned belongs to nobody else.
+**C. Two `unsafe` calls,** in `Reactor::new` and in `new_socket` for `Handle::connect`. They say that the descriptor that `epoll_create1` or `socket` has just returned belongs to nobody else.
 
 **D. That the pieces are put together right.** Each theorem is about the methods of one piece, by their contracts. That the pieces make the whole promise is an argument in words, for 4, 6 and 7:
 

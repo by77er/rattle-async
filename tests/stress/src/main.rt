@@ -8,7 +8,7 @@ use rattle_async::{Handle, Runtime};
 use std::env;
 use std::future::Future;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr};
 use std::println;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -452,6 +452,95 @@ fn always_busy() {
     check("a timer fires while every worker is busy", is_over.load(Ordering::SeqCst) == 1);
 }
 
+/// Sends some bytes to the echo server over a connection of the runtime's own, and reads them back.
+#[partial]
+#[unconfined]
+async fn visit(handle: Handle, address: SocketAddr) -> bool {
+    let Ok(mut stream) = handle.connect(address).await else {
+        return false;
+    };
+    let sent = [7u8; 1000];
+    if stream.write_all(&sent).await.is_err() {
+        return false;
+    }
+    let mut buffer = [0u8; 1000];
+    let mut count = 0;
+    while count < 1000 {
+        let Ok(more) = stream.read(&mut buffer[count..]).await else {
+            return false;
+        };
+        if more == 0 {
+            return false;
+        }
+        count += more;
+    }
+    buffer == sent
+}
+
+#[partial]
+#[unconfined]
+async fn listen_at(handle: Handle, address: SocketAddr, place: Arc<Mutex<Option<SocketAddr>>>) {
+    let Ok(mut listener) = handle.listen(address) else {
+        return;
+    };
+    {
+        *place.lock() = listener.local_addr().ok();
+    }
+    while let Ok((stream, _)) = listener.accept().await {
+        let _task = handle.spawn(echo(stream));
+    }
+}
+
+#[partial]
+#[unconfined]
+fn connects_to(address: SocketAddr) -> bool {
+    let runtime = start(2);
+    let handle = runtime.handle().clone();
+    let place = Arc::new(Mutex::new(None));
+    let server = handle.spawn(listen_at(handle.clone(), address, place.clone()));
+    let mut tries = 0;
+    let address = loop {
+        if let Some(address) = *place.lock() {
+            break address;
+        }
+        tries += 1;
+        if tries > 5000 {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    let mut visits = Vec::new();
+    for _ in 0..50 {
+        visits.push(handle.spawn(visit(handle.clone(), address)));
+    }
+    let mut all = true;
+    while let Some(it) = visits.pop() {
+        if it.wait() != Ok(true) {
+            all = false;
+        }
+    }
+    server.cancel();
+    let _ = server.wait();
+    // Nobody listens there any more.
+    all && runtime.run(is_refused(handle.clone(), address)) == Ok(true)
+}
+
+#[partial]
+#[unconfined]
+async fn is_refused(handle: Handle, address: SocketAddr) -> bool {
+    match handle.connect(address).await {
+        Ok(_) => false,
+        Err(error) => error.kind() == std::io::ErrorKind::ConnectionRefused,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn connections() {
+    check("tasks connect by IPv4, and hear of a refusal", connects_to(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))));
+    check("tasks connect by IPv6, and hear of a refusal", connects_to(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))));
+}
+
 /// Its arguments are the number of threads for every test, and for how many minutes to repeat them in this one process.
 #[partial]
 #[unconfined]
@@ -470,6 +559,7 @@ fn main() {
         sockets();
         leftovers();
         always_busy();
+        connections();
         rounds = rounds.wrapping_add(1);
         if start.elapsed().as_secs() / 60 >= minutes {
             break;

@@ -1,13 +1,21 @@
 //! TCP sockets.
 
 use crate::executor::Shared;
+use crate::reactor::answer;
 use async_core::sources::Side;
 use std::future::Future;
 use std::io::{self, Read, Write};
-use std::net::{self, SocketAddr};
-use std::os::fd::AsRawFd;
+use std::net::{self, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::linux;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+
+const AF_INET: u16 = 2;
+const AF_INET6: u16 = 10;
+/// `SOCK_STREAM`, with `SOCK_NONBLOCK` and `SOCK_CLOEXEC`.
+const STREAM: u32 = 1 | 0x800 | 0x8_0000;
+const EINPROGRESS: isize = 115;
 
 /// A socket that the reactor watches while this lives.
 struct Watched<S: AsRawFd + Drop> {
@@ -116,7 +124,75 @@ impl TcpListener {
 #[derive(Drop)]
 pub struct TcpStream(Watched<net::TcpStream>);
 
+/// Linux's `sockaddr_in`.
+#[partial]
+#[unconfined]
+fn encode_v4(address: &SocketAddrV4) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[..2].copy_from_slice(&AF_INET.to_le_bytes());
+    bytes[2..4].copy_from_slice(&address.port().to_be_bytes());
+    bytes[4..8].copy_from_slice(&address.ip().octets());
+    bytes
+}
+
+/// Linux's `sockaddr_in6`.
+#[partial]
+#[unconfined]
+fn encode_v6(address: &SocketAddrV6) -> [u8; 28] {
+    let mut bytes = [0; 28];
+    bytes[..2].copy_from_slice(&AF_INET6.to_le_bytes());
+    bytes[2..4].copy_from_slice(&address.port().to_be_bytes());
+    bytes[4..8].copy_from_slice(&address.flowinfo().to_be_bytes());
+    bytes[8..24].copy_from_slice(&address.ip().octets());
+    bytes[24..].copy_from_slice(&address.scope_id().to_le_bytes());
+    bytes
+}
+
+#[partial]
+#[unconfined]
+fn new_socket(is_ipv4: bool) -> io::Result<net::TcpStream> {
+    let socket = answer(if is_ipv4 { linux::socket(2, STREAM, 0) } else { linux::socket(10, STREAM, 0) })?;
+    // Linux has just made it, so nothing else owns it.
+    Ok(net::TcpStream::from(unsafe { OwnedFd::from_raw_fd(socket as i32) }))
+}
+
+/// Starts to connect, and doesn't wait for it.
+#[partial]
+#[unconfined]
+fn start_connecting(address: &SocketAddr) -> io::Result<net::TcpStream> {
+    let (socket, result) = match address {
+        SocketAddr::V4(address) => {
+            let socket = new_socket(true)?;
+            let result = linux::connect(socket.as_raw_fd().cast_unsigned(), Some(&encode_v4(address)), 16);
+            (socket, result)
+        }
+        SocketAddr::V6(address) => {
+            let socket = new_socket(false)?;
+            let result = linux::connect(socket.as_raw_fd().cast_unsigned(), Some(&encode_v6(address)), 28);
+            (socket, result)
+        }
+    };
+    if result != -EINPROGRESS {
+        answer(result)?;
+    }
+    Ok(socket)
+}
+
 impl TcpStream {
+    /// Dropping the future gives the attempt up.
+    #[partial]
+    #[unconfined]
+    pub(crate) async fn connect(shared: Arc<Shared>, address: SocketAddr) -> io::Result<TcpStream> {
+        // Linux says that a socket is closed before its first `connect`, so the reactor sees it only after that.
+        let socket = Watched::new(shared, start_connecting(&address)?)?;
+        socket.ready(Side::Write).await;
+        if let Some(error) = socket.socket.take_error()? {
+            return Err(error);
+        }
+        socket.socket.set_nodelay(true)?;
+        Ok(TcpStream(socket))
+    }
+
     /// The same as [`TcpStream::read`], for code that polls by hand.
     #[partial]
     #[unconfined]

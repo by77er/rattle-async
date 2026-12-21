@@ -4,7 +4,7 @@ ghost { from Rattle.rattle_async.specs.Results use IsResultOf };
 
 use crate::executor::Shared;
 use crate::join::{self, Canceled, JoinHandle};
-use crate::net::TcpListener;
+use crate::net::{TcpListener, TcpStream};
 use crate::reactor::Reactor;
 use crate::time::Sleep;
 use std::boxed::Box;
@@ -112,5 +112,12 @@ impl Handle {
     #[unconfined]
     pub fn listen(&self, address: SocketAddr) -> io::Result<TcpListener> {
         TcpListener::bind(self.shared.clone(), address)
+    }
+
+    /// Opens a connection. The attempt ends when Linux gives it up, so use a timeout for less.
+    #[partial]
+    #[unconfined]
+    pub async fn connect(&self, address: SocketAddr) -> io::Result<TcpStream> {
+        TcpStream::connect(self.shared.clone(), address).await
     }
 }

@@ -24,7 +24,7 @@ async fn serve(handle: Handle) -> io::Result<()> {
 
 | Property | Status | Where | What it relies on |
 | --- | --- | --- | --- |
-| 1. No memory errors or data races | **Proved** | Everywhere, by Rattle | Rattle; one `unsafe` call (C) |
+| 1. No memory errors or data races | **Proved** | Everywhere, by Rattle | Rattle; two `unsafe` calls (C) |
 | 2. At most one thread polls a task, and none after its end | **Proved** | `PollsAreApart`, `EndIsFinal`, and ownership of the future | – |
 | 2. A joiner gets exactly its task's result, once | **Proved** | `IsResultOf` in `runtime/src/join.rt` | – |
 | 3. No queue or thief loses, repeats or invents a task | **Proved** of each step | `core/src/shelf.rt`, and `Stolen` and `Held` have no `Drop` | – |
