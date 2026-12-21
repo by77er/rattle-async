@@ -7,7 +7,11 @@ from Rattle.async_core.crate.given use
     table-Table-is_parametric-goal
 from Rattle.async_core.crate.proofs.Slots use same_filled
 from Rattle.async_core.specs.Tables use HasClonesOrLeft
-from Rattle.std.contracts use collections-btree_map-BTreeMap-read-Hidden
+from Rattle.std.contracts use collections-btree_map-BTreeMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌/◌
+from RattleGenerated.Prelude use ◌≡◌
+from native.List use length
+from std.List use ◌++◌
 from std.Path use ◌∙◌
 
 abbrev pub state-rewind_to_idle {𝓁} : given.state-rewind_to_idle-given {𝓁}
@@ -57,3 +61,21 @@ table-Table-is_parametric _ _ ends read read_code =
 pub sources-Sources-is_parametric {𝓁} :
     ⦃tree : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄ → sources-Sources-is_parametric-goal {𝓁}
 sources-Sources-is_parametric = grind
+
+abbrev pub shelf-move_all {𝓁} : ⦃hidden : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ (generics : _)
+    → given.shelf-move_all-given {𝓁, _} generics
+shelf-move_all _ = record {
+  loop-left = λ now.
+      (now.queue.old ++ now.jobs ≡ now.args.queue.old ++ now.args.jobs) × (now.left ≡ length now.jobs);
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub shelf-split_half {𝓁} : ⦃hidden : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ (generics : _)
+    → given.shelf-split_half-given {𝓁, _} generics
+shelf-split_half _ = record {
+  loop-left = λ now.
+      (now.taken ++ now.queue.old ≡ now.args.queue.old)
+      × (length now.taken + now.left ≡ length now.args.queue.old - length now.args.queue.old / 2)
+      × (length now.taken + length now.queue.old ≡ length now.args.queue.old);
+  loop-left-measure = λ now. now.left;
+}

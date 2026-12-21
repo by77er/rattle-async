@@ -1,20 +1,24 @@
-//! Measures the runtime: new tasks, wakes, and round trips over TCP.
+//! Measures the runtime. `bench/tokio` does the same work with Tokio, and `bench/compare.py` runs both.
 
 #![targets("x86_64-linux")]
 
 use rattle_async::net::TcpStream;
 use rattle_async::{Handle, Runtime};
+use std::env;
 use std::future::Future;
+use std::hint;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::println;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 use std::vec;
 use std::vec::Vec;
 
+/// Is pending this many times, and wakes its task at once.
 #[derive(Drop)]
 struct Yield(u32);
 
@@ -37,12 +41,134 @@ impl Future for Yield {
     fn finish(pin self) {}
 }
 
+/// One message at a time, from one task to another.
+#[derive(Drop)]
+struct Mail {
+    is_full: AtomicBool,
+    reader: Mutex<Option<Waker>>,
+}
+
+impl Mail {
+    #[partial]
+    #[unconfined]
+    fn new() -> Arc<Mail> {
+        Arc::new(Mail { is_full: AtomicBool::new(false), reader: Mutex::new(None) })
+    }
+
+    #[partial]
+    #[unconfined]
+    fn send(&self) {
+        self.is_full.store(true, Ordering::SeqCst);
+        let waker = self.reader.lock().take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Receive(Arc<Mail>);
+
+impl Future for Receive {
+    type Output = ();
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
+        if self.0.is_full.swap(false, Ordering::SeqCst) {
+            return Poll::Ready(());
+        }
+        *self.0.reader.lock() = Some(context.waker().clone());
+        if self.0.is_full.swap(false, Ordering::SeqCst) { Poll::Ready(()) } else { Poll::Pending }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+/// Keeps the thread busy.
 #[partial]
 #[unconfined]
-async fn spawn_all(handle: Handle, count: u32) {
+fn compute(nanos: u64) {
+    let start = Instant::now();
+    while (start.elapsed().as_nanos() as u64) < nanos {
+        hint::spin_loop();
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn work(nanos: u64, rounds: u32) {
+    for _ in 0..rounds {
+        compute(nanos);
+        Yield(1).await;
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn spawn_all(handle: Handle, count: u32, yields: u32) {
     let mut handles = Vec::new();
     for _ in 0..count {
-        handles.push(handle.spawn(Yield(0)));
+        handles.push(handle.spawn(Yield(yields)));
+    }
+    while let Some(handle) = handles.pop() {
+        let _ = handle.await;
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn ping(mine: Arc<Mail>, theirs: Arc<Mail>, rounds: u32, starts: bool) {
+    for _ in 0..rounds {
+        if starts {
+            theirs.send();
+            Receive(mine.clone()).await;
+        } else {
+            Receive(mine.clone()).await;
+            theirs.send();
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn ping_pong(handle: Handle, pairs: u32, rounds: u32) {
+    let mut handles = Vec::new();
+    for _ in 0..pairs {
+        let (one, other) = (Mail::new(), Mail::new());
+        handles.push(handle.spawn(ping(one.clone(), other.clone(), rounds, false)));
+        handles.push(handle.spawn(ping(other, one, rounds, true)));
+    }
+    while let Some(handle) = handles.pop() {
+        let _ = handle.await;
+    }
+}
+
+/// One task starts all of the work, so only stealing spreads it. One in a hundred takes 200 times as long.
+const LONG: u64 = 1_000_000;
+const SHORT: u64 = 5_000;
+const UNEVEN: u32 = 5_000;
+
+#[partial]
+#[unconfined]
+async fn uneven(handle: Handle) {
+    let mut handles = Vec::new();
+    for index in 0..UNEVEN {
+        handles.push(handle.spawn(work(if index % 100 == 7 { LONG } else { SHORT }, 1)));
+    }
+    while let Some(handle) = handles.pop() {
+        let _ = handle.await;
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn even(handle: Handle) {
+    let mut handles = Vec::new();
+    for _ in 0..64 {
+        handles.push(handle.spawn(work(10_000, 100)));
     }
     while let Some(handle) = handles.pop() {
         let _ = handle.await;
@@ -65,6 +191,29 @@ async fn echo(mut stream: TcpStream) {
 
 #[partial]
 #[unconfined]
+fn round_trips(address: SocketAddr, count: u32) {
+    let Ok(mut stream) = std::net::TcpStream::connect(address) else {
+        println!("FAILED to connect");
+        return;
+    };
+    let _ = stream.set_nodelay(true);
+    let mut buffer = [0u8; 64];
+    for _ in 0..count {
+        if stream.write_all(&[5; 64]).is_err() || stream.read_exact(&mut buffer).is_err() {
+            println!("FAILED a round trip");
+            return;
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn report(what: &str, count: u64, start: Instant) {
+    println!("{what}\t{}", start.elapsed().as_nanos() as u64 / count);
+}
+
+#[partial]
+#[unconfined]
 async fn serve(handle: Handle, address: Arc<Mutex<Option<SocketAddr>>>) {
     let Ok(mut listener) = handle.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))) else {
         return;
@@ -77,44 +226,48 @@ async fn serve(handle: Handle, address: Arc<Mutex<Option<SocketAddr>>>) {
     }
 }
 
-#[partial]
-#[unconfined]
-fn round_trips(address: SocketAddr, count: u32) {
-    let Ok(mut stream) = std::net::TcpStream::connect(address) else {
-        return;
-    };
-    let _ = stream.set_nodelay(true);
-    let mut buffer = [0u8; 64];
-    for _ in 0..count {
-        if stream.write_all(&[5; 64]).is_err() || stream.read_exact(&mut buffer).is_err() {
-            println!("a round trip failed");
-            return;
-        }
-    }
-}
-
-#[partial]
-#[unconfined]
-fn report(what: &str, count: u64, time: Duration) {
-    let nanos = time.as_nanos() as u64;
-    println!("{what}: {} ns each, {} a second", nanos / count, count * 1000 / (nanos / 1_000_000 + 1));
-}
-
+/// Its argument is the number of threads.
 #[partial]
 #[unconfined]
 fn main() {
-    let Ok(runtime) = Runtime::new(4) else {
+    let threads = match env::args().nth(1) {
+        Some(text) => text.parse::<usize>().unwrap_or(4),
+        None => 4,
+    };
+    let Ok(runtime) = Runtime::new(threads) else {
         return;
     };
     let handle = runtime.handle().clone();
 
     let start = Instant::now();
-    let _ = runtime.run(spawn_all(handle.clone(), 1_000_000));
-    report("tasks started and joined", 1_000_000, start.elapsed());
+    let _ = runtime.run(spawn_all(handle.clone(), 200_000, 0));
+    report("spawn", 200_000, start);
 
     let start = Instant::now();
-    let _ = runtime.run(Yield(2_000_000));
-    report("wakes and polls of one task", 2_000_000, start.elapsed());
+    let _ = runtime.run(Yield(1_000_000));
+    report("yield_one", 1_000_000, start);
+
+    let start = Instant::now();
+    let _ = runtime.run(spawn_all(handle.clone(), 1_000, 1_000));
+    report("yield_many", 1_000_000, start);
+
+    let start = Instant::now();
+    let _ = runtime.run(ping_pong(handle.clone(), 1, 100_000));
+    report("ping_one", 100_000, start);
+
+    let start = Instant::now();
+    let _ = runtime.run(ping_pong(handle.clone(), 64, 5_000));
+    report("ping_many", 320_000, start);
+
+    // Against the time that this many threads would need if they shared the work evenly: 100 is the best.
+    let start = Instant::now();
+    let _ = runtime.run(uneven(handle.clone()));
+    let ideal = (LONG * (UNEVEN as u64 / 100) + SHORT * (UNEVEN as u64 * 99 / 100)) / threads as u64;
+    report("uneven", ideal / 100, start);
+
+    let start = Instant::now();
+    let _ = runtime.run(even(handle.clone()));
+    report("even", 64 * 10_000 * 100 / threads as u64 / 100, start);
 
     let address = Arc::new(Mutex::new(None));
     let _server = handle.spawn(serve(handle.clone(), address.clone()));
@@ -124,8 +277,9 @@ fn main() {
         }
         thread::sleep(Duration::from_millis(1));
     };
-    for clients in [1u32, 32] {
-        let count = 40_000 / clients;
+
+    for clients in [1u32, 32, 256] {
+        let count = if clients == 1 { 10_000 } else { 64_000 / clients };
         let start = Instant::now();
         let mut threads = Vec::new();
         for _ in 0..clients {
@@ -134,7 +288,6 @@ fn main() {
         for thread in threads {
             thread.join();
         }
-        println!("{clients} clients");
-        report("  round trips of 64 bytes", (count * clients) as u64, start.elapsed());
+        report(if clients == 1 { "tcp_1" } else if clients == 32 { "tcp_32" } else { "tcp_256" }, (count * clients) as u64, start);
     }
 }

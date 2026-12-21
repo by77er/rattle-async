@@ -1,0 +1,12 @@
+-- The rules for lists would slow this one down.
+from RattleGenerated.Prelude use ThisTarget
+
+mod TableGoals ⦃this_target : ThisTarget⦄ where
+
+from Rattle.async_core.crate.needs use table-impl-Table-V-get_mut-returns-goal
+from Rattle.async_core.crate.proofs.Rules use for_tables
+from Rattle.std.contracts use collections-btree_map-BTreeMap-read-Hidden
+
+pub table-impl-Table-V-get_mut-returns {𝓁} :
+    ⦃tree : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄ → table-impl-Table-V-get_mut-returns-goal {𝓁}
+table-impl-Table-V-get_mut-returns generics known = grind (for_tables)

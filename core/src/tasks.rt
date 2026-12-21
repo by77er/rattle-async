@@ -1,0 +1,100 @@
+//! The list of tasks that aren't done. Each worker has one, for the tasks that were started there.
+
+ghost { from Rattle.async_core.specs.Pools use HoldsNoneFrom };
+ghost { from Rattle.async_core.specs.TasksHistory use Moves, admitted, closed, refused, removed };
+ghost { from Rattle.async_core.specs.Tables use HasClones, HasNone, held };
+
+use crate::table::Table;
+use std::cell::HasKey;
+use std::vec::Vec;
+
+/// `H` is a way to cancel a task.
+#[derive(Drop)]
+pub struct Tasks<H> {
+    /// Every task that isn't done, under its number.
+    live: Table<H>,
+    next_id: u64,
+    is_closing: bool,
+    ghost fresh: { HoldsNoneFrom next_id live },
+}
+
+impl<H> HasKey for Tasks<H> {
+    ghost Key = { ⊤ };
+    ghost key = { λ _. tt };
+}
+
+impl<H> Tasks<H> {
+    pub fn new() -> Tasks<H>
+        ensures { HasNone result.live × (result.is_closing ≡ false) }
+    {
+        Tasks { live: Table::new(), next_id: 0, is_closing: false }
+    }
+
+    /// The number that the next task gets. Tasks of one list never share one.
+    pub fn next_id(&self) -> u64
+        ensures { result ≡ self.now.next_id }
+        ensures fresh { held result self.now.live ≡ None }
+    {
+        self.next_id
+    }
+
+    /// Adds a new task, if its number is still the next one. If the list is closing or has had 2^64 - 1 tasks, it gives
+    /// the handle back. The first result is whether to try again with another number.
+    pub fn admit(&mut self, id: u64, handle: H) -> Result<(), (bool, H)>
+        ensures {
+            elim result [
+                | Ok _ ↦ Moves (admitted id handle) self.old self.new
+                | Err (again, given) ↦ Moves refused self.old self.new × (given ≡ handle)
+                    × (again ≡ false → (self.old.is_closing ≡ true) ⊎ (self.old.next_id ≡ 2 ^ 64 - 1))
+            ]
+        }
+    {
+        if self.is_closing || self.next_id == u64::MAX {
+            return Err((false, handle));
+        }
+        if id != self.next_id {
+            return Err((true, handle));
+        }
+        self.next_id += 1;
+        match self.live.insert(id as u128, handle) {
+            None => Ok(()),
+            Some(_handle) => unreachable!(),
+        }
+    }
+
+    /// Takes a task that is done from the list. Also says whether it was the last one, and none will come.
+    pub fn remove(&mut self, id: u64) -> (Option<H>, bool)
+        ensures gives { result.0 ≡ held id self.old.live }
+        ensures step { Moves (removed id) self.old self.new }
+        ensures last {
+            elim result.1 [
+                | true ↦ (self.old.is_closing ≡ true) × HasNone self.new.live × (HasNone self.old.live → ⊥)
+                | false ↦ self.old.is_closing ≡ true → HasNone self.new.live → HasNone self.old.live
+            ]
+        }
+    {
+        match self.live.remove(id as u128) {
+            Some(handle) => (Some(handle), self.is_closing && self.live.first_key().is_none()),
+            None => (None, false),
+        }
+    }
+
+    pub fn has_tasks(&self) -> bool
+        ensures { result ≡ false → HasNone self.now.live }
+    {
+        self.live.first_key().is_some()
+    }
+
+    /// From now on, the list refuses new tasks. The caller has to cancel these, which are all that aren't done. Also
+    /// says whether there are none.
+    pub fn close(&mut self) -> (Vec<H>, bool)
+    where
+        H: Clone,
+        ensures step { Moves closed self.old self.new }
+        ensures all { HasClones H-Clone.is_clone self.old.live result.0 }
+        ensures none { result.1 ≡ true ↔ HasNone self.old.live }
+    {
+        self.is_closing = true;
+        (self.live.clone_values(), self.live.first_key().is_none())
+    }
+}

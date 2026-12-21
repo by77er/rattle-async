@@ -1,0 +1,84 @@
+-- Every ready job runs in the end, whatever the thieves do.
+--
+-- This is a model of `Shared::work` and `Shared::push`, with one step for each call of `Shelf`'s `push`, `next`, `steal`
+-- and `land`. The locks put the steps in some order.
+-- Who steals, from whom, when, and how much isn't fixed here, so no choice of a stealing policy can break the claim.
+from RattleGenerated.Prelude use None, Option, Some, ⊤, ℕ, ◌+◌, ◌≡◌
+from Prim.Native.Nat use suc, zero
+from native.Bool use eqb
+from native.List use drop, get_elem?, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+
+abbrev pub set : {A : Type 0} → (ℕ → A) → ℕ → A → (ℕ → A)
+set f key value = λ k. cond (eqb k key) value (f k)
+
+pub data Step (J : Type 0) : Type 0 where
+  -- A job joins worker w's queue, at the back.
+  pushes : (w : ℕ) → J → Step J
+  -- Worker w looks at its own queue, and runs the first job. If there is none, it begins to search.
+  turns : (w : ℕ) → Step J
+  -- Thief t takes the first `more + 1` jobs of v's queue, runs the first, and has the others in its hand.
+  steals : (v t more : ℕ) → Step J
+  -- Worker w ends its search, and puts what is in its hand before what its queue got meanwhile.
+  lands : (w : ℕ) → Step J
+
+pub record State (J : Type 0) : Type 0 where
+  pub queues : ℕ → List J
+  pub hands : ℕ → List J
+  pub searches : ℕ → Bool
+
+mod _ {J : Type 0} where
+  abbrev pub is_none : Option J → Bool
+  is_none None = true
+  is_none (Some _) = false
+
+  abbrev pub apply : Step J → State J → State J
+  apply (pushes w job) s = record s { queues = set s.queues w (s.queues w ++ [ job ]) }
+  apply (turns w) s = record s {
+    queues = set s.queues w (drop 1 (s.queues w));
+    searches = set s.searches w (is_none (get_elem? (s.queues w) 0));
+  }
+  apply (steals v t more) s = record s {
+    queues = set s.queues v (drop (more + 1) (s.queues v));
+    hands = set s.hands t (drop 1 (take (more + 1) (s.queues v)));
+  }
+  apply (lands w) s = record {
+    queues = set s.queues w (s.hands w ++ s.queues w);
+    hands = set s.hands w [];
+    searches = set s.searches w false;
+  }
+
+  -- What the code does: only a worker that searches steals, and it lands before it steals again.
+  abbrev pub May : Step J → State J → Type 0
+  May (pushes _ _) _ = ⊤
+  May (turns w) s = s.searches w ≡ false
+  May (steals _ t _) s = (s.searches t ≡ true) × (s.hands t ≡ [])
+  May (lands w) s = s.searches w ≡ true
+
+  -- The job that the step runs.
+  abbrev pub runs : Step J → State J → Option J
+  runs (pushes _ _) _ = None
+  runs (turns w) s = get_elem? (s.queues w) 0
+  runs (steals v _ _) s = get_elem? (s.queues v) 0
+  runs (lands _) _ = None
+
+  unfoldable pub after : (start : State J) (steps : ℕ → Step J) → ℕ → State J
+  after start steps zero = start
+  after start steps (suc n) = apply (steps n) (after start steps n)
+
+  pub record IsRun (start : State J) (steps : ℕ → Step J) : Type 0 where
+    pub may : (n : ℕ) → May (steps n) (after start steps n)
+    -- A worker that isn't searching looks at its queue in the end, unless thieves have emptied it. For this the
+    -- worker has to be awake, which `none_waits` in `shelf.rt` sees to, and every poll has to return.
+    pub looks : (w n : ℕ) → (after start steps n).searches w ≡ false
+        → (k : ℕ) × ((steps (n + k) ≡ turns w) ⊎ ((after start steps (n + k)).queues w ≡ []))
+    -- Every search ends.
+    pub ends : (w n : ℕ) → (after start steps n).searches w ≡ true → (k : ℕ) × (steps (n + k) ≡ lands w)
+
+  -- Each job that is in some queue at some time is run later.
+  abbrev pub EveryJobRuns : Type 0
+  EveryJobRuns = (start : State J) (steps : ℕ → Step J) → IsRun start steps
+      → (n w place : ℕ) (job : J) → get_elem? ((after start steps n).queues w) place ≡ Some job
+      → (k : ℕ) × (runs (steps (n + k)) (after start steps (n + k)) ≡ Some job)

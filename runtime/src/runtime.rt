@@ -24,17 +24,17 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// This many threads poll tasks, and one more watches sockets and timers.
+    /// This many threads poll tasks, or one if it is 0. Another one watches sockets and timers.
     #[partial]
     #[unconfined]
     pub fn new(threads: usize) -> io::Result<Runtime> {
-        let shared = Arc::new(Shared::new(Reactor::new()?));
+        let shared = Arc::new(Shared::new(threads, Reactor::new()?));
         let watching = shared.clone();
         let reactor = Some(thread::spawn(move || watching.reactor.run()));
         let mut workers = Vec::new();
-        for _ in 0..threads {
+        for me in 0..shared.worker_count() {
             let working = shared.clone();
-            workers.push(thread::spawn(move || working.work()));
+            workers.push(thread::spawn(move || working.work(me)));
         }
         Ok(Runtime { handle: Handle { shared }, workers, reactor })
     }
@@ -58,7 +58,7 @@ impl Runtime {
     #[partial]
     #[unconfined]
     fn stop(&mut self) {
-        self.handle.shared.close();
+        let _tasks = self.handle.shared.close();
         while let Some(worker) = self.workers.pop() {
             worker.join();
         }

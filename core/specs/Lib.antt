@@ -1,6 +1,7 @@
-pub mod PoolHistory
 pub mod Pools
 pub mod Sources
 pub mod Stages
+pub mod Stealing
 pub mod Tables
 pub mod TaskHistory
+pub mod TasksHistory

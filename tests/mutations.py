@@ -13,8 +13,8 @@ import subprocess
 import sys
 import tempfile
 
-STATE, POOL, SIDE = "core/src/state.rt", "core/src/pool.rt", "core/src/direction.rt"
-TIMERS, SOURCES, TABLE = "core/src/timers.rt", "core/src/sources.rt", "core/src/table.rt"
+STATE, SHELF, TASKS = "core/src/state.rt", "core/src/shelf.rt", "core/src/tasks.rt"
+SIDE, TIMERS, SOURCES = "core/src/direction.rt", "core/src/timers.rt", "core/src/sources.rt"
 EXECUTOR, TASK, JOIN, NET = (f"runtime/src/{name}.rt" for name in ("executor", "task", "join", "net"))
 
 # What it breaks, the file, the text to replace, and the new text.
@@ -41,22 +41,41 @@ MUTATIONS = [
      "put_over(&mut self.phase, Phase::Running);\n        false"),
     ("a task that is done may be polled again", STATE,
      "put_over(&mut self.phase, Phase::Done);", "put_over(&mut self.phase, Phase::Scheduled);"),
-    ("the last job that was woken goes first", POOL,
-     "        self.jobs.push_back(job);\n    }", "        self.jobs.push_front(job);\n    }"),
-    ("the newest job is taken first", POOL, "self.jobs.pop_front()", "self.jobs.pop_back()"),
-    ("the queue loses a job", POOL,
-     "        self.jobs.push_back(job);\n    }", "        let _job = job;\n    }"),
-    ("a thread stops while tasks are left", POOL,
-     "None if self.is_closing && self.live.first_key().is_none() => Next::Stop,",
-     "None if self.is_closing => Next::Stop,"),
-    ("a pool that is closing takes a task", POOL,
+    ("the last job that was woken goes first", SHELF,
+     "        self.jobs.push_back(job);\n        bell", "        self.jobs.push_front(job);\n        bell"),
+    ("the newest job is taken first", SHELF,
+     "match self.jobs.pop_front() {\n            Some(job) => Next::Run", "match self.jobs.pop_back() {\n            Some(job) => Next::Run"),
+    ("the queue loses a job", SHELF,
+     "        self.jobs.push_back(job);\n        bell", "        let _job = job;\n        bell"),
+    ("a worker stops while tasks are left", SHELF, "None if self.is_over => Next::Stop,", "None if true => Next::Stop,"),
+    ("a worker sleeps on a job", SHELF, "if self.jobs.is_empty() && !self.is_over {", "if !self.is_over {"),
+    ("a worker sleeps through the end", SHELF, "if self.jobs.is_empty() && !self.is_over {", "if self.jobs.is_empty() {"),
+    ("a push leaves the worker asleep", SHELF,
+     "let bell = self.take_bell();\n        self.jobs.push_back(job);", "let bell = None;\n        self.jobs.push_back(job);"),
+    ("a push forgets to ring", EXECUTOR, "        ring(bell);\n        count > 1", "        count > 1"),
+    ("a thief loses what it took", EXECUTOR,
+     "(shelf.land(stolen), shelf.len())", "{ let _stolen = stolen; (None, shelf.len()) }"),
+    ("a thief leaves what it took out", SHELF,
+     "Some(job) => Some((job, Stolen(taken))),", "Some(job) => Some((job, Stolen(VecDeque::new()))),"),
+    ("a thief takes the newest jobs", SHELF,
+     "match queue.pop_front() {\n            Some(job) => taken.push_back(job),",
+     "match queue.pop_back() {\n            Some(job) => taken.push_back(job),"),
+    ("stolen jobs go behind the others", SHELF,
+     "    let later = mem::replace(queue, VecDeque::new());\n    move_all(&mut jobs, later);\n"
+     "    mem::replace(queue, jobs).destroy_empty();", "    jobs = jobs;\n    move_all(queue, jobs);"),
+    ("a list that is closing takes a task", TASKS,
      "if self.is_closing || self.next_id == u64::MAX {", "if self.next_id == u64::MAX {"),
-    ("two tasks share a number", POOL, "self.next_id += 1;", ""),
-    ("the wrong task leaves the list", POOL,
-     "self.live.remove(id as u128)", "self.live.remove(0)"),
-    ("a shutdown doesn't close the pool", POOL, "        self.is_closing = true;\n", ""),
-    ("a shutdown forgets the tasks that are left", POOL,
-     "        self.live.clone_values()", "        Vec::new()"),
+    ("two tasks share a number", TASKS, "self.next_id += 1;", ""),
+    ("the wrong task leaves the list", TASKS, "self.live.remove(id as u128)", "self.live.remove(0)"),
+    ("a shutdown doesn't close the list", TASKS, "        self.is_closing = true;\n", ""),
+    ("a shutdown forgets the tasks that are left", TASKS, "(self.live.clone_values(), ", "(Vec::new(), "),
+    ("a list says that it is empty before the shutdown", TASKS,
+     "(Some(handle), self.is_closing && self.live.first_key().is_none())",
+     "(Some(handle), self.live.first_key().is_none())"),
+    ("a list says twice that it is empty", TASKS,
+     "None => (None, false),", "None => (None, self.is_closing && self.live.first_key().is_none()),"),
+    ("a runtime has no worker", EXECUTOR,
+     "        workers.push(Worker::new());\n        while", "        while"),
     ("an event is lost between a try and a wait", SIDE, "if self.is_ready {", "if false {"),
     ("an event isn't recorded", SIDE, "self.is_ready = true;", ""),
     ("a timer that is due is left out", TIMERS, "key_of(now, u64::MAX)", "key_of(now, 0)"),
@@ -68,8 +87,11 @@ MUTATIONS = [
     ("a socket isn't forgotten", SOURCES,
      "self.all.remove(id as u128)", "{ let _id = id; None }"),
     ("a lock is taken under a lock", EXECUTOR,
-     "{ pool.push(job) });",
-     "{ let _ = self.pool.with(|pool| total_if { ⊤ } panics_only_if { ⊥ } { pool.has_tasks() }); pool.push(job) });"),
+     "{ (shelf.push(job), shelf.len()) });",
+     "{ let _ = self.tasks.with(|tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.has_tasks() });"
+     " (shelf.push(job), shelf.len()) });"),
+    ("a worker is woken under a lock", EXECUTOR,
+     "{ (shelf.push(job), shelf.len()) });", "{ ring(shelf.push(job)); (None, shelf.len()) });"),
     ("a waker rings under a lock", JOIN,
      "let (outcome, _waker) = self.slot.with(move |slot| total_if { ⊤ } panics_only_if { ⊥ } { slot.take(waker) });",
      "let outcome = self.slot.with(move |slot| total_if { ⊤ } panics_only_if { ⊥ } { slot.take(waker).0 });"),
@@ -79,16 +101,12 @@ MUTATIONS = [
         }""",
      "        let _job = self.task.wake();"),
     ("a job gets the token of another task", TASK,
-     "Job { task: Arc::new(Task { state: Lock::new(state), id }), future, token }",
-     "let (_state, other) = State::<Boxed>::new();\n"
-     "        let _token = token;\n"
-     "        Job { task: Arc::new(Task { state: Lock::new(state), id }), future, token: other }"),
+     "        Job { task, work: Work { future, waker }, token }",
+     "        let (_state, other) = State::<Work>::new();\n        let _token = token;\n"
+     "        Job { task, work: Work { future, waker }, token: other }"),
     ("a task is polled after it finished", TASK,
-     "        task.state.with(move |state| requires { IsToken running state.old.mine token }"
-     " total_if { ⊤ } panics_only_if { ⊥ } { state.finish(token) });",
-     "        task.state.with(move |state| requires { IsToken running state.old.mine token }"
-     " total_if { ⊤ } panics_only_if { ⊥ } { state.finish(token) });\n"
-     "        let _again = future.as_mut().poll(&mut Context::from_waker(Waker::noop()));"),
+     "        drop(work);\n", "        let _again = work.future.as_mut().poll(&mut Context::from_waker(Waker::noop()));\n"
+     "        drop(work);\n        let _again = work.future.as_mut().poll(&mut Context::from_waker(Waker::noop()));\n"),
     ("a handle gets a result that its future didn't give", JOIN,
      "let slot = Slot { of: Seen::of(future), content: Content::Empty(None) };",
      "let slot = Slot { of: Seen::of(future), content: Content::Empty(None) };\n"

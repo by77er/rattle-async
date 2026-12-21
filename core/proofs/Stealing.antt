@@ -1,0 +1,251 @@
+-- By a rank that falls at each step that touches the job's place, and that no other step raises.
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ◌+◌, ◌*◌, ◌≡◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero
+from Rattle.async_core.specs.Stealing use
+    EveryJobRuns, IsRun, May, State, Step, after, apply, is_none, lands, pushes, runs, set, steals, turns
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym
+
+mod _ {J : Type 0} where
+  in_front : (list later : List J) (place : ℕ) (job : J) → get_elem? list place ≡ Some job
+      → get_elem? (list ++ later) place ≡ Some job
+  in_front [] later place job is = absurd (grind only is)
+  in_front (first ∷ list) later zero job is = is
+  in_front (first ∷ list) later (suc place) job is = in_front list later place job is
+
+  behind : (first list : List J) (place : ℕ) (job : J) → get_elem? list place ≡ Some job
+      → get_elem? (first ++ list) (length first + place) ≡ Some job
+  behind [] list place job is = grind only is
+  behind (one ∷ first) list place job is = grind (behind first list place job is)
+
+  -- A job in a queue from which a thief takes `count` is among those, or is that much nearer to the front.
+  divided : (count : ℕ) (list : List J) (place : ℕ) (job : J) → get_elem? list place ≡ Some job
+      → (get_elem? (take count list) place ≡ Some job)
+        ⊎ ((nearer : ℕ) × (nearer + count ≡ place) × (get_elem? (drop count list) nearer ≡ Some job))
+  divided zero list place job is = inr (place, grind, grind only is)
+  divided (suc count) [] place job is = absurd (grind only is)
+  divided (suc count) (first ∷ list) zero job is = inl (grind only is)
+  divided (suc count) (first ∷ list) (suc place) job is =
+      elim (divided count list place job (grind only is)) [
+        | inl found ↦ inl (grind only found)
+        | inr (nearer, sum, found) ↦ inr (nearer, grind only sum, grind only found)
+      ]
+
+  data Spot : Type 0 where
+    queue hand : ℕ → Spot
+
+  -- Queue w can't get anything in front of its jobs unless w searches.
+  abbrev At : State J → Spot → (place : ℕ) (job : J) → Type 0
+  At s (queue w) place job = (s.searches w ≡ false) × (get_elem? (s.queues w) place ≡ Some job)
+  At s (hand t) place job = (s.searches t ≡ true) × (get_elem? (s.hands t) place ≡ Some job)
+
+  abbrev rank : Spot → ℕ → ℕ
+  rank (queue _) place = 2 * place
+  rank (hand _) place = 2 * place + 1
+
+  abbrev Lower : State J → (job : J) → ℕ → Type 0
+  Lower s job bound = (spot : Spot) × (place : ℕ) × (rank spot place < bound) × At s spot place job
+
+  abbrev Serves : Step J → Spot → Type 0
+  Serves step (queue w) = step ≡ turns w
+  Serves step (hand t) = step ≡ lands t
+
+  abbrev Outcome : Step J → State J → Spot → (place : ℕ) (job : J) → Type 0
+  Outcome step s spot place job =
+      (runs step s ≡ Some job)
+      ⊎ (Lower (apply step s) job (rank spot place)
+        ⊎ (At (apply step s) spot place job × ¬ (Serves step spot)))
+
+  decide : (a b : ℕ) → (a ≡ b) ⊎ ¬ (a ≡ b)
+  decide a b = grind
+
+  -- What a thief leaves or takes, of a job that isn't the first.
+  stolen : (v t more : ℕ) (s : State J) (place : ℕ) (job : J)
+      → s.searches t ≡ true → s.searches v ≡ false
+      → get_elem? (s.queues v) (suc place) ≡ Some job
+      → Lower (apply (steals v t more) s) job (rank (queue v) (suc place))
+  stolen v t more s place job searches calm is =
+      elim (divided (more + 1) (s.queues v) (suc place) job is) [
+        | inl found ↦ (hand t, place, omega, (searches, grind only found))
+        | inr (nearer, sum, found) ↦ (queue v, nearer, omega only sum, (calm, grind only found))
+      ]
+
+  one_step : (step : Step J) (s : State J) (spot : Spot) (place : ℕ) (job : J)
+      → May step s → At s spot place job → Outcome step s spot place job
+  one_step (pushes w new) s (queue v) place job may (calm, is) =
+      elim (decide v w) [
+        | inl same ↦ inr (inr ((calm, grind (in_front (s.queues v) [ new ] place job is, same)), λ e. cc only e))
+        | inr other ↦ inr (inr ((calm, grind only (is, other)), λ e. cc only e))
+      ]
+  one_step (pushes w new) s (hand t) place job may at = inr (inr (at, λ e. cc only e))
+  one_step (turns w) s (queue v) place job may (calm, is) =
+      elim (decide v w) [
+        | inl same ↦ elim place as (λ p. get_elem? (s.queues v) p ≡ Some job → Outcome (turns w) s (queue v) p job) [
+            | zero ↦ λ is. inl (grind only (is, same))
+            | suc p ↦ λ is. inr (inl (queue v, p, omega, (grind, grind)))
+          ] is
+        | inr other ↦ inr (inr ((grind only (calm, other), grind only (is, other)), λ e. grind only (e, other)))
+      ]
+  one_step (turns w) s (hand t) place job may (searches, is) =
+      inr (inr ((grind only (may, searches), is), λ e. cc only e))
+  one_step (steals v t more) s (queue w) place job (searches, empty) (calm, is) =
+      elim (decide w v) [
+        | inl same ↦ elim place as (λ p. get_elem? (s.queues w) p ≡ Some job → Outcome (steals v t more) s (queue w) p job) [
+            | zero ↦ λ is. inl (grind only (is, same))
+            | suc p ↦ λ is. inr (inl (subst (λ u. Lower (apply (steals v t more) s) job (rank (queue u) (suc p))) (sym same)
+                (stolen v t more s p job searches (grind only (calm, same)) (grind only (is, same)))))
+          ] is
+        | inr other ↦ inr (inr ((calm, grind only (is, other)), λ e. cc only e))
+      ]
+  one_step (steals v t more) s (hand u) place job (searches, empty) (searches_too, is) =
+      inr (inr ((searches_too, grind), λ e. cc only e))
+  one_step (lands w) s (queue v) place job may (calm, is) =
+      inr (inr ((grind only (calm, may), grind only (is, calm, may)), λ e. cc only e))
+  one_step (lands w) s (hand t) place job may (searches, is) =
+      elim (decide t w) [
+        | inl same ↦ inr (inl (queue t, place, omega, (grind only same,
+            grind (in_front (s.hands t) (s.queues t) place job is, same))))
+        | inr other ↦ inr (inr ((grind only (searches, other), grind only (is, other)), λ e. grind only (e, other)))
+      ]
+
+  abbrev Searching : State J → (w place : ℕ) (job : J) → Type 0
+  Searching s w place job = (s.searches w ≡ true) × (get_elem? (s.queues w) place ≡ Some job)
+
+  abbrev SearchOutcome : Step J → State J → (w : ℕ) (job : J) → Type 0
+  SearchOutcome step s w job =
+      (runs step s ≡ Some job)
+      ⊎ (((spot : Spot) × (place : ℕ) × At (apply step s) spot place job)
+        ⊎ (((place : ℕ) × Searching (apply step s) w place job) × ¬ (step ≡ lands w)))
+
+  -- The same while the queue's worker searches. Then it may still put stolen jobs in front, but only once.
+  one_search : (step : Step J) (s : State J) (w place : ℕ) (job : J)
+      → May step s → Searching s w place job → SearchOutcome step s w job
+  one_search (pushes u new) s w place job may (searches, is) =
+      elim (decide w u) [
+        | inl same ↦ inr (inr ((place, (searches, grind (in_front (s.queues w) [ new ] place job is, same))), λ e. cc only e))
+        | inr other ↦ inr (inr ((place, (searches, grind only (is, other))), λ e. cc only e))
+      ]
+  one_search (turns u) s w place job may (searches, is) =
+      inr (inr ((place, (grind only (searches, may), grind only (is, searches, may))), λ e. cc only e))
+  one_search (steals v t more) s w place job (thief, empty) (searches, is) =
+      elim (decide w v) [
+        | inl same ↦ elim place as (λ p. get_elem? (s.queues w) p ≡ Some job → SearchOutcome (steals v t more) s w job) [
+            | zero ↦ λ is. inl (grind only (is, same))
+            | suc p ↦ λ is. elim (divided (more + 1) (s.queues w) (suc p) job is) [
+                | inl found ↦ inr (inl (hand t, p, (thief, grind only (found, same))))
+                | inr (nearer, sum, found) ↦
+                    inr (inr ((nearer, (searches, grind only (found, same))), λ e. cc only e))
+              ]
+          ] is
+        | inr other ↦ inr (inr ((place, (searches, grind only (is, other))), λ e. cc only e))
+      ]
+  one_search (lands u) s w place job may (searches, is) =
+      elim (decide w u) [
+        | inl same ↦ inr (inl (queue w, length (s.hands w) + place, (grind only same,
+            grind (behind (s.hands w) (s.queues w) place job is, same))))
+        | inr other ↦ inr (inr ((place, (grind only (searches, other), grind only (is, other))),
+            λ e. grind only (e, other)))
+      ]
+
+  mod _ (start : State J) (steps : ℕ → Step J) (run : IsRun start steps) (job : J) where
+    abbrev at_time : ℕ → State J
+    at_time = after start steps
+
+    abbrev Runs : ℕ → Type 0
+    Runs n = (k : ℕ) × (runs (steps (n + k)) (at_time (n + k)) ≡ Some job)
+
+    now : (n : ℕ) → runs (steps n) (at_time n) ≡ Some job → Runs n
+    now n is = (0, grind only is)
+
+    later : (n : ℕ) → Runs (suc n) → Runs n
+    later n (k, is) = (suc k, subst (λ m. runs (steps m) (at_time m) ≡ Some job) (omega) is)
+
+    abbrev Served : Spot → ℕ → Type 0
+    Served (queue w) n = (steps n ≡ turns w) ⊎ ((at_time n).queues w ≡ [])
+    Served (hand t) n = steps n ≡ lands t
+
+    served_later : (spot : Spot) (n k : ℕ) → Served spot (n + suc k) → Served spot (suc n + k)
+    served_later spot n k = subst (Served spot) omega
+
+    served : (spot : Spot) (n place : ℕ) → At (at_time n) spot place job → (k : ℕ) × Served spot (n + k)
+    served (queue w) n place (calm, _) = run.looks w n calm
+    served (hand t) n place (searches, _) = run.ends t n searches
+
+    not_served : (spot : Spot) (n place : ℕ) → At (at_time n) spot place job → Served spot n
+        → ¬ (Serves (steps n) spot) → ⊥
+    not_served (queue w) n place (_, is) (inl turn) not = not turn
+    not_served (queue w) n place (_, is) (inr empty) not = grind only (is, empty)
+    not_served (hand t) n place _ turn not = not turn
+
+    next_state : (n : ℕ) → at_time (suc n) ≡ apply (steps n) (at_time n)
+    unfolding after
+    next_state n = refl
+
+    abbrev AllBelow : ℕ → Type 0
+    AllBelow bound = (n : ℕ) (spot : Spot) (place : ℕ) → rank spot place < bound
+        → At (at_time n) spot place job → Runs n
+
+    waits : (bound : ℕ) → AllBelow bound → (k n : ℕ) (spot : Spot) (place : ℕ) → rank spot place ≡ bound
+        → At (at_time n) spot place job → Served spot (n + k) → Runs n
+    waits bound below zero n spot place ranks at serves =
+        elim (one_step (steps n) (at_time n) spot place job (run.may n) at) [
+          | inl is ↦ now n is
+          | inr (inl (spot', place', less, at')) ↦
+              later n (below (suc n) spot' place' (grind only (less, ranks))
+                (subst (λ s. At s spot' place' job) (sym (next_state n)) at'))
+          | inr (inr (_, not)) ↦ absurd (not_served spot n place at (subst (Served spot) omega serves) not)
+        ]
+    waits bound below (suc k) n spot place ranks at serves =
+        elim (one_step (steps n) (at_time n) spot place job (run.may n) at) [
+          | inl is ↦ now n is
+          | inr (inl (spot', place', less, at')) ↦
+              later n (below (suc n) spot' place' (grind only (less, ranks))
+                (subst (λ s. At s spot' place' job) (sym (next_state n)) at'))
+          | inr (inr (at', _)) ↦
+              later n (waits bound below k (suc n) spot place ranks
+                (subst (λ s. At s spot place job) (sym (next_state n)) at') (served_later spot n k serves))
+        ]
+
+    all_below : (bound : ℕ) → AllBelow bound
+    all_below zero n spot place less at = absurd (omega only less)
+    all_below (suc bound) n spot place less at =
+        elim (decide (rank spot place) bound) [
+          | inl same ↦ let (k, serves) = served spot n place at in
+              waits bound (all_below bound) k n spot place same at serves
+          | inr other ↦ all_below bound n spot place (omega only (less, other)) at
+        ]
+
+    settled : (n : ℕ) (spot : Spot) (place : ℕ) → At (at_time n) spot place job → Runs n
+    settled n spot place = all_below (suc (rank spot place)) n spot place omega
+
+    searched : (w k n place : ℕ) → steps (n + k) ≡ lands w → Searching (at_time n) w place job → Runs n
+    searched w zero n place ends at =
+        elim (one_search (steps n) (at_time n) w place job (run.may n) at) [
+          | inl is ↦ now n is
+          | inr (inl (spot, place', at')) ↦
+              later n (settled (suc n) spot place' (subst (λ s. At s spot place' job) (sym (next_state n)) at'))
+          | inr (inr (_, not)) ↦ absurd (not (subst (λ m. steps m ≡ lands w) omega ends))
+        ]
+    searched w (suc k) n place ends at =
+        elim (one_search (steps n) (at_time n) w place job (run.may n) at) [
+          | inl is ↦ now n is
+          | inr (inl (spot, place', at')) ↦
+              later n (settled (suc n) spot place' (subst (λ s. At s spot place' job) (sym (next_state n)) at'))
+          | inr (inr ((place', at'), _)) ↦
+              later n (searched w k (suc n) place' (subst (λ m. steps m ≡ lands w) omega ends)
+                (subst (λ s. Searching s w place' job) (sym (next_state n)) at'))
+        ]
+
+    queued : (n w place : ℕ) (searches : Bool) → (at_time n).searches w ≡ searches
+        → get_elem? ((at_time n).queues w) place ≡ Some job → Runs n
+    queued n w place false calm is = settled n (queue w) place (calm, is)
+    queued n w place true searches is =
+        let (k, ends) = run.ends w n searches in searched w k n place ends (searches, is)
+
+  pub every_job_runs : EveryJobRuns {J = J}
+  every_job_runs start steps run n w place job is =
+      queued start steps run job n w place ((after start steps n).searches w) refl is

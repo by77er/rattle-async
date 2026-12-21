@@ -1,0 +1,19 @@
+-- What a queue's first element says about the rest.
+from RattleGenerated.Prelude use None, Some, ◌≡◌
+from Prim.Native.Nat use ◌<◌
+from native.List use drop, get_elem?, length
+from std.List use List, [], ◌∷◌
+from std.Path use refl
+
+mod _ {T : Type 0} where
+  pub none_empty : (list : List T) → get_elem? list 0 ≡ None → length list ≡ 0
+  none_empty [] _ = refl
+  none_empty (_ ∷ _) is = absurd (grind only is)
+
+  pub first_first : (list : List T) (item : T) → get_elem? list 0 ≡ Some item → list ≡ item ∷ drop 1 list
+  first_first [] _ is = absurd (grind only is)
+  first_first (_ ∷ _) _ is = grind
+
+  pub first_there : (list : List T) → get_elem? list 0 ≡ None → list ≡ []
+  first_there [] _ = refl
+  first_there (_ ∷ _) is = absurd (grind only is)

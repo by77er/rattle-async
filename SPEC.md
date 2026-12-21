@@ -15,10 +15,13 @@ This is the specification, first in plain words and then where Rattle's logic sa
   | done | Its future is gone | Nobody |
 
 - A **job** is a task that is ready, with its future and a **token**. The token is half of a ghost number, and the other half stays with the task. There are only ever two halves, so there is only one token.
-- The **queue** is a list behind a lock. Threads take the oldest job.
+- A **worker** is a thread that polls tasks. Each has a **queue** behind a lock of its own, and takes the oldest job there. If there is none, it **steals** the older half of another worker's queue.
+- A **bell** wakes one worker that sleeps. The worker leaves it in its queue before it sleeps, and whoever puts a job there gets the bell and has to ring it.
 - The **reactor** is one more thread. It sleeps in `epoll_wait` until a socket is ready or a timer is due, and wakes the tasks that wait for that.
 
-All the decisions are in the crate `core`, which makes no system call, starts no thread and takes no lock. The crate `runtime` calls it under locks. Every function of `core` is proved to end and never to panic.
+The decisions that the promises need are in the crate `core`, which starts no thread and takes no lock. The crate `runtime` calls it under locks. Every function of `core` is proved never to panic, and to end, except that `place.rt` reads a thread local, of which the library doesn't say that it ends.
+
+The other decisions are which queue a new job joins, who steals from whom, and which worker is woken to steal. No promise depends on them, so they are plain code in [executor.rt](runtime/src/executor.rt).
 
 ## The promises
 
@@ -30,7 +33,9 @@ All the decisions are in the crate `core`, which makes no system call, starts no
 - `PollsAreApart` and `EndIsFinal` in [TaskHistory.antt](core/specs/TaskHistory.antt) hold of every history of a task: between two polls the first one ends, and after the end there is no other poll or end.
 - `Slot` in [join.rt](runtime/src/join.rt) has the invariant `IsResultOf`: a result that is there is one that this future, as it was when `spawn` got it, can give after some polls. `Runtime::run` and an awaited `JoinHandle` promise that in their contracts.
 
-**3. The queue is exact.** What was in the queue and what went in is, in the same order, what came out and what is left: `QueueIsExact` in [PoolHistory.antt](core/specs/PoolHistory.antt).
+**3. No queue loses, repeats or invents a job.** The contract of each method of [Shelf](core/src/shelf.rt) says exactly which jobs are in the queue before and after, in order, and which one it gives. A thief gets the front of the queue, and puts what it doesn't run at once in front of its own.
+
+- The jobs that a thief holds are a `Stolen`, which has no `Drop`. So the compiler refuses code that takes jobs and doesn't put them anywhere.
 
 **4. A cancel cleans up.** After a cancel no new poll begins. The next thread that gets the task drops its future, once. Dropping a future that waits for a socket or a time takes its waker out of the reactor, and dropping a socket takes the socket out.
 
@@ -43,17 +48,29 @@ All the decisions are in the crate `core`, which makes no system call, starts no
 
 For sockets the same is in the contracts of [Direction](core/src/direction.rt): if an event came after the last `clear`, `wait` refuses to store a waker, so the future tries again. If a waker is stored, the next event gives it back to be woken.
 
-**6. Every ready task gets its turn.** A job with `n` others before it is taken as soon as threads have taken `n + 1` jobs, whatever else happens: `EachJobGetsItsTurn`. A thread waits only if the queue is empty, and stops only if the runtime is closing and no task is left. So each ready task is polled, if
+**6. Every ready task gets its turn.** There are two parts.
 
-- some thread of the runtime keeps getting time from Linux,
+*No worker sleeps on a job.* `none_waits` is an invariant of `Shelf`: if the worker's bell is there, the queue is empty and the runtime isn't over. A push takes the bell out in the same step that puts the job in. The bell is then an `Owed`, which has no `Drop`, so the compiler refuses code that doesn't ring it.
+
+*Every job in a queue is run in the end, whatever the thieves do*: `EveryJobRuns` in [Stealing.antt](core/specs/Stealing.antt). It is about every endless history of a model, whose steps are the calls of `push`, `next`, `steal` and `land` for any number of workers. The history has to be a fair one:
+
+- each worker that isn't searching looks at its queue again, unless thieves have emptied it, and
+- each search for something to steal ends.
+
+The theorem doesn't say who steals from whom, when, or how much, so no choice of those can starve a task. It needs stolen jobs to go in front of what came to the thief's queue meanwhile. If they went behind, a job could be stolen for ever and never run.
+
+The code gives such a history, if
+
+- the threads of the runtime keep getting time from Linux,
 - each poll of another task returns, and so does each drop of another task's future, and
-- whoever holds the queue's lock gets time, and the lock then goes to each thread that waits for it.
+- whoever holds a queue's lock gets time, and the lock then goes to each thread that waits for it.
 
 **7. No panic, no deadlock, and an end.**
 
-- The runtime's own steps never panic: `core` as a whole, and queueing, waking, canceling and closing in `executor.rt` and `task.rt`. Rattle's panics end the process, so a panic in *your* future ends the process too.
+- The runtime's own steps never panic: `core` as a whole, and queueing, stealing, waking, canceling and closing in `executor.rt` and `task.rt`. Rattle's panics end the process, so a panic in *your* future ends the process too.
 - Every lock is a `Lock` from [lock.rt](runtime/src/lock.rt). It takes only work that is proved to end and never to panic, whatever call it is part of. Taking a lock, waking a task and dropping a future have no such proof, so none of them can happen while a thread holds a lock. So a thread never holds two locks, and no holder waits for anything.
-- Once the pool is closing it takes no new task, and the list of tasks only shrinks: `CloseIsFinal`. `close` cancels all that are in the list. Each of them is taken once more at most, and then leaves the list. When it is empty, every thread stops.
+- Each worker has a list of the tasks that were started there. Once a list is closing it takes no new task, and only shrinks: `CloseIsFinal` in [TasksHistory.antt](core/specs/TasksHistory.antt). `close` cancels all that are in it. Each of them is taken once more at most, and then leaves the list.
+- Each list says exactly once that it is closed and empty, by the contracts of `close` and `remove` in [tasks.rt](core/src/tasks.rt). After the last one, every worker is told to stop. A worker that is told so doesn't sleep any more: `none_waits` again.
 - So a shutdown ends, if the polls that run then return, and the drops of the tasks' futures do.
 
 ## What this rests on
@@ -75,20 +92,21 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 | E9 | An event ends a wait that has already begun |
 | E10 | Events that don't fit in the buffer are reported by the next waits |
 
-**B. Linux's threads.** Its scheduler is fair in the sense of promise 6, and `Condvar`, which is the library's, wakes whoever listened before the notice. The library proves that its `Condvar` is safe, and only tests that it wakes.
+**B. Linux's threads.** Its scheduler is fair in the sense of promise 6. `Thread::unpark` ends the thread's `park`, or its next one, and `Condvar` wakes whoever listened before the notice. Both are the library's, which proves that they are safe, and only tests that they wake.
 
 **C. One `unsafe` call,** in `Reactor::new`. It says that the descriptor that `epoll_create1` has just returned belongs to nobody else.
 
 **D. That the pieces are put together right.** Each theorem is about the methods of one piece, by their contracts. That the pieces make the whole promise is an argument in words, for 4, 6 and 7:
 
 - that `Job::run` drops the future of a canceled task, and that `Runtime`'s `Drop` closes the pool, joins each thread and then stops the reactor, is plain from the code and tested, but no single theorem says it;
-- that a history of calls under one lock is a sequence is what a lock means, and the logic has no statement of it here.
+- that a history of calls under one lock is a sequence is what a lock means, and the logic has no statement of it here;
+- that the steps of the model behind `EveryJobRuns` are what `Shelf`'s contracts and `Shared::work` do is seen by reading them side by side. There is no theorem that the running threads are such a history.
 
 **E. Memory and threads.** Running out of memory, or failing to start a thread in `Runtime::new`, ends the process.
 
 ## Limits
 
-- After 2^64 - 1 tasks, the runtime refuses more, and `spawn` gives a handle that says `Canceled`.
+- After 2^64 - 1 tasks that were started by one worker, that worker refuses more, and `spawn` gives a handle that says `Canceled`.
 - After 2^64 - 1 timers, two timers with the same time may share an entry, and then one of them may not wake.
 - A `JoinHandle::wait` blocks its thread. Called from a task, it can deadlock the runtime, like any other call that blocks.
 - Two tasks can deadlock each other if each awaits the other. The runtime doesn't look for that.

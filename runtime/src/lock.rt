@@ -17,6 +17,7 @@ pub(crate) struct Lock<T: HasKey> {
 }
 
 impl<T: HasKey> Lock<T> {
+    #[never_panics]
     pub(crate) fn new(value: T) -> Lock<T>
         ensures { result.value.first ≡ value }
     {

@@ -1,0 +1,56 @@
+-- All that can happen to a list of tasks, and what holds of every history.
+--
+-- `Moves` is in the contracts of `Tasks`' methods, so each call of the real code is one of these steps. The list's lock
+-- puts the calls in some order, and that order is its history.
+from Rattle.async_core.specs.Tables use Puts, held
+from Rattle.async_core.types use tasks-Tasks as Tasks
+from RattleGenerated.Prelude use None, Some, ℕ, ◌+◌, ◌≡◌
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+
+pub data Event (H : Type 0) : Type 0 where
+  -- A new task, with its number and its handle.
+  admitted : ℕ → H → Event H
+  -- A new task that the list gave back.
+  refused : Event H
+  -- A task is done.
+  removed : ℕ → Event H
+  -- The runtime shuts down.
+  closed : Event H
+
+mod _ {H : Type 0} where
+  abbrev pub Moves : Event H → (old new : Tasks H) → Type 0
+  Moves (admitted id handle) old new =
+      (id ≡ old.next_id) × (old.is_closing ≡ false) × (new.is_closing ≡ false) × (new.next_id ≡ old.next_id + 1)
+      × Puts id (Some handle) old.live new.live
+  Moves refused old new = new ≡ old
+  Moves (removed id) old new =
+      (new.is_closing ≡ old.is_closing) × (new.next_id ≡ old.next_id)
+      × Puts id None old.live new.live
+  Moves closed old new =
+      (new.is_closing ≡ true) × (new.live ≡ old.live) × (new.next_id ≡ old.next_id)
+
+  unfoldable pub History : List (Event H) → (old new : Tasks H) → Type 0
+  History [] old new = new ≡ old
+  History (event ∷ later) old new = (next : Tasks H) × Moves event old next × History later next new
+
+  -- How many new tasks the list took.
+  unfoldable pub admissions : List (Event H) → ℕ
+  admissions [] = 0
+  admissions (admitted _ _ ∷ later) = 1 + admissions later
+  admissions (refused ∷ later) = admissions later
+  admissions (removed _ ∷ later) = admissions later
+  admissions (closed ∷ later) = admissions later
+
+mod _ (H : Type 0) where
+  -- Once the list is closing, it takes no task, and it only shrinks.
+  abbrev pub CloseIsFinal : Type 0
+  CloseIsFinal = (old new : Tasks H) (events : List (Event H)) → History events old new
+      → old.is_closing ≡ true
+      → (new.is_closing ≡ true) × (admissions events ≡ 0)
+        × ((key : ℕ) → held key old.live ≡ None → held key new.live ≡ None)
+
+  -- Tasks never share a number.
+  abbrev pub NumbersAreNew : Type 0
+  NumbersAreNew = (old new : Tasks H) (events : List (Event H)) → History events old new
+      → new.next_id ≡ old.next_id + admissions events

@@ -1,43 +1,141 @@
-//! What the threads share: the tasks, and the reactor.
+//! What the threads share: a queue for each worker, the lists of tasks, and the reactor.
+//!
+//! A job is safe with any worker, since a worker sleeps only while its own queue is empty: `none_waits` in
+//! `core/src/shelf.rt`. So which queue a job joins, who steals from whom, and who is woken to steal are free choices.
+//! `place`, `turn`, `sleepers`, `searching` and `count` are there only to make good ones, and a wrong value in them
+//! costs time and nothing else.
 
+use crate::lock::Lock;
 use crate::reactor::Reactor;
 use crate::task::{Boxed, Job, Task, Woken};
-use crate::lock::Lock;
-use async_core::pool::{Next, Pool, Refused};
-use std::sync::{Arc, Condvar};
+use async_core::place;
+use async_core::shelf::{Next, Owed, Shelf};
+use async_core::tasks::Tasks;
+use std::hint;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::thread::{self, Thread};
 use std::vec::Vec;
+
+/// How often a worker looks at the other queues before it sleeps.
+const ROUNDS: u32 = 8;
+
+/// How many jobs in a row from outside go to the same busy worker.
+const RUN: usize = 32;
+
+static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Drop)]
+#[repr(align(128))]
+struct Worker {
+    shelf: Lock<Shelf<Job, Thread>>,
+    /// How many jobs there were in the queue a moment ago.
+    count: AtomicUsize,
+    /// The tasks that were started here.
+    tasks: Lock<Tasks<Arc<Task>>>,
+}
 
 #[derive(Drop)]
 pub(crate) struct Shared {
-    pool: Lock<Pool<Job, Arc<Task>>>,
-    changed: Condvar,
+    workers: Vec<Worker>,
+    /// How many lists of tasks may still get one, or have one.
+    open: AtomicUsize,
+    runtime: u64,
+    /// A bit for each worker that may be asleep.
+    sleepers: AtomicU64,
+    /// How many workers look for a job to steal.
+    searching: AtomicUsize,
+    turn: AtomicUsize,
     pub(crate) reactor: Reactor,
+    ghost some: { 0 < length workers },
+}
+
+#[partial]
+#[never_panics]
+fn ring(bell: Option<Owed<Thread>>) {
+    if let Some(Owed(sleeper)) = bell {
+        sleeper.unpark();
+    }
+}
+
+#[never_panics]
+fn bit(worker: usize) -> u64 {
+    1 << (worker % 64)
+}
+
+impl Worker {
+    #[never_panics]
+    fn new() -> Worker {
+        Worker { shelf: Lock::new(Shelf::new()), count: AtomicUsize::new(0), tasks: Lock::new(Tasks::new()) }
+    }
+
+    /// Also says whether other jobs wait there.
+    #[partial]
+    #[never_panics]
+    fn push(&self, job: Job) -> bool {
+        let (bell, count) = self.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { (shelf.push(job), shelf.len()) });
+        self.count.store(count, Ordering::Relaxed);
+        ring(bell);
+        count > 1
+    }
+
+    #[partial]
+    #[never_panics]
+    fn next(&self) -> Next<Job> {
+        let (next, count) = self.shelf.with(|shelf| total_if { ⊤ } panics_only_if { ⊥ } { (shelf.next(), shelf.len()) });
+        self.count.store(count, Ordering::Relaxed);
+        next
+    }
 }
 
 impl Shared {
-    pub(crate) fn new(reactor: Reactor) -> Shared {
-        Shared { pool: Lock::new(Pool::new()), changed: Condvar::new(), reactor }
+    /// There is always at least one worker.
+    #[partial]
+    #[never_panics]
+    pub(crate) fn new(count: usize, reactor: Reactor) -> Shared {
+        let mut workers = Vec::new();
+        workers.push(Worker::new());
+        while workers.len() < count {
+            workers.push(Worker::new());
+        }
+        Shared {
+            open: AtomicUsize::new(workers.len()),
+            workers,
+            runtime: NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed),
+            sleepers: AtomicU64::new(0),
+            searching: AtomicUsize::new(0),
+            turn: AtomicUsize::new(0),
+            reactor,
+        }
     }
 
-    /// If the runtime is shutting down, this drops the future at once.
+    #[never_panics]
+    pub(crate) fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    #[never_panics]
+    fn worker(&self, index: usize) -> &Worker {
+        &self.workers[index % self.workers.len()]
+    }
+
+    /// This thread's number, if it is a worker of this runtime.
     #[partial]
-    #[unconfined]
-    pub(crate) fn spawn(&self, future: Boxed) -> Option<Arc<Task>> {
-        let mut future = future;
-        loop {
-            let id = self.pool.with(|pool| total_if { ⊤ } panics_only_if { ⊥ } { pool.next_id() });
-            let job = Job::new(id, future);
-            let task = job.task.clone();
-            let handle = task.clone();
-            match self.pool.with(move |pool| total_if { ⊤ } panics_only_if { ⊥ } { pool.admit(id, handle, job) }) {
-                Ok(()) => {
-                    self.changed.notify_one();
-                    return Some(task);
-                }
-                // Another thread took the number first.
-                Err((true, Refused(job, _handle))) => future = job.future,
-                Err((false, _refused)) => return None,
-            }
+    #[never_panics]
+    fn me(&self) -> Option<usize> {
+        let (runtime, index) = place::get()?;
+        if runtime == self.runtime { Some(index) } else { None }
+    }
+
+    /// Where a job from outside goes: to a worker that sleeps, or else to each in turn.
+    #[partial]
+    #[never_panics]
+    fn place(&self) -> usize {
+        let sleepers = self.sleepers.load(Ordering::Relaxed);
+        if sleepers != 0 {
+            sleepers.trailing_zeros() as usize
+        } else {
+            self.turn.fetch_add(1, Ordering::Relaxed) / RUN
         }
     }
 
@@ -45,8 +143,54 @@ impl Shared {
     #[never_panics]
     pub(crate) fn push(&self, woken: Woken) {
         let Woken(job) = woken;
-        self.pool.with(move |pool| total_if { ⊤ } panics_only_if { ⊥ } { pool.push(job) });
-        self.changed.notify_one();
+        let place = match self.me() {
+            Some(me) => me,
+            None => self.place(),
+        };
+        if self.worker(place).push(job) {
+            self.call_thief();
+        }
+    }
+
+    /// Wakes a worker that sleeps, so that it comes to steal, unless one is looking already.
+    #[partial]
+    #[never_panics]
+    fn call_thief(&self) {
+        let sleepers = self.sleepers.load(Ordering::Relaxed);
+        if sleepers == 0 || self.searching.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        let index = sleepers.trailing_zeros() as usize;
+        if self.sleepers.fetch_and(!bit(index), Ordering::Relaxed) & bit(index) != 0 {
+            ring(self.worker(index).shelf.with(Shelf::take_bell));
+        }
+    }
+
+    /// If the runtime is shutting down, this drops the future at once.
+    #[partial]
+    #[unconfined]
+    pub(crate) fn spawn(self: &Arc<Self>, future: Boxed) -> Option<Arc<Task>> {
+        let mut future = future;
+        let home = match self.me() {
+            Some(me) => me,
+            None => self.place(),
+        };
+        let tasks = &self.worker(home).tasks;
+        loop {
+            let id = tasks.with(|tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.next_id() });
+            let job = Job::new(home, id, future, self);
+            let task = job.task.clone();
+            let handle = task.clone();
+            match tasks.with(move |tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.admit(id, handle) }) {
+                Ok(()) => {
+                    self.push(Woken(job));
+                    return Some(task);
+                }
+                // Another thread took the number first.
+                Err((true, _handle)) => future = job.work.future,
+                Err((false, _handle)) => return None,
+            }
+        }
     }
 
     #[partial]
@@ -60,28 +204,113 @@ impl Shared {
     /// Gives what the list held, since its drop may drop a future.
     #[partial]
     #[never_panics]
-    pub(crate) fn remove(&self, id: u64) -> Option<Arc<Task>> {
-        let (handle, can_stop) = self.pool.with(move |pool| total_if { ⊤ } panics_only_if { ⊥ } { pool.remove(id) });
-        if can_stop {
-            self.changed.notify_all();
+    pub(crate) fn remove(&self, task: &Task) -> Option<Arc<Task>> {
+        let id = task.id;
+        let (handle, is_last) = self.worker(task.home).tasks.with(move |tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.remove(id) });
+        if is_last {
+            self.close_one();
         }
         handle
+    }
+
+    /// One more list is closed and empty. Each says so once, and after the last one every worker can stop.
+    #[partial]
+    #[never_panics]
+    fn close_one(&self) {
+        if self.open.fetch_sub(1, Ordering::AcqRel) == 1 {
+            for worker in &self.workers {
+                ring(worker.shelf.with(Shelf::stop));
+            }
+        }
+    }
+
+    /// Looks once at each of the other queues. What it takes besides the first job goes to this worker's own queue.
+    #[partial]
+    #[never_panics]
+    fn steal(&self, me: usize) -> Option<Job> {
+        for step in 1..self.workers.len() {
+            let victim = self.worker(me.wrapping_add(step));
+            if victim.count.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let (stolen, count) = victim.shelf.with(|shelf| total_if { ⊤ } panics_only_if { ⊥ } { (shelf.steal(), shelf.len()) });
+            victim.count.store(count, Ordering::Relaxed);
+            if let Some((job, stolen)) = stolen {
+                let mine = self.worker(me);
+                let (bell, count) = mine.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { (shelf.land(stolen), shelf.len()) });
+                mine.count.store(count, Ordering::Relaxed);
+                ring(bell);
+                return Some(job);
+            }
+        }
+        None
+    }
+
+    #[partial]
+    #[never_panics]
+    fn steal_soon(&self, me: usize) -> Option<Job> {
+        for _ in 0..ROUNDS {
+            if let Some(job) = self.steal(me) {
+                return Some(job);
+            }
+            for _ in 0..16 {
+                hint::spin_loop();
+            }
+        }
+        None
+    }
+
+    #[partial]
+    #[never_panics]
+    fn search(&self, me: usize) -> Option<Job> {
+        self.searching.fetch_add(1, Ordering::Relaxed);
+        let found = self.steal_soon(me);
+        let is_last = self.searching.fetch_sub(1, Ordering::Relaxed) == 1;
+        // One thief calls the next, while there is something to steal.
+        if is_last && found.is_some() {
+            self.call_thief();
+        }
+        // Nobody was woken for a job that came during the search, so there is one more look.
+        if is_last && found.is_none() { self.steal(me) } else { found }
+    }
+
+    /// Sleeps until somebody has taken the bell, or not at all if there is something to do.
+    #[partial]
+    #[never_panics]
+    fn sleep(&self, me: usize) {
+        let shelf = &self.worker(me).shelf;
+        let bell = thread::current();
+        if shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.rest(bell) }).is_some() {
+            return;
+        }
+        // The bell is there now, so whoever sees this can ring it.
+        self.sleepers.fetch_or(bit(me), Ordering::Relaxed);
+        while !shelf.with(|shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.is_awake() }) {
+            thread::park();
+        }
+        self.sleepers.fetch_and(!bit(me), Ordering::Relaxed);
     }
 
     /// Runs tasks until the runtime has shut down.
     #[partial]
     #[unconfined]
-    pub(crate) fn work(self: &Arc<Self>) {
+    pub(crate) fn work(&self, me: usize) {
+        place::set(self.runtime, me);
+        let mine = self.worker(me);
         loop {
-            let listener = self.changed.listen();
-            match self.pool.with(Pool::next) {
-                Next::Run(job) => {
-                    if let Some(job) = job.run(self) {
-                        self.push(job);
+            let job = match mine.next() {
+                Next::Run(job) => job,
+                Next::Search => match self.search(me) {
+                    Some(job) => job,
+                    None => {
+                        self.sleep(me);
+                        continue;
                     }
-                }
-                Next::Wait => listener.wait(),
+                },
                 Next::Stop => return,
+            };
+            if let Some(job) = job.run(self) {
+                self.push(job);
             }
         }
     }
@@ -90,19 +319,29 @@ impl Shared {
     #[partial]
     #[never_panics]
     pub(crate) fn is_idle(&self) -> bool {
-        let has_tasks = self.pool.with(|pool| total_if { ⊤ } panics_only_if { ⊥ } { pool.has_tasks() });
-        !has_tasks && self.reactor.is_idle()
+        for worker in &self.workers {
+            if worker.tasks.with(|tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.has_tasks() }) {
+                return false;
+            }
+        }
+        self.reactor.is_idle()
     }
 
-    /// Cancels every task, and refuses new ones.
+    /// Cancels every task, and refuses new ones. The caller drops what it gets, since that may drop a future.
     #[partial]
     #[never_panics]
-    pub(crate) fn close(&self) -> Vec<Arc<Task>> {
-        let tasks = self.pool.with(Pool::close);
-        for task in &tasks {
-            self.cancel(task);
+    pub(crate) fn close(&self) -> Vec<Vec<Arc<Task>>> {
+        let mut all = Vec::new();
+        for worker in &self.workers {
+            let (tasks, is_empty) = worker.tasks.with(Tasks::close);
+            for task in &tasks {
+                self.cancel(task);
+            }
+            if is_empty {
+                self.close_one();
+            }
+            all.push(tasks);
         }
-        self.changed.notify_all();
-        tasks
+        all
     }
 }

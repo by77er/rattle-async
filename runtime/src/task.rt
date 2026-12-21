@@ -13,10 +13,19 @@ use std::task::{Context, Poll, Wake, Waker};
 
 pub(crate) type Boxed = PinBox<dyn Future<Output = ()> + Send + Drop>;
 
-/// A task. Its future is in the state while it waits, and otherwise in the task's one `Job`.
+/// What a poll needs: the future, and the waker that every poll of it lends. They go together from thread to thread.
+#[derive(Drop)]
+pub(crate) struct Work {
+    pub(crate) future: Boxed,
+    waker: Waker,
+}
+
+/// A task. Its work is in the state while it waits, and otherwise in the task's one `Job`.
 #[derive(Drop)]
 pub(crate) struct Task {
-    pub(crate) state: Lock<State<Boxed>>,
+    pub(crate) state: Lock<State<Work>>,
+    /// The worker whose list has the task, and the task's number there.
+    pub(crate) home: usize,
     pub(crate) id: u64,
 }
 
@@ -25,16 +34,16 @@ impl Task {
     #[partial]
     #[never_panics]
     fn wake(self: &Arc<Task>) -> Option<Woken> {
-        let (future, token) = self.state.with(State::wake)?;
-        Some(Woken(Job { task: self.clone(), future, token }))
+        let (work, token) = self.state.with(State::wake)?;
+        Some(Woken(Job { task: self.clone(), work, token }))
     }
 
     /// The next thread that gets the job drops the future, and doesn't poll it.
     #[partial]
     #[never_panics]
     pub(crate) fn cancel(self: &Arc<Task>) -> Option<Woken> {
-        let (future, token) = self.state.with(State::cancel)?;
-        Some(Woken(Job { task: self.clone(), future, token }))
+        let (work, token) = self.state.with(State::cancel)?;
+        Some(Woken(Job { task: self.clone(), work, token }))
     }
 }
 
@@ -42,7 +51,7 @@ impl Task {
 #[derive(Drop)]
 pub(crate) struct Job {
     pub(crate) task: Arc<Task>,
-    pub(crate) future: Boxed,
+    pub(crate) work: Work,
     pub(crate) token: Half,
     ghost fits: { IsToken scheduled task.state.value.first.mine token },
 }
@@ -51,28 +60,31 @@ pub(crate) struct Job {
 pub(crate) struct Woken(pub(crate) Job);
 
 impl Job {
-    pub(crate) fn new(id: u64, future: Boxed) -> Job {
+    #[partial]
+    #[unconfined]
+    pub(crate) fn new(home: usize, id: u64, future: Boxed, shared: &Arc<Shared>) -> Job {
         let (state, token) = State::new();
-        Job { task: Arc::new(Task { state: Lock::new(state), id }), future, token }
+        let task = Arc::new(Task { state: Lock::new(state), home, id });
+        let waker = Waker::from(Arc::new(Alarm { task: task.clone(), shared: shared.clone() }));
+        Job { task, work: Work { future, waker }, token }
     }
 
     /// Polls the task once, or drops its future if it is canceled. The job comes back if the task is still ready.
     #[partial]
     #[unconfined]
-    pub(crate) fn run(self, shared: &Arc<Shared>) -> Option<Woken> {
-        let Job { task, mut future, mut token } = self;
+    pub(crate) fn run(self, shared: &Shared) -> Option<Woken> {
+        let Job { task, mut work, mut token } = self;
         let is_canceled = task.state.with(|state| requires { IsToken scheduled state.old.mine token.old } total_if { ⊤ } panics_only_if { ⊥ } { state.begin(&mut token) });
         if !is_canceled {
-            let waker = Waker::from(Arc::new(Alarm { task: task.clone(), shared: shared.clone() }));
-            let mut context = Context::from_waker(&waker);
-            if let Poll::Pending = future.as_mut().poll(&mut context) {
-                let (future, token) = task.state.with(move |state| requires { IsToken running state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.settle(future, token) })?;
-                return Some(Woken(Job { task, future, token }));
+            let mut context = Context::from_waker(&work.waker);
+            if let Poll::Pending = work.future.as_mut().poll(&mut context) {
+                let (work, token) = task.state.with(move |state| requires { IsToken running state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.settle(work, token) })?;
+                return Some(Woken(Job { task, work, token }));
             }
         }
-        drop(future);
+        drop(work);
         task.state.with(move |state| requires { IsToken running state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.finish(token) });
-        let _handle = shared.remove(task.id);
+        let _handle = shared.remove(&task);
         None
     }
 }

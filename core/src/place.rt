@@ -1,0 +1,22 @@
+//! Which worker this thread is. The library makes no promise that reading a thread local ends, so neither does this.
+
+use std::cell::Cell;
+
+std::thread_local! {
+    /// The runtime that this thread works for, or 0, and its number there.
+    static RUNTIME: Cell<u64> = const { Cell::new(0) };
+    static WORKER: Cell<usize> = const { Cell::new(0) };
+}
+
+#[partial]
+pub fn set(runtime: u64, worker: usize) {
+    let _ = WORKER.try_with(|it| it.set(worker));
+    let _ = RUNTIME.try_with(|it| it.set(runtime));
+}
+
+#[partial]
+pub fn get() -> Option<(u64, usize)> {
+    let runtime = RUNTIME.try_with(|it| it.get()).ok()?;
+    let worker = WORKER.try_with(|it| it.get()).ok()?;
+    Some((runtime, worker))
+}

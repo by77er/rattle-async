@@ -1,0 +1,13 @@
+[package]
+name = "bench_tokio"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "=1.54", features = ["rt-multi-thread", "net", "io-util"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[workspace]

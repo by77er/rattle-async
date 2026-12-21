@@ -1,0 +1,28 @@
+-- Each is by induction on the history.
+from Rattle.async_core.specs.TasksHistory use
+    CloseIsFinal, Event, History, Moves, NumbersAreNew, admissions, admitted, closed, refused, removed
+from Rattle.async_core.specs.Tables use held
+from Rattle.async_core.types use tasks-Tasks as Tasks
+from RattleGenerated.Prelude use None, ℕ, ◌+◌, ◌≡◌
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+
+mod _ (H : Type 0) where
+  pub numbers_are_new : NumbersAreNew H
+  unfolding History admissions
+  numbers_are_new old new [] same = grind
+  numbers_are_new old new (admitted _ _ ∷ later) (next, step, rest) = grind (numbers_are_new next new later rest)
+  numbers_are_new old new (refused ∷ later) (next, step, rest) = grind (numbers_are_new next new later rest)
+  numbers_are_new old new (removed _ ∷ later) (next, step, rest) = grind (numbers_are_new next new later rest)
+  numbers_are_new old new (closed ∷ later) (next, step, rest) = grind (numbers_are_new next new later rest)
+
+  pub close_is_final : CloseIsFinal H
+  unfolding History admissions
+  close_is_final old new [] same is = grind
+  close_is_final old new (admitted _ _ ∷ later) (next, step, rest) is = absurd (grind only (step, is))
+  close_is_final old new (refused ∷ later) (next, step, rest) is =
+      grind (close_is_final next new later rest (grind only (step, is)))
+  close_is_final old new (removed _ ∷ later) (next, step, rest) is =
+      grind (close_is_final next new later rest (grind only (step, is)))
+  close_is_final old new (closed ∷ later) (next, step, rest) is =
+      grind (close_is_final next new later rest (grind only (step, is)))

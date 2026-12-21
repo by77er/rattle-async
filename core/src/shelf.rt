@@ -1,0 +1,193 @@
+//! One worker's queue, and the bell that wakes it.
+//!
+//! A worker that finds nothing to do leaves its bell here before it sleeps, and whoever brings a job gets the bell. The
+//! invariant `none_waits` says that a worker which sleeps has no job here. So a wake-up can't be lost.
+//!
+//! Nothing here asks that a job can be dropped. So the compiler would refuse a path that loses one.
+
+ghost { from Rattle.async_core.types use Run, Search, Stop };
+ghost { from native.List use length };
+
+use std::cell::HasKey;
+use std::collections::VecDeque;
+use std::mem;
+
+/// `J` is a task that is ready, and `B` wakes the worker.
+#[derive(Drop)]
+pub struct Shelf<J, B> {
+    jobs: VecDeque<J>,
+    /// It is here just while the worker sleeps, or is about to.
+    sleeper: Option<B>,
+    /// Every task is done, and none will come.
+    is_over: bool,
+    ghost none_waits: { (sleeper ≡ None) ⊎ ((jobs ≡ []) × (is_over ≡ false)) },
+}
+
+impl<J, B> HasKey for Shelf<J, B> {
+    ghost Key = { ⊤ };
+    ghost key = { λ _. tt };
+}
+
+/// What the worker has to do next.
+pub enum Next<J> {
+    Run(J),
+    /// Its queue is empty, but another one may not be.
+    Search,
+    Stop,
+}
+
+/// The bell of a worker that has to be woken. It has no `Drop`, so the compiler refuses code that forgets to.
+pub struct Owed<B>(pub B);
+
+/// Jobs from another worker's queue. It has no `Drop`, so the compiler refuses code that forgets to `land` them.
+pub struct Stolen<J>(pub VecDeque<J>);
+
+impl<J, B> Shelf<J, B> {
+    pub fn new() -> Shelf<J, B>
+        ensures { result.jobs ≡ [] }
+    {
+        Shelf { jobs: VecDeque::new(), sleeper: None, is_over: false }
+    }
+
+    pub fn push(&mut self, job: J) -> Option<Owed<B>>
+        ensures puts { self.new.jobs ≡ self.old.jobs ++ [ job ] }
+        ensures same { self.new.is_over ≡ self.old.is_over }
+    {
+        let bell = self.take_bell();
+        self.jobs.push_back(job);
+        bell
+    }
+
+    /// The job that has been here for the longest time.
+    pub fn next(&mut self) -> Next<J>
+        ensures {
+            elim result [
+                | Run job ↦ self.old.jobs ≡ job ∷ self.new.jobs
+                | Search ↦ (self.new ≡ self.old) × (self.old.jobs ≡ [])
+                | Stop ↦ (self.new ≡ self.old) × (self.old.jobs ≡ []) × (self.old.is_over ≡ true)
+            ]
+        }
+    {
+        match self.jobs.pop_front() {
+            Some(job) => Next::Run(job),
+            None if self.is_over => Next::Stop,
+            None => Next::Search,
+        }
+    }
+
+    /// Leaves the bell here, and then the worker may sleep. If there is something to do, the bell comes back.
+    pub fn rest(&mut self, bell: B) -> Option<B>
+        ensures same { (self.new.jobs ≡ self.old.jobs) × (self.new.is_over ≡ self.old.is_over) }
+        ensures rests { result ≡ None → self.new.sleeper ≡ Some bell }
+        ensures refuses { ((self.old.jobs ≡ []) × (self.old.is_over ≡ false) → ⊥) → result ≡ Some bell }
+    {
+        if self.jobs.is_empty() && !self.is_over {
+            mem::replace(&mut self.sleeper, Some(bell))
+        } else {
+            Some(bell)
+        }
+    }
+
+    pub fn is_awake(&self) -> bool
+        ensures { result ≡ true → self.now.sleeper ≡ None }
+    {
+        self.sleeper.is_none()
+    }
+
+    /// Wakes the worker for no job here, so that it looks for one to steal.
+    pub fn take_bell(&mut self) -> Option<Owed<B>>
+        ensures same { (self.new.jobs ≡ self.old.jobs) × (self.new.is_over ≡ self.old.is_over) }
+        ensures wakes { self.new.sleeper ≡ None }
+        ensures gives { elim result [ | Some owed ↦ self.old.sleeper ≡ Some owed.field-0 | None ↦ self.old.sleeper ≡ None ] }
+    {
+        match mem::replace(&mut self.sleeper, None) {
+            Some(bell) => Some(Owed(bell)),
+            None => None,
+        }
+    }
+
+    /// Takes the older half, rounded up. The order is kept, so a stolen job is as near to the front as before.
+    pub fn steal(&mut self) -> Option<(J, Stolen<J>)>
+        ensures {
+            elim result [
+                | Some (job, stolen) ↦ job ∷ (stolen.field-0 ++ self.new.jobs) ≡ self.old.jobs
+                | None ↦ (self.old.jobs ≡ []) × (self.new.jobs ≡ [])
+            ]
+        }
+    {
+        let mut taken = split_half(&mut self.jobs);
+        match taken.pop_front() {
+            Some(job) => Some((job, Stolen(taken))),
+            None => {
+                taken.destroy_empty();
+                None
+            }
+        }
+    }
+
+    /// Puts stolen jobs before those that came in the meantime. Behind them, a job could be stolen again and again, and
+    /// never run: see `EveryJobRuns`.
+    pub fn land(&mut self, stolen: Stolen<J>) -> Option<Owed<B>>
+        ensures puts { self.new.jobs ≡ stolen.field-0 ++ self.old.jobs }
+        ensures same { self.new.is_over ≡ self.old.is_over }
+    {
+        let bell = self.take_bell();
+        let Stolen(jobs) = stolen;
+        put_first(&mut self.jobs, jobs);
+        bell
+    }
+
+    /// Every task is done, so the worker can stop.
+    pub fn stop(&mut self) -> Option<Owed<B>>
+        ensures { (self.new.jobs ≡ self.old.jobs) × (self.new.is_over ≡ true) }
+    {
+        let bell = self.take_bell();
+        self.is_over = true;
+        bell
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.jobs }
+    {
+        self.jobs.len()
+    }
+}
+
+/// The front of the queue. Nothing is lost, doubled or reordered.
+fn split_half<J>(queue: &mut VecDeque<J>) -> VecDeque<J>
+    ensures kept { result ++ queue.new ≡ queue.old }
+    ensures half { length result ≡ length queue.old - length queue.old / 2 }
+{
+    let mut taken = VecDeque::new();
+    let mut left = queue.len() - queue.len() / 2;
+    while left > 0 {
+        match queue.pop_front() {
+            Some(job) => taken.push_back(job),
+            None => unreachable!(),
+        }
+        left -= 1;
+    }
+    taken
+}
+
+fn move_all<J>(queue: &mut VecDeque<J>, mut jobs: VecDeque<J>)
+    ensures { queue.new ≡ queue.old ++ jobs }
+{
+    let mut left = jobs.len();
+    while left > 0 {
+        match jobs.pop_front() {
+            Some(job) => queue.push_back(job),
+            None => unreachable!(),
+        }
+        left -= 1;
+    }
+    jobs.destroy_empty();
+}
+
+fn put_first<J>(queue: &mut VecDeque<J>, mut jobs: VecDeque<J>)
+    ensures { queue.new ≡ jobs ++ queue.old }
+{
+    let later = mem::replace(queue, VecDeque::new());
+    move_all(&mut jobs, later);
+    mem::replace(queue, jobs).destroy_empty();
+}

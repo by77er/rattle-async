@@ -1,10 +1,10 @@
 pub mod Clones
-pub mod PoolHistories
+pub mod Lists
+pub mod Rules
 pub mod Slots
+pub mod Stealing
+pub mod TableGoals
 pub mod TaskHistories
-from Rattle.async_core.crate.proofs.Clones use clones_empty, clones_full, clones_start, pointed, unpointed
-from Rattle.async_core.crate.proofs.Slots use at_last, at_longer, at_set, in_bounds
-from Rattle.core.specs.Lemmas.Auto use auto
-
-pub ruleset default_tactic = (auto, in_bounds, at_set, at_last, at_longer, pointed, unpointed,
-    clones_start, clones_full, clones_empty)
+pub mod TasksHistories
+pub from Rattle.async_core.crate.proofs.Rules use default_tactic
+pub from Rattle.async_core.crate.proofs.TableGoals use *
