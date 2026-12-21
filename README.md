@@ -27,29 +27,31 @@ async fn serve(handle: Handle) -> io::Result<()> {
 | 1. No memory errors or data races | **Proved** | Everywhere, by Rattle | Rattle; one `unsafe` call (C) |
 | 2. At most one thread polls a task, and none after its end | **Proved** | `PollsAreApart`, `EndIsFinal`, and ownership of the future | – |
 | 2. A joiner gets exactly its task's result, once | **Proved** | `IsResultOf` in `runtime/src/join.rt` | – |
-| 3. No queue or thief loses, repeats or invents a task | **Proved** of each step | `core/src/shelf.rt`, and `Stolen` has no `Drop` | – |
+| 3. No queue or thief loses, repeats or invents a task | **Proved** of each step | `core/src/shelf.rt`, and `Stolen` and `Held` have no `Drop` | – |
 | 4. A cancel sticks, and no poll begins after it | **Proved** | `CancelSticks` | – |
 | 4. Forgetting a timer or a socket removes just that entry | **Proved** | `core/src/timers.rt`, `core/src/sources.rt` | – |
 | 4. A canceled task's cleanup runs once and leaves nothing | Pieces proved, whole tested | Above, and `tests/stress` | The code that joins the pieces (D) |
 | 5. A wake during or after a poll leads to another poll | **Proved** of the task | `NoWakeIsLost`, and `Woken` has no `Drop` | Promise 6 for the poll to happen |
 | 5. An event between a try and a wait isn't lost | **Proved** | `core/src/direction.rt` | That `epoll` reports it (A) |
 | 6. No worker sleeps while its queue has a task | **Proved** | `none_waits` in `core/src/shelf.rt`, and `Owed` has no `Drop` | – |
-| 6. Every ready task is polled in the end, whoever steals | **Proved** of a model of the queues | `EveryJobRuns` | Fair threads, and other polls return (B). That the code follows the model (D) |
+| 6. No worker sleeps without a last look, or ends early | **Proved** | `Turn`, `Tired` and `Asleep` have no `Drop` | – |
+| 6. Every ready task is polled in the end, whoever steals or sleeps | **Proved** of every history of the queues' real contracts | `EveryReadyTaskRuns` | Fair threads, and other polls return (B). That calls under locks are a history (D) |
 | 7. The runtime's own steps never panic | **Proved** | All of `core`; queueing, waking and canceling in `runtime` | – |
 | 7. No work under a lock waits, panics or runs your code | **Proved** | `runtime/src/lock.rt` | – |
-| 7. So no deadlock among the runtime's locks | Argued from the line above | `SPEC.md` | Fair threads (B) |
+| 7. So no deadlock among the runtime's locks | Follows from the line above, in words | `SPEC.md` | Fair threads (B) |
 | 7. After a shutdown begins, no task is added | **Proved** | `CloseIsFinal` | – |
-| 7. Each list of tasks says once that it is closed and empty | **Proved** | `core/src/tasks.rt` | – |
-| 7. A shutdown ends | Argued from the above, tested | `SPEC.md`, `tests/stress` | Running polls and drops return (B, D) |
+| 7. The workers are stopped only after every list is closed and empty, and then they are | **Proved** | `Finished`, `Emptied` and `Over` in `core/src/tasks.rt` have no `Drop` | – |
+| 7. A worker stops once its queue is closed and stays empty | **Proved** of every history of the queues' real contracts | `EveryWorkerStops` | As for `EveryReadyTaskRuns` |
+| 7. A shutdown as a whole ends | Argued from the lines above, tested | `SPEC.md`, `tests/stress` | Running polls and drops return (B, D) |
 | `epoll` does what the reactor assumes | Tested against the kernel | `tests/kernel` | – |
 
-**What is missing.** There is no single theorem about the whole running system. `EveryJobRuns` speaks of endless histories, but of a model. Rattle's logic describes each function by what it does, and not by what several threads do forever, so that the threads follow the model is in words.
+**What is missing.** There is no theorem about running threads. Rattle's logic describes each call by what it does, and not by what several threads do forever. So the theorems about histories take the steps from the code's contracts, but two things are in words: that calls under one lock happen one after the other, and that a worker that can go on does. A worker that hangs would break the second, and no proof here would notice.
 
 There are no axioms, no starred clauses and no skipped goals.
 
 ### Do the proofs say anything?
 
-`tests/mutations.py` breaks the code in 30 ways, one at a time, such as losing a wake, taking the newest job first, or waking a task under a lock. The compiler or a proof refuses each one.
+`tests/mutations.py` breaks the code in 51 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
 
 ## Building
 

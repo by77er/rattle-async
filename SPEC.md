@@ -52,25 +52,26 @@ For sockets the same is in the contracts of [Direction](core/src/direction.rt): 
 
 *No worker sleeps on a job.* `none_waits` is an invariant of `Shelf`: if the worker's bell is there, the queue is empty and the runtime isn't over. A push takes the bell out in the same step that puts the job in. The bell is then an `Owed`, which has no `Drop`, so the compiler refuses code that doesn't ring it.
 
-*Every job in a queue is run in the end, whatever the thieves do*: `EveryJobRuns` in [Stealing.antt](core/specs/Stealing.antt). It is about every endless history of a model, whose steps are the calls of `push`, `next`, `steal` and `land` for any number of workers. The history has to be a fair one:
+*Every job in a queue is run in the end, whatever the thieves do and whoever sleeps*: `EveryReadyTaskRuns` in [Workers.antt](core/specs/Workers.antt). It is about every endless history of all queues and workers. A step is one call of a method of `Shelf`, and what it does to the queue is that method's own contract, by the same definitions in [Shelves.antt](core/specs/Shelves.antt). What a worker may do next is a value that the method before gave it: `Turn`, `Held`, `Search`, `Stolen`, `Tired` or `Asleep`. None has a `Drop`, and no other file can make one, so the compiler refuses a worker that leaves the loop that the theorem is about.
 
-- each worker that isn't searching looks at its queue again, unless thieves have emptied it, and
-- each search for something to steal ends.
-
-The theorem doesn't say who steals from whom, when, or how much, so no choice of those can starve a task. It needs stolen jobs to go in front of what came to the thief's queue meanwhile. If they went behind, a job could be stolen for ever and never run.
-
-The code gives such a history, if
+The history has to be a fair one: a worker that can do something does it in the end. One that sleeps can as soon as its bell is gone. That is so if
 
 - the threads of the runtime keep getting time from Linux,
 - each poll of another task returns, and so does each drop of another task's future, and
 - whoever holds a queue's lock gets time, and the lock then goes to each thread that waits for it.
+
+The theorem also takes it that nobody pushes to a queue after all is over. Promise 7 says why.
+
+It doesn't say who steals from whom, when, or how much, so no choice of those can starve a task. It needs stolen jobs to go in front of what came to the thief's queue meanwhile. If they went behind, a job could be stolen for ever and never run.
 
 **7. No panic, no deadlock, and an end.**
 
 - The runtime's own steps never panic: `core` as a whole, and queueing, stealing, waking, canceling and closing in `executor.rt` and `task.rt`. Rattle's panics end the process, so a panic in *your* future ends the process too.
 - Every lock is a `Lock` from [lock.rt](runtime/src/lock.rt). It takes only work that is proved to end and never to panic, whatever call it is part of. Taking a lock, waking a task and dropping a future have no such proof, so none of them can happen while a thread holds a lock. So a thread never holds two locks, and no holder waits for anything.
 - Each worker has a list of the tasks that were started there. Once a list is closing it takes no new task, and only shrinks: `CloseIsFinal` in [TasksHistory.antt](core/specs/TasksHistory.antt). `close` cancels all that are in it. Each of them is taken once more at most, and then leaves the list.
-- Each list says exactly once that it is closed and empty, by the contracts of `close` and `remove` in [tasks.rt](core/src/tasks.rt). After the last one, every worker is told to stop. A worker that is told so doesn't sleep any more: `none_waits` again.
+- A task leaves its list only for a `Finished`, which only the end of a task gives. Then the token that is needed to queue it is gone. Each list gives an `Emptied` exactly once, when it is closed and empty, and as many of those as there are lists make one `Over`: [tasks.rt](core/src/tasks.rt). Only with that can a worker be told to stop. None of the three has a `Drop`, so none can be forgotten.
+- So when all is over, no job is left, and none can come. That is an argument over all of these types, and not one theorem.
+- `EveryWorkerStops` in [Workers.antt](core/specs/Workers.antt): once a worker's queue is closed and stays empty, the worker stops, whatever it is doing, and even if it sleeps.
 - So a shutdown ends, if the polls that run then return, and the drops of the tasks' futures do.
 
 ## What this rests on
@@ -100,7 +101,7 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 
 - that `Job::run` drops the future of a canceled task, and that `Runtime`'s `Drop` closes the pool, joins each thread and then stops the reactor, is plain from the code and tested, but no single theorem says it;
 - that a history of calls under one lock is a sequence is what a lock means, and the logic has no statement of it here;
-- that the steps of the model behind `EveryJobRuns` are what `Shelf`'s contracts and `Shared::work` do is seen by reading them side by side. There is no theorem that the running threads are such a history.
+- that the running threads are a history as `IsRun` in `Workers.antt` wants it: the steps are the real contracts, but that there is such a history, and that it is fair, is about threads and not about one call.
 
 **E. Memory and threads.** Running out of memory, or failing to start a thread in `Runtime::new`, ends the process.
 
