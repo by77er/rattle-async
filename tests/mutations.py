@@ -3,6 +3,9 @@
 
 Run it from the repository's root:  tests/mutations.py [word]
 With a word, it runs only the mutations whose names have it. It changes only a copy of the sources.
+
+One kind of mistake passes, so it isn't here: code that never goes on, such as `loop { thread::park() }` in a worker. The
+theorems assume that a worker that can do something does it in the end.
 """
 
 import concurrent.futures
@@ -61,8 +64,8 @@ MUTATIONS = [
      "            turn = busy.done();", "            let _turn = busy.done();\n            return;"),
     ("a worker sleeps and leaves no bell", EXECUTOR,
      "Haul::Nothing(search) => Err(self.sleep(me, search.give_up())),",
-     "Haul::Nothing(search) => {\n                let _tired = search.give_up();\n                loop {\n"
-     "                    thread::park();\n                }\n            }"),
+     "Haul::Nothing(search) => {\n                let _tired = search.give_up();\n                thread::park();\n"
+     "                Err(Turn(()))\n            }"),
     ("a worker thinks that somebody took its bell", EXECUTOR,
      "Err(still) => asleep = still,", "Err(_still) => return Turn(()),"),
     ("the workers stop after the first list has reported", TASKS, "let is_last = self.left == 1;", "let is_last = true;"),
