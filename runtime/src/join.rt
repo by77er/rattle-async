@@ -1,9 +1,15 @@
 //! How a task's result gets to whoever waits for it.
 
+ghost { from Rattle.rattle_async.specs.Results use IsFor, IsResultOf, Joins };
+ghost { from Rattle.rattle_async.types use Full, Taken };
+
 use crate::executor::Shared;
+use crate::lock::Lock;
 use crate::task::Task;
+use std::cell::{HasKey, Seen};
 use std::future::Future;
-use std::sync::{Arc, Condvar, Mutex};
+use std::mem;
+use std::sync::{Arc, Condvar};
 use std::task::{Context, Poll, Waker};
 
 /// The task was canceled, or the runtime had shut down.
@@ -11,59 +17,142 @@ use std::task::{Context, Poll, Waker};
 pub struct Canceled;
 
 #[derive(Drop)]
-enum Slot<T> {
+enum Content<T> {
     Empty(Option<Waker>),
     Full(Result<T, Canceled>),
     Taken,
 }
 
+/// The result of one future, which has to be one that this future gave.
 #[derive(Drop)]
-pub(crate) struct Cell<T> {
-    slot: Mutex<Slot<T>>,
+#[keyed_by(Future)]
+struct Slot<F: Future<Output = T>, T> {
+    of: Seen<F>,
+    content: Content<T>,
+    ghost exact: { (output : T) → content ≡ Full (Ok output) → IsResultOf F-Future.reaches of.1 output },
+}
+
+/// The key is the future as it was before its first poll.
+impl<F: Future<Output = T>, T> HasKey for Slot<F, T> {
+    ghost Key = { F };
+    ghost key = { λ slot. slot.of.1 };
+}
+
+fn put<T>(place: &mut Content<T>, content: Content<T>)
+    requires { place.old ≡ Taken }
+    ensures { place.new ≡ content }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    match mem::replace(place, content) {
+        Content::Taken => {}
+        Content::Empty(_waker) => unreachable!(),
+        Content::Full(_result) => unreachable!(),
+    }
+}
+
+impl<F: Future<Output = T>, T> Slot<F, T> {
+    fn fill(&mut self, outcome: Result<T, Canceled>) -> Content<T>
+        requires { (output : T) → outcome ≡ Ok output → IsResultOf F-Future.reaches self.old.of.1 output }
+        ensures { (self.new.of ≡ self.old.of) × (result ≡ self.old.content) }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        mem::replace(&mut self.content, Content::Full(outcome))
+    }
+
+    /// Takes the result, if it is there. If not, it stores the waker. It also gives back the waker that it doesn't
+    /// need, since a waker's drop may do anything, and this runs under a lock.
+    fn take(&mut self, waker: Option<Waker>) -> (Option<Result<T, Canceled>>, Option<Waker>)
+        ensures same { self.new.of ≡ self.old.of }
+        ensures exact { (output : T) → result.0 ≡ Some (Ok output) → IsResultOf F-Future.reaches self.old.of.1 output }
+        ensures once {
+            (outcome : _) → result.0 ≡ Some outcome → (self.old.content ≡ Full outcome) × (self.new.content ≡ Taken)
+        }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        match mem::replace(&mut self.content, Content::Taken) {
+            Content::Full(outcome) => (Some(outcome), waker),
+            Content::Empty(old) => {
+                put(&mut self.content, Content::Empty(waker));
+                (None, old)
+            }
+            Content::Taken => (None, waker),
+        }
+    }
+}
+
+#[derive(Drop)]
+#[keyed_by(Future)]
+pub(crate) struct Cell<F: Future<Output = T>, T> {
+    slot: Lock<Slot<F, T>>,
     is_full: Condvar,
 }
 
-impl<T: Drop> Cell<T> {
+impl<F: Future<Output = T>, T> Cell<F, T>
+where
+    T: Drop,
+{
     #[partial]
-    fn fill(&self, result: Result<T, Canceled>) {
-        let old = {
-            let mut slot = self.slot.lock();
-            std::mem::replace(&mut *slot, Slot::Full(result))
-        };
+    fn fill(&self, outcome: Result<T, Canceled>)
+        requires { (output : T) → outcome ≡ Ok output → IsResultOf F-Future.reaches self.now.slot.value.first.of.1 output }
+    {
+        let old = self.slot.with(move |slot|
+            requires { (output : T) → outcome ≡ Ok output → IsResultOf F-Future.reaches slot.old.of.1 output }
+            total_if { ⊤ }
+            panics_only_if { ⊥ }
+        {
+            slot.fill(outcome)
+        });
         self.is_full.notify_all();
-        if let Slot::Empty(Some(waker)) = old {
+        if let Content::Empty(Some(waker)) = old {
             waker.wake();
         }
     }
 
     #[partial]
-    fn take(&self) -> Option<Result<T, Canceled>> {
-        let mut slot = self.slot.lock();
-        match std::mem::replace(&mut *slot, Slot::Taken) {
-            Slot::Full(result) => Some(result),
-            other => {
-                *slot = other;
-                None
-            }
+    fn take(&self, waker: Option<Waker>) -> Option<Result<T, Canceled>>
+        ensures {
+            (output : T) → result ≡ Some (Ok output)
+            → IsResultOf F-Future.reaches self.now.slot.value.first.of.1 output
         }
+    {
+        let (outcome, _waker) = self.slot.with(move |slot| total_if { ⊤ } panics_only_if { ⊥ } { slot.take(waker) });
+        outcome
     }
 }
 
 /// Does the work of a task, and gives its result to the handle. If it is dropped first, the handle gets `Canceled`.
-pub(crate) struct Report<T: Drop> {
-    cell: Option<Arc<Cell<T>>>,
+#[keyed_by(Future)]
+pub(crate) struct Report<F: Future + Drop>
+where
+    F::Output: Drop,
+{
+    cell: Option<Arc<Cell<F, F::Output>>>,
 }
 
-impl<T: Drop> Report<T> {
+impl<F: Future + Drop> Report<F>
+where
+    F::Output: Drop,
+{
     #[partial]
-    fn send(mut self, output: T) {
+    fn send(mut self, output: F::Output)
+        requires {
+            (first : F) × IsFor (λ cell. cell.slot.value.first.of.1) first self.cell
+            × IsResultOf F-Future.reaches first output
+        }
+    {
         if let Some(cell) = self.cell.take() {
             cell.fill(Ok(output));
         }
     }
 }
 
-impl<T: Drop> Drop for Report<T> {
+impl<F: Future + Drop> Drop for Report<F>
+where
+    F::Output: Drop,
+{
     #[partial]
     fn drop(&mut self) {
         if let Some(cell) = self.cell.take() {
@@ -74,29 +163,47 @@ impl<T: Drop> Drop for Report<T> {
 
 #[partial]
 #[unconfined]
-pub(crate) async fn reporting<F: Future + Drop>(future: F, report: Report<F::Output>)
+pub(crate) async fn reporting<F: Future + Drop>(future: F, report: Report<F>)
 where
     F::Output: Drop,
+    requires { IsFor (λ cell. cell.slot.value.first.of.1) future report.cell }
 {
     let output = future.await;
     report.send(output);
 }
 
-/// Waits for a task. If it is dropped, the task goes on.
-#[derive(Drop)]
-pub struct JoinHandle<T> {
-    cell: Arc<Cell<T>>,
+/// Waits for a task that runs an `F`. If it is dropped, the task goes on.
+#[derive_where(Drop)]
+#[keyed_by(Future)]
+pub struct JoinHandle<F: Future + Drop>
+where
+    F::Output: Drop,
+{
+    cell: Arc<Cell<F, F::Output>>,
     task: Option<Arc<Task>>,
     shared: Arc<Shared>,
 }
 
-pub(crate) fn pair<T: Drop>() -> (Report<T>, Arc<Cell<T>>) {
-    let cell = Arc::new(Cell { slot: Mutex::new(Slot::Empty(None)), is_full: Condvar::new() });
+pub(crate) fn pair<F: Future + Drop>(future: &F) -> (Report<F>, Arc<Cell<F, F::Output>>)
+where
+    F::Output: Drop,
+    ensures {
+        IsFor (λ cell. cell.slot.value.first.of.1) future.now result.0.cell
+        × (result.1.slot.value.first.of.1 ≡ future.now)
+    }
+{
+    let slot = Slot { of: Seen::of(future), content: Content::Empty(None) };
+    let cell = Arc::new(Cell { slot: Lock::new(slot), is_full: Condvar::new() });
     (Report { cell: Some(cell.clone()) }, cell)
 }
 
-impl<T: Drop> JoinHandle<T> {
-    pub(crate) fn new(cell: Arc<Cell<T>>, task: Option<Arc<Task>>, shared: Arc<Shared>) -> JoinHandle<T> {
+impl<F: Future + Drop> JoinHandle<F>
+where
+    F::Output: Drop,
+{
+    pub(crate) fn new(cell: Arc<Cell<F, F::Output>>, task: Option<Arc<Task>>, shared: Arc<Shared>) -> JoinHandle<F>
+        ensures { result.cell ≡ cell }
+    {
         JoinHandle { cell, task, shared }
     }
 
@@ -111,35 +218,39 @@ impl<T: Drop> JoinHandle<T> {
     /// Blocks this thread. Only a thread that polls no tasks should call it.
     #[partial]
     #[unconfined]
-    pub fn wait(self) -> Result<T, Canceled> {
+    pub fn wait(self) -> Result<F::Output, Canceled>
+        ensures {
+            (output : F-Output) → result ≡ Ok output
+            → IsResultOf F-Future.reaches self.cell.slot.value.first.of.1 output
+        }
+    {
         loop {
             let listener = self.cell.is_full.listen();
-            if let Some(result) = self.cell.take() {
-                return result;
+            if let Some(outcome) = self.cell.take(None) {
+                return outcome;
             }
             listener.wait();
         }
     }
 }
 
-impl<T: Drop> Future for JoinHandle<T> {
-    type Output = Result<T, Canceled>;
+impl<F: Future + Drop> Future for JoinHandle<F>
+where
+    F::Output: Drop,
+{
+    type Output = Result<F::Output, Canceled>;
+
+    ghost reaches = {
+        λ start now result. Joins F-Future.reaches start.cell.slot.value.first.of.1 now.cell.slot.value.first.of.1 result
+    };
 
     #[partial]
-    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Result<T, Canceled>> {
-        let waker = context.waker().clone();
-        let _old = {
-            let mut slot = self.cell.slot.lock();
-            match std::mem::replace(&mut *slot, Slot::Taken) {
-                Slot::Full(result) => return Poll::Ready(result),
-                Slot::Empty(old) => {
-                    *slot = Slot::Empty(Some(waker));
-                    old
-                }
-                Slot::Taken => None,
-            }
-        };
-        Poll::Pending
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Result<F::Output, Canceled>> {
+        match self.cell.take(Some(context.waker().clone())) {
+            Some(outcome) => Poll::Ready(outcome),
+            None => Poll::Pending,
+        }
     }
 
     #[partial]

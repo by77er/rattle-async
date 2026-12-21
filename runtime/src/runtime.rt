@@ -1,5 +1,7 @@
 //! Starting and stopping a runtime.
 
+ghost { from Rattle.rattle_async.specs.Results use IsResultOf };
+
 use crate::executor::Shared;
 use crate::join::{self, Canceled, JoinHandle};
 use crate::net::TcpListener;
@@ -48,6 +50,7 @@ impl Runtime {
     where
         F: Future + Send + Drop + 'static,
         F::Output: Send + Drop + 'static,
+        ensures { (output : F-Output) → result ≡ Ok output → IsResultOf F-Future.reaches future output }
     {
         self.handle.spawn(future).wait()
     }
@@ -85,12 +88,13 @@ impl Handle {
     /// Starts a task. If the runtime has shut down, the future is dropped, and the handle says `Canceled`.
     #[partial]
     #[unconfined]
-    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F>
     where
         F: Future + Send + Drop + 'static,
         F::Output: Send + Drop + 'static,
+        ensures { result.cell.slot.value.first.of.1 ≡ future }
     {
-        let (report, cell) = join::pair();
+        let (report, cell) = join::pair(&future);
         let task = self.shared.spawn(Box::pin(join::reporting(future, report)));
         JoinHandle::new(cell, task, self.shared.clone())
     }
