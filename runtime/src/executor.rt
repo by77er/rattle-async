@@ -198,13 +198,24 @@ impl Shared {
         let index = sleepers.trailing_zeros() as usize;
         if self.sleepers.fetch_and(!bit(index), Ordering::Relaxed) & bit(index) != 0 {
             let sleeper = self.worker(index);
-            let bell = sleeper.shelf.with(Shelf::take_bell);
-            if bell.is_some() {
-                // It counts as searching from now on, or else every push would wake one more until it is awake.
-                sleeper.is_called.store(true, Ordering::Relaxed);
+            // It counts as searching from now on, or else every push would wake one more until it is awake. The mark comes
+            // before the bell. Otherwise it could wake and sleep again in between, and count as searching while it sleeps.
+            if !sleeper.is_called.swap(true, Ordering::Relaxed) {
                 self.searching.fetch_add(1, Ordering::Relaxed);
             }
+            let bell = sleeper.shelf.with(Shelf::take_bell);
+            if bell.is_none() {
+                self.uncount(sleeper);
+            }
             ring(bell);
+        }
+    }
+
+    /// If the worker was called to search, it doesn't have to any more.
+    #[never_panics]
+    fn uncount(&self, worker: &Worker) {
+        if worker.is_called.load(Ordering::Relaxed) && worker.is_called.swap(false, Ordering::Relaxed) {
+            self.searching.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -348,9 +359,7 @@ impl Shared {
         loop {
             let held = match mine.next(turn, looks) {
                 Next::Run(held) => {
-                    if mine.is_called.load(Ordering::Relaxed) && mine.is_called.swap(false, Ordering::Relaxed) {
-                        self.searching.fetch_sub(1, Ordering::Relaxed);
-                    }
+                    self.uncount(mine);
                     held
                 }
                 Next::Search(search) => match self.search(me, search) {
