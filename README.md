@@ -4,6 +4,8 @@ A small async runtime for [Rattle](https://github.com/anthropics/rattle), a lang
 
 It is built around its proofs, and it steals work: each worker has a queue of its own, and one that runs out takes half of another's. There is no lock-free code. What the proofs need and what is only for speed are kept apart, so a bad guess about whom to wake or where to steal can cost time, but can't lose or starve a task.
 
+**Documentation:** [`rattle_async`](https://by77er.github.io/rattle-doc/rattle_async/0.1.0/rattle_async/) · [`async_core`](https://by77er.github.io/rattle-doc/rattle_async/0.1.0/async_core/), made by [rattle-doc](https://github.com/by77er/rattle-doc): each item's contract and whether it is proved.
+
 ```rust
 #[partial]
 #[unconfined]
