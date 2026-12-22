@@ -20,20 +20,28 @@ pub(crate) struct Work {
     waker: Waker,
 }
 
-/// A task. Its work is in the state while it waits, and otherwise in the task's one `Job`.
+/// A task. Its work is in the state while it waits, and otherwise in the task's one `Job`. It is its own waker, so
+/// that a task is one block less.
 #[derive(Drop)]
 pub(crate) struct Task {
     pub(crate) state: Lock<State<Work>>,
     /// The worker whose list has the task, and the task's number there.
     pub(crate) home: usize,
     pub(crate) id: u64,
+    /// Where a wake-up queues it: the runtime, seen through a trait, since a type can't hold itself through a lock.
+    queue: Arc<dyn Queue>,
+}
+
+/// What a wake-up needs of the runtime.
+pub(crate) trait Queue: Send + Sync + Drop {
+    fn push(&self, woken: Woken);
 }
 
 impl Task {
     /// If the task was idle, the caller has to queue it.
     #[partial]
     #[never_panics]
-    fn wake(self: &Arc<Task>) -> Option<Woken> {
+    fn rouse(self: &Arc<Task>) -> Option<Woken> {
         let (work, token) = self.state.with(State::wake)?;
         Some(Woken(Job { task: self.clone(), work, token }))
     }
@@ -64,8 +72,9 @@ impl Job {
     #[unconfined]
     pub(crate) fn new(home: usize, id: u64, future: Boxed, shared: &Arc<Shared>) -> Job {
         let (state, token) = State::new();
-        let task = Arc::new(Task { state: Lock::new(state), home, id });
-        let waker = Waker::from(Arc::new(Alarm { task: task.clone(), shared: shared.clone() }));
+        let queue: Arc<dyn Queue> = shared.clone();
+        let task = Arc::new(Task { state: Lock::new(state), home, id, queue });
+        let waker = Waker::from(task.clone());
         Job { task, work: Work { future, waker }, token }
     }
 
@@ -104,26 +113,18 @@ fn poll(_task: &Task, _token: &Half, future: &mut Boxed, context: &mut Context<'
     future.as_mut().poll(context)
 }
 
-/// What a task's waker owns.
-#[derive(Drop)]
-struct Alarm {
-    task: Arc<Task>,
-    shared: Arc<Shared>,
-}
-
-impl Alarm {
+impl Task {
     #[partial]
     #[unconfined]
-    #[never_panics]
-    fn sound(&self) {
-        if let Some(job) = self.task.wake() {
-            self.shared.push(job);
+    fn sound(self: &Arc<Task>) {
+        if let Some(job) = self.rouse() {
+            self.queue.push(job);
         }
     }
 }
 
 /// The last waker of a task may drop its future, which may do anything.
-impl Wake for Alarm {
+impl Wake for Task {
     #[partial]
     #[unconfined]
     fn wake(self: Arc<Self>) {

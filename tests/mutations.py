@@ -149,10 +149,10 @@ MUTATIONS = [
      "let (outcome, _waker) = self.slot.with(move |slot| total_if { ⊤ } panics_only_if { ⊥ } { slot.take(waker) });",
      "let outcome = self.slot.with(move |slot| total_if { ⊤ } panics_only_if { ⊥ } { slot.take(waker).0 });"),
     ("a task that was woken isn't queued", TASK,
-     """        if let Some(job) = self.task.wake() {
-            self.shared.push(job);
+     """        if let Some(job) = self.rouse() {
+            self.queue.push(job);
         }""",
-     "        let _job = self.task.wake();"),
+     "        let _job = self.rouse();"),
     ("a job gets the token of another task", TASK,
      "        Job { task, work: Work { future, waker }, token }",
      "        let (_state, other) = State::<Work>::new();\n        let _token = token;\n"

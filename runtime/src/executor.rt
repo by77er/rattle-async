@@ -7,7 +7,7 @@
 
 use crate::lock::Lock;
 use crate::reactor::{Events, Reactor};
-use crate::task::{Boxed, Job, Task, Woken};
+use crate::task::{Boxed, Job, Queue, Task, Woken};
 use async_core::place;
 use async_core::shelf::{Asleep, Bell, Done, Haul, Held, Next, Owed, Ready, Rest, Risen, Search, Shelf, Spare, Tired, Turn};
 use async_core::state::Finished;
@@ -464,5 +464,14 @@ impl Shared {
             all.push(tasks);
         }
         all
+    }
+}
+
+impl Queue for Shared {
+    #[partial]
+    #[unconfined]
+    #[never_panics]
+    fn push(&self, woken: Woken) {
+        Shared::push(self, woken);
     }
 }

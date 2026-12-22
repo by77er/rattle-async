@@ -6,7 +6,8 @@ mod Polls ⦃this_target : ThisTarget⦄ where
 from Rattle.rattle_async.crate.needs use join-impl-Future-for-JoinHandle-F-poll-returns-goal
 from Rattle.std.contracts use
     collections-btree_map-BTreeMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
-    sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden, sync-keyed_mutex-KeyedMutex-read-Hidden, string-String-read-Hidden
+    sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden, sync-keyed_mutex-KeyedMutex-read-Hidden, string-String-read-Hidden,
+    sync-arc-object-ArcDyn-read-Hidden
 from Rattle.rattle_async.specs.Results use IsResultOf
 from RattleGenerated.Prelude use Poll, ◌≡◌
 from std.Path use refl, subst
@@ -23,6 +24,7 @@ pub join-impl-Future-for-JoinHandle-F-poll-returns {𝓁} :
     → ⦃deque : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
     → ⦃mutex : sync-keyed_mutex-KeyedMutex-read-Hidden {𝓁}⦄
     → ⦃kept : sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden {𝓁}⦄
+    → ⦃dyn : sync-arc-object-ArcDyn-read-Hidden {𝓁}⦄
     → join-impl-Future-for-JoinHandle-F-poll-returns-goal {𝓁}
 join-impl-Future-for-JoinHandle-F-poll-returns generics known = record {
   advances = λ start before.
