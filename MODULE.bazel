@@ -1,6 +1,6 @@
 """rattle-async: a small async runtime for Linux on x86-64, written and proved in Rattle."""
 
-module(name = "rattle_async")
+module(name = "rattle_async", version = "0.1.0")
 
 # A checkout of Rattle with its compiler built at build/rattle. Another place can be given with
 # --override_module=rattle=/path/to/rattle/rattle, or by a root module's own local_path_override.

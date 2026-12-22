@@ -76,8 +76,8 @@ tests/mutations.py                                                          # th
 To use it from another Bazel module:
 
 ```starlark
-bazel_dep(name = "rattle_async")
-git_override(module_name = "rattle_async", remote = "https://github.com/by77er/rattle-async.git", commit = "a91e79102e41bffc6fee86b86f174dd1dff606d7")  # or a newer commit of main
+bazel_dep(name = "rattle_async", version = "0.1.0")
+git_override(module_name = "rattle_async", remote = "https://github.com/by77er/rattle-async.git", tag = "v0.1.0")  # or a newer release
 ```
 
 and `@rattle_async//runtime:rattle_async` in a target's `deps`.
@@ -129,6 +129,15 @@ Twenty threads:
 - **More than 64 workers.** `Runtime::new` makes 64 at most.
 - **Threads for blocking work**, `spawn_local`, a runtime on the current thread, channels, `select!`, files, processes, UDP and Unix sockets. Of signals, it has only those a program subscribes to before it starts the runtime.
 - **Other systems than Linux on x86-64.**
+
+## Versioning
+
+Releases follow [semantic versioning](https://semver.org): the version is in `MODULE.bazel`, and each release has a tag
+`vX.Y.Z` and a GitHub release. While the version is 0.x, a minor release (0.1 → 0.2) may break what uses it, and a patch
+release (0.1.0 → 0.1.1) only fixes. The public API is the public items of `@rattle_async//runtime:rattle_async` and
+`@rattle_async//core:async_core`, the contracts on those items, and the labels of those targets. A contract that asks
+more of its caller, or promises less, is a breaking change. Examples, tests and tools may change in any release. So may
+the benchmarks, and `SPEC.md`, which describes the runtime inside.
 
 ## Licence
 
