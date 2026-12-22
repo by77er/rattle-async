@@ -234,23 +234,22 @@ impl Shared {
     #[partial]
     #[unconfined]
     pub(crate) fn spawn(self: &Arc<Self>, future: Boxed) -> Option<Arc<Task>> {
-        let mut future = future;
         let home = self.lists.fetch_add(1, Ordering::Relaxed) % self.workers.len();
-        let tasks = &self.worker(home).tasks;
-        loop {
-            let id = tasks.with(|tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.next_id() });
-            let job = Job::new(home, id, future, self);
-            let task = job.task.clone();
-            let handle = task.clone();
-            match tasks.with(move |tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.admit(id, handle) }) {
-                Ok(()) => {
-                    self.push(Woken(job));
-                    return Some(task);
-                }
-                // Another thread took the number first.
-                Err((true, _handle)) => future = job.work.future,
-                Err((false, _handle)) => return None,
+        let job = Job::new(home, future, self);
+        let task = job.task.clone();
+        let handle = task.clone();
+        // The number is taken, written and admitted under one lock, so no other thread can take it first.
+        let numbered = &task;
+        match self.worker(home).tasks.with(move |tasks| total_if { ⊤ } panics_only_if { ⊥ } {
+            let id = tasks.next_id();
+            numbered.number(id);
+            tasks.admit(id, handle)
+        }) {
+            Ok(()) => {
+                self.push(Woken(job));
+                Some(task)
             }
+            Err(_refused) => None,
         }
     }
 
@@ -268,7 +267,7 @@ impl Shared {
     #[unconfined]
     #[never_panics]
     pub(crate) fn remove(&self, task: &Task, finished: Finished) -> Option<Arc<Task>> {
-        let id = task.id;
+        let id = task.id();
         let (handle, emptied) = self.worker(task.home).tasks.with(move |tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.remove(id, finished) });
         if let Some(emptied) = emptied {
             self.close_one(emptied);

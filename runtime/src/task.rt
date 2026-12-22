@@ -9,6 +9,7 @@ use std::algebra::Half;
 use std::future::Future;
 use std::pin::PinBox;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
 pub(crate) type Boxed = PinBox<dyn Future<Output = ()> + Send + Drop>;
@@ -25,9 +26,10 @@ pub(crate) struct Work {
 #[derive(Drop)]
 pub(crate) struct Task {
     pub(crate) state: Lock<State<Work>>,
-    /// The worker whose list has the task, and the task's number there.
+    /// The worker whose list has the task, and the task's number there. The number is set under the list's lock, when
+    /// the list takes the task, and read when it ends.
     pub(crate) home: usize,
-    pub(crate) id: u64,
+    id: AtomicU64,
     /// Where a wake-up queues it: the runtime, seen through a trait, since a type can't hold itself through a lock.
     queue: Arc<dyn Queue>,
 }
@@ -38,6 +40,20 @@ pub(crate) trait Queue: Send + Sync + Drop {
 }
 
 impl Task {
+    pub(crate) fn id(&self) -> u64
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        self.id.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn number(&self, id: u64)
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        self.id.store(id, Ordering::Relaxed);
+    }
+
     /// If the task was idle, the caller has to queue it.
     #[partial]
     #[never_panics]
@@ -70,10 +86,10 @@ pub(crate) struct Woken(pub(crate) Job);
 impl Job {
     #[partial]
     #[unconfined]
-    pub(crate) fn new(home: usize, id: u64, future: Boxed, shared: &Arc<Shared>) -> Job {
+    pub(crate) fn new(home: usize, future: Boxed, shared: &Arc<Shared>) -> Job {
         let (state, token) = State::new();
         let queue: Arc<dyn Queue> = shared.clone();
-        let task = Arc::new(Task { state: Lock::new(state), home, id, queue });
+        let task = Arc::new(Task { state: Lock::new(state), home, id: AtomicU64::new(0), queue });
         let waker = Waker::from(task.clone());
         Job { task, work: Work { future, waker }, token }
     }
