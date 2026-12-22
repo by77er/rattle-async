@@ -25,6 +25,9 @@ const EPOLLET: u32 = 0x8000_0000;
 /// The number of the bell's events. No socket has it.
 const BELL: u64 = u64::MAX;
 
+/// How many parts the sockets are in.
+const PARTS: u64 = 16;
+
 const EVENTS: usize = 64;
 const EVENT_SIZE: usize = 12;
 
@@ -42,7 +45,9 @@ pub(crate) struct Reactor {
     /// A byte on it ends the wait of the worker that has the seat.
     bell: UnixStream,
     heard: UnixStream,
-    sources: Lock<Sources<Waker>>,
+    /// The sockets, in parts by descriptor, so that the threads that use them seldom wait for each other. A socket's
+    /// number is its number in its part, times `PARTS`, plus the part.
+    sources: [Lock<Sources<Waker>>; 16],
     timers: Lock<Timers<Waker>>,
     start: Instant,
 }
@@ -81,7 +86,7 @@ impl Reactor {
             desk: Lock::new(Desk::new()),
             bell,
             heard,
-            sources: Lock::new(Sources::new()),
+            sources: parts(),
             timers: Lock::new(Timers::new()),
             start: Instant::now(),
         };
@@ -103,11 +108,18 @@ impl Reactor {
     #[partial]
     #[unconfined]
     pub(crate) fn register<S: AsRawFd>(&self, socket: &S) -> io::Result<u64> {
-        let Some(id) = self.sources.with(Sources::add) else {
+        let part = socket.as_raw_fd().cast_unsigned() as u64 % PARTS;
+        let Some(local) = self.part(part).with(Sources::add) else {
             return Err(io::Error::from(io::ErrorKind::OutOfMemory));
         };
+        // So that the number fits, and isn't the bell's.
+        if local >= u64::MAX / PARTS {
+            let _source = self.part(part).with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.remove(local) });
+            return Err(io::Error::from(io::ErrorKind::OutOfMemory));
+        }
+        let id = local * PARTS + part;
         if let Err(error) = self.watch(socket, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, id) {
-            let _source = self.sources.with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.remove(id) });
+            let _source = self.part(id).with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.remove(id / PARTS) });
             return Err(error);
         }
         Ok(id)
@@ -117,18 +129,18 @@ impl Reactor {
     #[unconfined]
     pub(crate) fn deregister<S: AsRawFd>(&self, socket: &S, id: u64) {
         let _ = linux::epoll_ctl_del(self.epoll.as_raw_fd().cast_unsigned(), 2, socket.as_raw_fd().cast_unsigned());
-        let _source = self.sources.with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.remove(id) });
+        let _source = self.part(id).with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.remove(id / PARTS) });
     }
 
     #[partial]
     pub(crate) fn clear(&self, id: u64, side: Side) {
-        self.sources.with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.clear(id, side) });
+        self.part(id).with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.clear(id / PARTS, side) });
     }
 
     /// Whether to try again now. If not, the waker is stored.
     #[partial]
     pub(crate) fn wait(&self, id: u64, side: Side, waker: Waker) -> bool {
-        match self.sources.with(move |sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.wait(id, side, waker) }) {
+        match self.part(id).with(move |sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.wait(id / PARTS, side, waker) }) {
             Wait::Ready(_waker) => true,
             Wait::Stored(_old) => false,
         }
@@ -136,14 +148,21 @@ impl Reactor {
 
     #[partial]
     pub(crate) fn forget(&self, id: u64, side: Side) {
-        let _waker = self.sources.with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.forget(id, side) });
+        let _waker = self.part(id).with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.forget(id / PARTS, side) });
     }
 
     #[partial]
     fn fire(&self, id: u64, side: Side) {
-        if let Some(waker) = self.sources.with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.fire(id, side) }) {
+        if let Some(waker) = self.part(id).with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.fire(id / PARTS, side) }) {
             waker.wake();
         }
+    }
+
+    /// The part that has this socket number, or this part number.
+    #[partial]
+    #[never_panics]
+    fn part(&self, id: u64) -> &Lock<Sources<Waker>> {
+        &self.sources[(id % PARTS) as usize]
     }
 
     /// Nanoseconds since the runtime started.
@@ -157,8 +176,12 @@ impl Reactor {
     #[partial]
     #[never_panics]
     pub(crate) fn is_idle(&self) -> bool {
-        self.sources.with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.is_empty() })
-            && self.timers.with(|timers| total_if { ⊤ } panics_only_if { ⊥ } { timers.is_empty() })
+        for part in &self.sources {
+            if !part.with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.is_empty() }) {
+                return false;
+            }
+        }
+        self.timers.with(|timers| total_if { ⊤ } panics_only_if { ⊥ } { timers.is_empty() })
     }
 
     #[partial]
@@ -288,4 +311,12 @@ impl Reactor {
         let millis = (earliest - now - 1) / 1_000_000 + 1;
         if millis < 0x7fff_ffff { millis as u32 } else { 0x7fff_ffff }
     }
+}
+
+fn parts() -> [Lock<Sources<Waker>>; 16] {
+    [part(), part(), part(), part(), part(), part(), part(), part(), part(), part(), part(), part(), part(), part(), part(), part()]
+}
+
+fn part() -> Lock<Sources<Waker>> {
+    Lock::new(Sources::new())
 }
