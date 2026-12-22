@@ -2,7 +2,7 @@
 //!
 //! A job is safe with any worker, since a worker sleeps only while its own queue is empty: `none_waits` in
 //! `core/src/shelf.rt`. So which queue a job joins, who steals from whom, and who is woken to steal are free choices.
-//! `place`, `turn`, `sleepers`, `searching` and `count` are there only to make good ones, and a wrong value in them
+//! `place`, `turn`, `lists`, `sleepers`, `searching` and `count` are there only to make good ones, and a wrong value in them
 //! costs time and nothing else.
 
 use crate::lock::Lock;
@@ -55,6 +55,9 @@ pub(crate) struct Shared {
     /// How many workers look for a job to steal.
     searching: AtomicUsize,
     turn: AtomicUsize,
+    /// Which list the next task joins. They take turns, so that no list has all of one spawner's tasks: a task's
+    /// list is locked when it starts and again when it ends, by whichever worker ran it.
+    lists: AtomicUsize,
     pub(crate) reactor: Reactor,
     ghost some: { 0 < length workers },
 }
@@ -128,6 +131,7 @@ impl Shared {
             watcher: AtomicU64::new(0),
             searching: AtomicUsize::new(0),
             turn: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
             reactor,
         };
         (shared, turns)
@@ -230,10 +234,7 @@ impl Shared {
     #[unconfined]
     pub(crate) fn spawn(self: &Arc<Self>, future: Boxed) -> Option<Arc<Task>> {
         let mut future = future;
-        let home = match self.me() {
-            Some(me) => me,
-            None => self.place(),
-        };
+        let home = self.lists.fetch_add(1, Ordering::Relaxed) % self.workers.len();
         let tasks = &self.worker(home).tasks;
         loop {
             let id = tasks.with(|tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.next_id() });
