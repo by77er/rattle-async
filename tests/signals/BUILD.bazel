@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# It waits for signals that run.sh sends it.
+rattle_binary(
+    name = "signals",
+    proved = False,
+    deps = [
+        "//runtime:rattle_async",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "signals_test",
+    timeout = "short",
+    srcs = ["run.sh"],
+    args = ["$(rootpath :signals)"],
+    data = [":signals"],
+)

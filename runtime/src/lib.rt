@@ -8,6 +8,7 @@ mod lock;
 pub mod net;
 mod reactor;
 mod runtime;
+pub mod signal;
 mod task;
 pub mod time;
 

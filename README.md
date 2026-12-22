@@ -1,6 +1,6 @@
 # rattle-async
 
-A small async runtime for [Rattle](https://github.com/anthropics/rattle), a language like Rust whose programs come with machine-checked proofs. It runs on Linux on x86-64: tasks on several threads, TCP sockets, timers, cancellation and timeouts.
+A small async runtime for [Rattle](https://github.com/anthropics/rattle), a language like Rust whose programs come with machine-checked proofs. It runs on Linux on x86-64: tasks on several threads, TCP sockets, timers, cancellation, timeouts, and signals such as a request to stop.
 
 It is built around its proofs, and it steals work: each worker has a queue of its own, and one that runs out takes half of another's. There is no lock-free code. What the proofs need and what is only for speed are kept apart, so a bad guess about whom to wake or where to steal can cost time, but can't lose or starve a task.
 
@@ -69,7 +69,7 @@ It needs [Rattle](https://github.com/anthropics/rattle) at commit [3237c1496](ht
 
 ```sh
 bazel build //core:async_core //runtime:rattle_async //examples/echo:echo   # with every proof
-bazel test //tests/...                                                      # the kernel, and a stress test
+bazel test //tests/...                                                      # the kernel, a stress test, and signals
 tests/mutations.py                                                          # the broken versions
 ```
 
@@ -127,7 +127,7 @@ Twenty threads:
 - **A slot for the task that was woken last**, which runs next. Messages between two tasks are faster with it.
 - **A limit on how much one task may do in one poll.** Here a future that is always ready keeps its worker. Other workers steal the tasks behind it. In both runtimes, a long poll can delay events, if the worker that waited for them runs it and the others sleep.
 - **More than 64 workers.** `Runtime::new` makes 64 at most.
-- **Threads for blocking work**, `spawn_local`, a runtime on the current thread, channels, `select!`, files, processes, signals, UDP and Unix sockets.
+- **Threads for blocking work**, `spawn_local`, a runtime on the current thread, channels, `select!`, files, processes, UDP and Unix sockets. Of signals, it has only those a program subscribes to before it starts the runtime.
 - **Other systems than Linux on x86-64.**
 
 ## Licence

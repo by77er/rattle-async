@@ -1,0 +1,79 @@
+//! Waits for the signals that run.sh sends. Each check names what it tests, and a failed one ends the program with 1.
+
+#![targets("x86_64-linux")]
+
+use rattle_async::Runtime;
+use rattle_async::signal::{self, Signal};
+use std::io::{self, Write};
+use std::println;
+use std::process;
+use std::thread;
+use std::time::Duration;
+
+#[partial]
+#[unconfined]
+fn check(name: &str, holds: bool) {
+    if !holds {
+        println!("FAILED: {name}");
+        process::exit(1);
+    }
+    println!("ok: {name}");
+}
+
+#[partial]
+#[unconfined]
+fn say(text: &str) {
+    println!("{text}");
+    let _ = io::stdout().flush();
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let requests = match signal::stop_requests() {
+        Ok(requests) => requests,
+        Err(error) => {
+            println!("FAILED: subscribing: {error}");
+            process::exit(1);
+        }
+    };
+    let Ok(runtime) = Runtime::new(4) else {
+        println!("FAILED: starting the runtime");
+        process::exit(1);
+    };
+    check("a subscription after the threads have started is refused", signal::stop_requests().is_err());
+    let handle = runtime.handle().clone();
+    let result = runtime.run(async move {
+        let mut requests = handle.signals(requests)?;
+        say("waiting");
+        let first = requests.next().await?;
+        say(&format!("got {first:?}"));
+        say("waiting");
+        let second = requests.next().await?;
+        say(&format!("got {second:?}"));
+        // The third was sent with the second, so it is pending already.
+        let third = requests.next().await?;
+        say(&format!("got {third:?}"));
+        Ok::<_, io::Error>((first, second, third))
+    });
+    match result {
+        Ok(Ok((first, second, third))) => {
+            check("SIGINT wakes the task that waits", first == Signal::Interrupt);
+            // Linux gives pending signals lowest number first, so SIGINT comes before SIGTERM, though it was sent after.
+            check("two signals sent at once both come, SIGINT first", second == Signal::Interrupt && third == Signal::Terminate);
+        }
+        Ok(Err(error)) => check(&format!("waiting for signals: {error}"), false),
+        Err(_) => check("the task wasn't canceled", false),
+    }
+    let mut idle = runtime.handle().is_idle();
+    for _ in 0..100 {
+        if idle {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+        idle = runtime.handle().is_idle();
+    }
+    check("the signals leave nothing registered", idle);
+    drop(runtime);
+    println!("all is well");
+}

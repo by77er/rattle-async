@@ -6,11 +6,13 @@ use crate::executor::Shared;
 use crate::join::{self, Canceled, JoinHandle};
 use crate::net::{TcpListener, TcpStream};
 use crate::reactor::Reactor;
+use crate::signal::SignalStream;
 use crate::time::Sleep;
 use std::boxed::Box;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::signal::Signals;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -119,5 +121,13 @@ impl Handle {
     #[unconfined]
     pub async fn connect(&self, address: SocketAddr) -> io::Result<TcpStream> {
         TcpStream::connect(self.shared.clone(), address).await
+    }
+
+    /// Lets tasks wait for signals. Subscribe before the runtime starts, with [`crate::signal::stop_requests`] or
+    /// `std::signal::Signals::new`.
+    #[partial]
+    #[unconfined]
+    pub fn signals(&self, signals: Signals) -> io::Result<SignalStream> {
+        SignalStream::new(self.shared.clone(), signals)
     }
 }
