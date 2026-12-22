@@ -59,8 +59,9 @@ fn main() {
     match result {
         Ok(Ok((first, second, third))) => {
             check("SIGINT wakes the task that waits", first == Signal::Interrupt);
-            // Linux gives pending signals lowest number first, so SIGINT comes before SIGTERM, though it was sent after.
-            check("two signals sent at once both come, SIGINT first", second == Signal::Interrupt && third == Signal::Terminate);
+            // Linux gives pending signals lowest number first, but the first may be taken before the second is sent.
+            check("two signals sent at once both come",
+                (second == Signal::Interrupt && third == Signal::Terminate) || (second == Signal::Terminate && third == Signal::Interrupt));
         }
         Ok(Err(error)) => check(&format!("waiting for signals: {error}"), false),
         Err(_) => check("the task wasn't canceled", false),
