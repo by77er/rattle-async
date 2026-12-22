@@ -1,0 +1,32 @@
+# Which step each function of the two benchmarks belongs to, for explain.py --samples.
+# Each line: the program (ours, Tokio or both), the step, and a regular expression for the function's name. The first
+# that matches counts. Tokio's names are Rust's mangled ones, in which each word has its length in front.
+
+# Waiting for a lock that another thread holds, spinning or yielding.
+ours    locks       ^os::lock::(contend|word::(barge|stand_by|demand|claim)|queue::)
+Tokio   locks       lock_contended|parking_lot.*lock_slow|RawMutex.*lock_slow
+# Taking and releasing locks that were free.
+ours    locking     ^os::lock::|lock::impl-Lock-T::with|KeyedMutex
+Tokio   locking     5mutex|RawMutex|9MutexGuard
+# Allocating and freeing.
+ours    heap        ^heap::|^global::|alloc::impl-Allocator|^std::alloc
+Tokio   heap        ^(malloc|free|cfree|_int_malloc|_int_free|malloc_consolidate|calloc|realloc|tcache)|_int_|5alloc5alloc|__rust_(alloc|dealloc)|7Counting
+# A worker's queue: pushing, taking the next job, stealing, and calling a thief.
+ours    queue       executor::impl-Shared::(push|look_around|call_thief|search|next|steal|uncount|pick)|executor::impl-Worker|^async_core::shelf|vec_deque
+Tokio   queue       5queue|5steal|10run_queue|11Inject|6inject|4idle|9push_back|8pop_back|13schedule_task|14schedule_local|9next_task|10steal_work|12notify_parked|16worker_to_notify|11transition_to
+# Starting and ending tasks: the list of tasks, the join handle, the task's own state.
+ours    tasks       executor::impl-Shared::(spawn|remove|close)|^async_core::table|^async_core::tasks|^rattle_async::join::|^rattle_async::task::|std::task::|Arc-T::drop|btree_map
+Tokio   tasks       4task4list|10OwnedTasks|4task4join|4task7harness|4task5state|4task3raw|4task4core|5spawn|10JoinHandle|9drop_glue|7release|10bind_inner|14try_read_output|5Arc|20drop_join_handle
+# The loop of a worker: sleeping, waking, looking for work.
+ours    worker      executor::impl-Shared::(work|ring|sleep|wait)|^std::thread|^std::sync::Thread|_wake$|_wait$|place::
+Tokio   worker      6worker|8run_task|13park_internal|4park|6Parker|6Unpark|12multi_thread|9scheduler|7context|8block_on|6Handle
+# Sockets and the reactor, with epoll.
+ours    io          ^rattle_async::(net|reactor)::|^async_core::sources|_epoll|_read$|_sendto$|_recvfrom$|_write$
+Tokio   io          2io|6driver|9scheduled_io|8registration|3net|4mio|epoll|^(read|recv|recvfrom|send|sendto|write|__libc_(recv|send|read|write))$
+# Clocks.
+both    clock       clock_gettime|vdso|Instant
+# Tokio uses the C library, whose functions perf shows only by address here: its system calls and allocator.
+Tokio   libc        ^0x[0-9a-f]+$
+# The benchmark's own code: its futures, the clients and the work.
+ours    bench       ^bench::|^std::net::|^std::io::
+Tokio   bench       11bench_tokio|3std3net|3std2io

@@ -84,7 +84,7 @@ and `@rattle_async//runtime:rattle_async` in a target's `deps`.
 
 ## Speed against Tokio
 
-[bench](bench) does the same work on this runtime and, in [bench/tokio](bench/tokio/src/main.rs), on Tokio 1.54. [bench/compare.py](bench/compare.py) runs both in turn. *single-queue* is the runtime before this one, with one queue for all workers, at the tag [`single-queue`](../../tree/single-queue).
+[bench](bench) does the same work on this runtime and, in [bench/tokio](bench/tokio/src/main.rs), on Tokio 1.54. [bench/compare.py](bench/compare.py) runs both in turn. [bench/explain.py](bench/explain.py) says where the time of each benchmark goes, in both: processor time in the program and in Linux, waits, allocations, system calls (counted by [bench/syscalls](bench/syscalls/src/main.rs)), and samples sorted into steps by [bench/steps.txt](bench/steps.txt). *single-queue* is the runtime before this one, with one queue for all workers, at the tag [`single-queue`](../../tree/single-queue).
 
 These are medians from a PC with 20 logical processors, while other programs used at most 4 % of it. [bench/RESULTS.md](bench/RESULTS.md) has the spread, 1 and 2 threads, and a second run.
 
