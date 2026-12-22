@@ -9,10 +9,11 @@ use crate::lock::Lock;
 use crate::reactor::{Events, Reactor};
 use crate::task::{Boxed, Job, Task, Woken};
 use async_core::place;
-use async_core::shelf::{Asleep, Bell, Done, Haul, Held, Next, Owed, Ready, Rest, Risen, Search, Shelf, Tired, Turn};
+use async_core::shelf::{Asleep, Bell, Done, Haul, Held, Next, Owed, Ready, Rest, Risen, Search, Shelf, Spare, Tired, Turn};
 use async_core::state::Finished;
 use async_core::tasks::{Emptied, Open, Tasks};
 use std::hint;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, Thread};
@@ -93,7 +94,7 @@ impl Worker {
 
     #[partial]
     #[never_panics]
-    fn steal(&self, search: Search) -> Haul<Job>
+    fn steal(&self, search: Search, spare: &mut Spare<Job>) -> Haul<Job>
         requires { 0 < search.left }
     {
         let (haul, count) = self.shelf.with(move |shelf|
@@ -101,7 +102,7 @@ impl Worker {
             total_if { ⊤ }
             panics_only_if { ⊥ }
         {
-            (shelf.steal(search), shelf.len())
+            (shelf.steal(search, spare), shelf.len())
         });
         self.count.store(count, Ordering::Relaxed);
         haul
@@ -291,7 +292,7 @@ impl Shared {
     /// Looks at the queues, one after the other, until it finds a job or has only this many looks left.
     #[partial]
     #[never_panics]
-    fn look_around(&self, me: usize, search: Search, keep: usize) -> Haul<Job> {
+    fn look_around(&self, me: usize, search: Search, keep: usize, spare: &mut Spare<Job>) -> Haul<Job> {
         let mut search = search;
         while search.left() > keep {
             let place = search.left() % self.workers.len();
@@ -303,7 +304,7 @@ impl Shared {
                 search = search.skip();
                 continue;
             }
-            match victim.steal(search) {
+            match victim.steal(search, spare) {
                 Haul::Took(stolen) => return Haul::Took(stolen),
                 Haul::Nothing(rest) => search = rest,
             }
@@ -314,21 +315,22 @@ impl Shared {
     #[partial]
     #[unconfined]
     #[never_panics]
-    fn search(&self, me: usize, search: Search) -> Result<Held<Job>, Tired> {
+    fn search(&self, me: usize, search: Search, spare: &mut Spare<Job>) -> Result<Held<Job>, Tired> {
         let mine = self.worker(me);
         if !mine.is_called.swap(false, Ordering::Relaxed) {
             self.searching.fetch_add(1, Ordering::Relaxed);
         }
-        let haul = self.look_around(me, search, self.workers.len());
+        let haul = self.look_around(me, search, self.workers.len(), spare);
         let is_last = self.searching.fetch_sub(1, Ordering::Relaxed) == 1;
         // Nobody was woken for a job that came during the search. So the last one to end it looks once more.
         let haul = match haul {
-            Haul::Nothing(search) => if is_last { self.look_around(me, search, 0) } else { Haul::Nothing(search) },
+            Haul::Nothing(search) => if is_last { self.look_around(me, search, 0, spare) } else { Haul::Nothing(search) },
             Haul::Took(stolen) => Haul::Took(stolen),
         };
         match haul {
             Haul::Took(stolen) => {
-                let ((held, bell), count) = mine.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { (shelf.land(stolen), shelf.len()) });
+                let ((held, bell, room), count) = mine.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { (shelf.land(stolen), shelf.len()) });
+                mem::replace(spare, room).discard();
                 mine.count.store(count, Ordering::Relaxed);
                 self.ring(bell);
                 // One thief calls the next, while there is something to steal.
@@ -398,13 +400,15 @@ impl Shared {
         let mine = self.worker(me);
         let looks = self.workers.len().saturating_mul(ROUNDS + 1);
         let mut turn = turn;
+        // The room for the jobs that this worker steals.
+        let mut spare = Spare::new();
         loop {
             let held = match mine.next(turn, looks) {
                 Next::Run(held) => {
                     self.uncount(mine);
                     held
                 }
-                Next::Search(search) => match self.search(me, search) {
+                Next::Search(search) => match self.search(me, search, &mut spare) {
                     Ok(held) => held,
                     Err(tired) => {
                         turn = self.reactor.leave(self.sleep(me, self.reactor.ask(tired)));

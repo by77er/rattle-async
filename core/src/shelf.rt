@@ -81,6 +81,26 @@ pub struct Stolen<J> {
     polls: Polls,
 }
 
+/// An empty queue that keeps its room. A thief lends it to each steal, and `land` gives it back, so that stealing
+/// needs no new memory once the room is there.
+#[derive(Drop)]
+pub struct Spare<J> {
+    jobs: VecDeque<J>,
+    ghost empty: { jobs ≡ [] },
+}
+
+impl<J> Spare<J> {
+    pub fn new() -> Spare<J> {
+        Spare { jobs: VecDeque::new() }
+    }
+
+    /// It has no job, so ending it drops none.
+    pub fn discard(self) {
+        let Spare { jobs } = self;
+        jobs.destroy_empty();
+    }
+}
+
 /// The worker found nothing, and has to go to the desk before it sleeps.
 pub struct Tired(pub(crate) ());
 
@@ -259,17 +279,19 @@ impl<J, B> Shelf<J, B> {
     }
 
     /// Takes the older half, rounded up. The order is kept, so a stolen job is as near to the front as before.
-    pub fn steal(&mut self, search: Search) -> Haul<J>
+    /// The stolen jobs go into the spare's room. If there are none, the spare keeps it.
+    pub fn steal(&mut self, search: Search, spare: &mut Spare<J>) -> Haul<J>
         requires { 0 < search.left }
         ensures step { Robbed result search.left self.old self.new }
         ensures polls { elim result [ | Took stolen ↦ stolen.polls ≡ search.polls | Nothing rest ↦ rest.polls ≡ search.polls ] }
     {
         let Search { left, polls } = search;
-        let mut taken = split_half(&mut self.jobs);
+        let room = mem::replace(&mut spare.jobs, VecDeque::new());
+        let mut taken = split_half(&mut self.jobs, room);
         match taken.pop_front() {
             Some(first) => Haul::Took(Stolen { first, rest: taken, polls }),
             None => {
-                taken.destroy_empty();
+                mem::replace(&mut spare.jobs, taken).destroy_empty();
                 Haul::Nothing(Search { left: left - 1, polls })
             }
         }
@@ -277,15 +299,16 @@ impl<J, B> Shelf<J, B> {
 
     /// Puts all but the first stolen job before those that came in the meantime. Behind them, a job could be stolen
     /// again and again, and never run.
-    pub fn land(&mut self, stolen: Stolen<J>) -> (Held<J>, Option<Owed<B>>)
+    /// The stolen jobs' room comes back as the spare.
+    pub fn land(&mut self, stolen: Stolen<J>) -> (Held<J>, Option<Owed<B>>, Spare<J>)
         ensures step { Landed stolen.rest self.old self.new }
         ensures holds { (result.0.field-0 ≡ stolen.first) × (result.0.field-1 ≡ stolen.polls) }
         ensures gives { elim result.1 [ | Some owed ↦ self.old.sleeper ≡ Some owed.field-0 | None ↦ self.old.sleeper ≡ None ] }
     {
         let bell = self.take_bell();
         let Stolen { first, rest, polls } = stolen;
-        put_first(&mut self.jobs, rest);
-        (Held(first, polls), bell)
+        let room = put_first(&mut self.jobs, rest);
+        (Held(first, polls), bell, Spare { jobs: room })
     }
 
     /// Leaves the bell here, and then the worker may sleep.
@@ -362,11 +385,12 @@ impl<J, B> Shelf<J, B> {
 }
 
 /// The front of the queue. Nothing is lost, doubled or reordered.
-fn split_half<J>(queue: &mut VecDeque<J>) -> VecDeque<J>
+fn split_half<J>(queue: &mut VecDeque<J>, room: VecDeque<J>) -> VecDeque<J>
+    requires { room ≡ [] }
     ensures kept { result ++ queue.new ≡ queue.old }
     ensures half { length result ≡ length queue.old - length queue.old / 2 }
 {
-    let mut taken = VecDeque::new();
+    let mut taken = room;
     let mut left = queue.len() - queue.len() / 2;
     while left > 0 {
         match queue.pop_front() {
@@ -378,8 +402,10 @@ fn split_half<J>(queue: &mut VecDeque<J>) -> VecDeque<J>
     taken
 }
 
-fn move_all<J>(queue: &mut VecDeque<J>, mut jobs: VecDeque<J>)
+/// Gives back the room of `queue`'s first queue, empty.
+fn move_all<J>(queue: &mut VecDeque<J>, mut jobs: VecDeque<J>) -> VecDeque<J>
     ensures { queue.new ≡ queue.old ++ jobs }
+    ensures empty { result ≡ [] }
 {
     let mut left = jobs.len();
     while left > 0 {
@@ -389,13 +415,16 @@ fn move_all<J>(queue: &mut VecDeque<J>, mut jobs: VecDeque<J>)
         }
         left -= 1;
     }
-    jobs.destroy_empty();
+    jobs
 }
 
-fn put_first<J>(queue: &mut VecDeque<J>, mut jobs: VecDeque<J>)
+/// The stolen jobs' queue becomes this one, and this one's room comes back, empty.
+fn put_first<J>(queue: &mut VecDeque<J>, mut jobs: VecDeque<J>) -> VecDeque<J>
     ensures { queue.new ≡ jobs ++ queue.old }
+    ensures empty { result ≡ [] }
 {
     let later = mem::replace(queue, VecDeque::new());
-    move_all(&mut jobs, later);
+    let room = move_all(&mut jobs, later);
     mem::replace(queue, jobs).destroy_empty();
+    room
 }
