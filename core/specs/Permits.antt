@@ -1,0 +1,36 @@
+-- What the calls of `Permits` do.
+from Rattle.async_core.specs.Lines use called
+from Rattle.async_core.specs.Tables use HasNoKey, HasNone, Puts, held
+from Rattle.async_core.types use
+    Granted, Queued, permits-Asked as Asked, permits-Permits as Permits, permits-Slip as Slip, shelf-Owed as Owed,
+    table-Table as Table
+from RattleGenerated.Prelude use None, Option, Some, ⊤, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌⊎◌
+
+mod _ {W : Type 0} where
+  -- Nobody waits while a permit is free.
+  abbrev pub NoneWaits : ℕ → Table W → Type 0
+  NoneWaits free waiting = (free ≡ 0) ⊎ HasNoKey waiting
+
+  -- A permit comes from the one that was kept for this number, or else from the free ones, and then nobody waited.
+  abbrev pub Asks : ℕ → W → Asked W → (old new : Permits W) → Type 0
+  Asks id waker (Granted _ same) old new =
+      (same ≡ waker) × (new.waiting ≡ old.waiting)
+      × (((held id old.granted ≡ Some tt) × Puts id None old.granted new.granted × (new.free ≡ old.free))
+        ⊎ ((held id old.granted ≡ None) × (old.free ≡ new.free + 1) × HasNone old.waiting))
+  Asks id waker (Queued older) old new =
+      (held id old.granted ≡ None) × (old.free ≡ 0) × (new.free ≡ 0) × (older ≡ held id old.waiting)
+      × Puts id (Some waker) old.waiting new.waiting
+
+  -- The permit is kept for the smallest number that waits. It is free only if nobody does.
+  abbrev pub Returns : Option (Owed W) → (old new : Permits W) → Type 0
+  Returns (Some owed) old new =
+      (id : ℕ) × (held id old.waiting ≡ Some owed.field-0) × ((other : ℕ) → other < id → held other old.waiting ≡ None)
+      × Puts id None old.waiting new.waiting × Puts id (Some tt) old.granted new.granted × (new.free ≡ old.free)
+  Returns None old new =
+      HasNone old.waiting × (new.waiting ≡ old.waiting) × (new.granted ≡ old.granted)
+      × (old.free < 2 ^ 64 - 1 → new.free ≡ old.free + 1)
+
+  abbrev pub Forgets : ℕ → Option W → Option Slip → (old new : Permits W) → Type 0
+  Forgets id waker slip old new =
+      (waker ≡ held id old.waiting) × Puts id None old.waiting new.waiting × Puts id None old.granted new.granted
+      × (new.free ≡ old.free) × (slip ≡ None → held id old.granted ≡ None)

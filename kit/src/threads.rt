@@ -12,10 +12,15 @@ use async_core::lock::Lock;
 use async_core::staff::{Free, Placed, Staff, Task};
 use std::boxed::Box;
 use std::marker::Unconditional;
+use std::io;
+use std::mem;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::string::String;
 use std::future::Future;
 use std::sync::{Arc, Condvar};
 use std::task::{Context, Poll};
 use std::thread;
+use std::vec::Vec;
 
 type Job = Box<dyn FnOnce() + Unconditional + Send + Drop>;
 
@@ -25,9 +30,14 @@ struct Shared {
     bell: Condvar,
 }
 
-/// Dropping it drops the work that no thread has begun, and doesn't wait for the rest: work that blocks can't be
-/// stopped, and a program that ends shouldn't wait for it.
+/// Clones are the same threads. Dropping the last one drops the work that no thread has begun, and doesn't wait for the
+/// rest: work that blocks can't be stopped, and a program that ends shouldn't wait for it.
+#[derive(Clone, Drop)]
 pub struct Threads {
+    owner: Arc<Owner>,
+}
+
+struct Owner {
     shared: Arc<Shared>,
 }
 
@@ -49,7 +59,7 @@ impl Threads {
     #[partial]
     #[unconfined]
     pub fn new(most: usize) -> Threads {
-        Threads { shared: Arc::new(Shared { staff: Lock::new(Staff::new(most)), bell: Condvar::new() }) }
+        Threads { owner: Arc::new(Owner { shared: Arc::new(Shared { staff: Lock::new(Staff::new(most)), bell: Condvar::new() }) }) }
     }
 
     /// Does the work in one of the threads. If the answer is dropped, the work goes on.
@@ -65,14 +75,15 @@ impl Threads {
             // There is room for one. If nobody waits for the answer any more, it is dropped.
             let _ = sender.try_send(work());
         });
-        match self.shared.staff.with(move |staff| total_if { ⊤ } panics_only_if { ⊥ } { staff.place(job) }) {
+        let shared = &self.owner.shared;
+        match shared.staff.with(move |staff| total_if { ⊤ } panics_only_if { ⊥ } { staff.place(job) }) {
             Placed::Waits => {}
             Placed::Calls(call) => {
-                self.shared.bell.notify_one();
+                shared.bell.notify_one();
                 call.made();
             }
             Placed::Hires(hire) => {
-                let shared = self.shared.clone();
+                let shared = shared.clone();
                 let (job, free) = hire.start();
                 let _thread = thread::spawn(move || serve(shared, job, free));
             }
@@ -80,9 +91,96 @@ impl Threads {
         }
         Answer(receiver)
     }
+
+    /// The addresses of a host and port, such as `example.com:80`. The library asks `/etc/hosts` and then DNS, which
+    /// blocks.
+    #[partial]
+    #[unconfined]
+    pub async fn look_up(&self, name: String) -> io::Result<Vec<SocketAddr>> {
+        match self.run(move || find(&name)).await {
+            Ok(found) => found,
+            Err(Dropped) => Err(io::Error::from(io::ErrorKind::Interrupted)),
+        }
+    }
+
+    /// Lets tasks use something of the library's that blocks, such as an open file.
+    pub fn wrap<T: Send + Drop + 'static>(&self, it: T) -> Blocking<T> {
+        Blocking { threads: self.clone(), place: Place::Here(it) }
+    }
 }
 
-impl Drop for Threads {
+#[partial]
+#[unconfined]
+fn find(name: &str) -> io::Result<Vec<SocketAddr>> {
+    let mut all = Vec::new();
+    for address in name.to_socket_addrs()? {
+        all.push(address);
+    }
+    Ok(all)
+}
+
+#[derive(Drop)]
+enum Place<T: Drop> {
+    Here(T),
+    /// A thread has it, and gives it back when the work is done.
+    Away(Answer<T>),
+    /// That thread's pool ended first.
+    Lost,
+}
+
+/// Something that blocks: a file, a list of a folder's entries, or the terminal. A thread works on it while the task
+/// waits. It is for these what `Source` in the runtime is for sockets.
+///
+/// ```rust
+/// let mut file = threads.wrap(File::open(path)?);
+/// let size = file.with(|file| file.metadata()).await?;
+/// ```
+#[derive(Drop)]
+pub struct Blocking<T: Send + Drop + 'static> {
+    threads: Threads,
+    place: Place<T>,
+}
+
+impl<T: Send + Drop + 'static> Blocking<T> {
+    /// Does this in a thread, and gives what it gives. If the future is dropped, the work goes on, and the next one waits
+    /// until it is done: so what is done to one file is done in order.
+    #[partial]
+    #[unconfined]
+    pub async fn with<R, F>(&mut self, work: F) -> Result<R, Dropped>
+    where
+        R: Send + Drop + 'static,
+        F: FnOnce(&mut T) -> R + Unconditional + Send + Drop + 'static,
+    {
+        self.come_back().await;
+        let Place::Here(it) = mem::replace(&mut self.place, Place::Lost) else {
+            return Err(Dropped);
+        };
+        let (sender, receiver) = channel(1);
+        self.place = Place::Away(self.threads.run(move || {
+            let mut it = it;
+            let _ = sender.try_send(work(&mut it));
+            it
+        }));
+        let output = Answer(receiver).await;
+        self.come_back().await;
+        output
+    }
+
+    #[partial]
+    #[unconfined]
+    async fn come_back(&mut self) {
+        let back = match &mut self.place {
+            Place::Away(answer) => answer.await,
+            _ => return,
+        };
+        self.place = match back {
+            Ok(it) => Place::Here(it),
+            Err(Dropped) => Place::Lost,
+        };
+    }
+}
+
+impl Drop for Owner {
     #[partial]
     #[unconfined]
     fn drop(&mut self) {

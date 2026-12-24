@@ -20,12 +20,61 @@ STATE, SHELF, TASKS = "core/src/state.rt", "core/src/shelf.rt", "core/src/tasks.
 SIDE, TIMERS, SOURCES = "core/src/direction.rt", "core/src/timers.rt", "core/src/sources.rt"
 SEAT, CREW = "core/src/seat.rt", "core/src/crew.rt"
 BUDGET, SENTRY = "core/src/budget.rt", "core/src/sentry.rt"
+PERMITS, FLAG, TICKS, GROUP, CAST, AHEAD, REPLY = (
+    f"core/src/{name}.rt" for name in ("permits", "flag", "ticks", "group", "cast", "ahead", "reply"))
+SELECT = "kit/src/select.rt"
 LINE, STAFF = "core/src/line.rt", "core/src/staff.rt"
 EXECUTOR, TASK, JOIN, NET, REACTOR = (f"runtime/src/{name}.rt" for name in ("executor", "task", "join", "net", "reactor"))
 TURNS, SOURCE = "runtime/src/turns.rt", "runtime/src/source.rt"
 
 # What it breaks, the file, the text to replace, and the new text.
 MUTATIONS = [
+    ("a permit that comes back is free while somebody waits", PERMITS,
+     "                let _ = self.granted.insert(id, ());\n                return Some(Owed(waker));",
+     "                self.free = self.free.saturating_add(1);\n                return Some(Owed(waker));"),
+    ("a permit is lost when nobody waits", PERMITS, "        self.free = self.free.saturating_add(1);\n        None", "        None"),
+    ("a permit passes those who wait", PERMITS,
+     "if let Some(id) = self.waiting.first_key() {", "if let Some(id) = None::<u128> {"),
+    ("a permit that was kept for somebody who left is lost", PERMITS,
+     "(self.waiting.remove(id as u128), slip)", "{ let _ = slip; (self.waiting.remove(id as u128), None) }"),
+    ("a permit out of nothing", PERMITS, "        self.free -= 1;\n", ""),
+    ("a waiter isn't stored", PERMITS, "None => Asked::Queued(self.waiting.insert(id as u128, waker)),",
+     "None => Asked::Queued(Some(waker)),"),
+    ("somebody waits for what has happened", FLAG, "        if self.is_set {\n            return Err(waker);\n        }\n", ""),
+    ("a flag forgets to tell", FLAG, "        self.is_set = true;\n        Givers(mem::replace(&mut self.waiting, Table::new()))",
+     "        self.is_set = true;\n        Givers(Table::new())"),
+    ("a tick comes twice", TICKS, "(missed as u128 + 1)", "(missed as u128)"),
+    ("late ticks all come", TICKS, "if now > last { (now - last) / period } else { 0 }", "0"),
+    ("a task's result comes out twice", GROUP, "self.done.pop_front()", "self.done.front().cloned()"),
+    ("a task that ended still counts", GROUP, "let handle = self.live.remove(id as u128);", "let handle: Option<Option<H>> = None;"),
+    ("a set doesn't tell who waits", GROUP, "            Some(waker) => Some(Owed(waker)),\n            None => None,\n        };\n        (handle, waiter)",
+     "            Some(waker) => { self.waiter = Some(waker); None }\n            None => None,\n        };\n        (handle, waiter)"),
+    ("the last result comes first", GROUP, "self.done.pop_front()", "self.done.pop_back()"),
+    ("two tasks with one number", GROUP, "self.next_id = id + 1;", "self.next_id = id;"),
+    ("a slow receiver isn't told what it missed", CAST,
+     "return Heard::Missed(self.first - number, self.first, waker);", "return Heard::Missed(0, self.first, waker);"),
+    ("a receiver gets the wrong item", CAST, "match self.items.get(place as usize) {", "match self.items.get(0) {"),
+    ("a line for all grows for ever", CAST, "if self.items.len() < self.room {", "if true {"),
+    ("an item's number is reused", CAST, "        self.first = self.first.saturating_add(1);\n", ""),
+    ("a receiver misses the end", CAST, "        if self.is_closed {\n            return Heard::Silence(waker);\n        }\n", ""),
+    ("receivers aren't told of an item", CAST,
+     "let givers = Givers(mem::replace(&mut self.waiting, Table::new()));", "let givers = Givers(Table::new());"),
+    ("the oldest item stands for the newest", CAST, "match self.items.back() {", "match self.items.front() {"),
+    ("bytes come out in another order", AHEAD, "Some(mem::replace(&mut self.bytes, rest))", "Some(rest)"),
+    ("a byte is lost after a line", AHEAD, "let rest = self.bytes.split_off(size + 1);\n                let mut line = mem::replace(&mut self.bytes, rest);",
+     "let mut rest = self.bytes.split_off(size + 1);\n                let _ = rest.pop();\n                let mut line = mem::replace(&mut self.bytes, rest);"),
+    ("a line keeps its line feed", AHEAD, "                let _ = line.pop();\n", ""),
+    ("a line may be too long", AHEAD, "        if size > most { Line::TooLong } else { Line::More }", "        Line::More"),
+    ("a line ends at the wrong byte", AHEAD, "== b'\\n'", "== b'\\r'"),
+    ("a second answer replaces the first", REPLY, "put(self, Reply::Full(first));\n                (Some(answer), None)",
+     "put(self, Reply::Full(answer));\n                (Some(first), None)"),
+    ("an answer doesn't tell who waits", REPLY, "Some(waker) => (None, Some(Owed(waker))),", "Some(_waker) => (None, None),"),
+    ("an answer is gone before it is taken", REPLY, "Reply::Empty(waiter) => {\n                put(self, Reply::Full(answer));",
+     "Reply::Empty(waiter) => {\n                let _lost = answer;"),
+    ("select loses an output", SELECT,
+     "return Poll::Ready(Either::First(output));", "let _lost = output;"),
+    ("join says that it is done when only one is", SELECT, "if !one || !other {", "if !one {"),
+    ("join forgets that one has given its output", SELECT, "        *stage = Stage::Done(Some(output));\n", "        let _lost = output;\n"),
     ("a wake during a poll is lost", STATE,
      "Phase::Running | Phase::Notified => (Phase::Notified, None),",
      "Phase::Running => (Phase::Running, None),\n            Phase::Notified => (Phase::Notified, None),"),
@@ -220,7 +269,7 @@ MADE_UP = "\nfn made_up<T>() -> Content<T> {\n    loop {}\n}\n"
 # How many threads each check has.
 THREADS = os.environ.get("THREADS", "6")
 
-CRATES = {"core": "async_core", "runtime": "rattle_async"}
+CRATES = {"core": "async_core", "runtime": "rattle_async", "kit": "async_kit"}
 
 
 def refusal(root, work, states, mutation):

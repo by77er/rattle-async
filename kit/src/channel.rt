@@ -5,10 +5,10 @@
 
 use std::error::Error;
 use std::fmt;
+use crate::wakes::{call, call_all};
 use async_core::budget::Budget;
-use async_core::line::{Given, Givers, Line, Taken};
+use async_core::line::{Given, Line, Taken};
 use async_core::lock::Lock;
-use async_core::shelf::Owed;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,22 +21,6 @@ struct Shared<T: Drop> {
     next: AtomicU64,
     /// How many there are.
     senders: AtomicU64,
-}
-
-#[partial]
-fn call(taker: Option<Owed<Waker>>) {
-    if let Some(Owed(waker)) = taker {
-        waker.wake();
-    }
-}
-
-#[partial]
-#[unconfined]
-fn call_all(givers: Givers<Waker>) {
-    let Givers(mut givers) = givers;
-    while let Some(waker) = givers.take_up_to(u128::MAX) {
-        waker.wake();
-    }
 }
 
 /// Whether one more item may go through now. If not, the task is woken, so that its next turn comes after the others'.

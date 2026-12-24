@@ -1,0 +1,83 @@
+//! One answer, from whoever gives it to whoever waits for it. What comes out is what was put in, and it comes out once.
+
+ghost { from Rattle.async_core.specs.Replies use Fills, Takes };
+ghost { from Rattle.async_core.types use Empty, Taken };
+
+use crate::shelf::Owed;
+use std::cell::HasKey;
+use std::mem;
+
+/// `T` is the answer, and `W` wakes who waits.
+#[derive(Drop)]
+pub enum Reply<T, W> {
+    /// It hasn't come. Who waits left a waker.
+    Empty(Option<W>),
+    Full(T),
+    Taken,
+}
+
+impl<T, W> HasKey for Reply<T, W> {
+    ghost Key = { ⊤ };
+    ghost key = { λ _. tt };
+}
+
+pub enum Took<T, W> {
+    /// The waker isn't needed.
+    One(T, W),
+    /// The waker is stored, and an older one comes back.
+    Later(Option<W>),
+    /// It was taken before.
+    Gone(W),
+}
+
+fn put<T, W>(place: &mut Reply<T, W>, reply: Reply<T, W>)
+    requires { place.old ≡ Taken }
+    ensures { place.new ≡ reply }
+{
+    match mem::replace(place, reply) {
+        Reply::Taken => {}
+        Reply::Empty(_waiter) => unreachable!(),
+        Reply::Full(_answer) => unreachable!(),
+    }
+}
+
+impl<T, W> Reply<T, W> {
+    pub fn new() -> Reply<T, W>
+        ensures { result ≡ Empty None }
+    {
+        Reply::Empty(None)
+    }
+
+    /// Puts the answer in, and gives back who waits. A second answer comes back instead.
+    pub fn fill(&mut self, answer: T) -> (Option<T>, Option<Owed<W>>)
+        ensures { Fills answer result.0 result.1 self.old self.new }
+    {
+        match mem::replace(self, Reply::Taken) {
+            Reply::Empty(waiter) => {
+                put(self, Reply::Full(answer));
+                match waiter {
+                    Some(waker) => (None, Some(Owed(waker))),
+                    None => (None, None),
+                }
+            }
+            Reply::Full(first) => {
+                put(self, Reply::Full(first));
+                (Some(answer), None)
+            }
+            Reply::Taken => (Some(answer), None),
+        }
+    }
+
+    pub fn take(&mut self, waker: W) -> Took<T, W>
+        ensures { Takes waker result self.old self.new }
+    {
+        match mem::replace(self, Reply::Taken) {
+            Reply::Full(answer) => Took::One(answer, waker),
+            Reply::Empty(older) => {
+                put(self, Reply::Empty(Some(waker)));
+                Took::Later(older)
+            }
+            Reply::Taken => Took::Gone(waker),
+        }
+    }
+}

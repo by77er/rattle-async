@@ -1,0 +1,16 @@
+-- What a line is.
+from Rattle.async_core.types use ahead-Line as Line, More, One, TooLong
+from RattleGenerated.Prelude use Some, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, length
+from std.List use List, ◌++◌, ◌∷◌
+
+-- None of the first so many bytes is a line feed.
+abbrev pub NoneEnds : List ℕ → ℕ → Type 0
+NoneEnds bytes count = (place : ℕ) → place < count → get_elem? bytes place ≡ Some 10 → ⊥
+
+-- The line, a line feed and what is left are what was there. A line is as long as was asked for at most, and ends at the
+-- first line feed.
+abbrev pub IsLine : ℕ → Line → (old new : List ℕ) → Type 0
+IsLine most (One line) old new = (old ≡ line ++ (10 ∷ new)) × NoneEnds old (length line) × (length line ≤ most)
+IsLine most TooLong old new = (new ≡ old) × (most < length old) × NoneEnds old (most + 1)
+IsLine most More old new = (new ≡ old) × (length old ≤ most) × NoneEnds old (length old)

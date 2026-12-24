@@ -1,0 +1,117 @@
+//! Permits, for no more than so many of something at once: connections to a database, or requests to one host.
+//!
+//! Who has waited longest gets the next permit. If that one is canceled just then, the permit goes on to the next. What
+//! happens to each permit is in `async_core::permits`, with its proofs. With one permit it is a lock that a task may
+//! hold while it waits for something else.
+
+use crate::wakes::call;
+use async_core::lock::Lock;
+use async_core::permits::{Asked, Kept, Permits, Slip};
+use std::future::Future;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+#[derive(Drop)]
+struct Shared {
+    permits: Lock<Permits<Waker>>,
+}
+
+impl Shared {
+    #[partial]
+    fn give_back(&self, slip: Slip) {
+        call(self.permits.with(move |permits| total_if { ⊤ } panics_only_if { ⊥ } { permits.give_back(slip) }));
+    }
+}
+
+/// Clones share their permits.
+#[derive(Clone, Drop)]
+pub struct Semaphore {
+    shared: Arc<Shared>,
+}
+
+/// Goes back when it is dropped.
+pub struct Permit {
+    shared: Arc<Shared>,
+    kept: Option<Kept>,
+}
+
+impl Semaphore {
+    pub fn new(permits: usize) -> Semaphore {
+        Semaphore { shared: Arc::new(Shared { permits: Lock::new(Permits::new(permits)) }) }
+    }
+
+    /// Waits for a permit. Dropping the future gives the place in the line up.
+    pub fn acquire(&self) -> Acquire {
+        Acquire { shared: self.shared.clone(), id: None }
+    }
+
+    /// A permit, if one is free now.
+    #[partial]
+    #[unconfined]
+    pub fn try_acquire(&self) -> Option<Permit> {
+        let slip = self.shared.permits.with(move |permits| total_if { ⊤ } panics_only_if { ⊥ } { permits.try_ask() })?;
+        Some(Permit { shared: self.shared.clone(), kept: Some(slip.keep()) })
+    }
+
+    /// How many are free now.
+    #[partial]
+    #[unconfined]
+    pub fn free(&self) -> usize {
+        self.shared.permits.with(move |permits| total_if { ⊤ } panics_only_if { ⊥ } { permits.free() })
+    }
+}
+
+impl Drop for Permit {
+    #[partial]
+    fn drop(&mut self) {
+        if let Some(kept) = self.kept.take() {
+            self.shared.give_back(kept.slip());
+        }
+    }
+}
+
+#[must_use]
+pub struct Acquire {
+    shared: Arc<Shared>,
+    /// Its number in the line, once it is there.
+    id: Option<u64>,
+}
+
+impl Future for Acquire {
+    type Output = Permit;
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Permit> {
+        let id = match self.id {
+            Some(id) => id,
+            None => self.shared.permits.with(move |permits| total_if { ⊤ } panics_only_if { ⊥ } { permits.take_id() }),
+        };
+        self.id = Some(id);
+        let waker = context.waker().clone();
+        match self.shared.permits.with(move |permits| total_if { ⊤ } panics_only_if { ⊥ } { permits.ask(id, waker) }) {
+            Asked::Granted(slip, _waker) => {
+                self.id = None;
+                Poll::Ready(Permit { shared: self.shared.clone(), kept: Some(slip.keep()) })
+            }
+            Asked::Queued(_older) => Poll::Pending,
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+impl Drop for Acquire {
+    #[partial]
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            let (_waker, slip) =
+                self.shared.permits.with(move |permits| total_if { ⊤ } panics_only_if { ⊥ } { permits.forget(id) });
+            if let Some(slip) = slip {
+                self.shared.give_back(slip);
+            }
+        }
+    }
+}

@@ -1,0 +1,105 @@
+-- What a poll of a pair shows.
+from RattleGenerated.Prelude use ThisTarget
+
+mod Pairs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.async_kit.crate.needs use
+    select-impl-Future-for-Join-A-X-B-Y-poll-returns-goal, select-impl-Future-for-Select-A-B-poll-returns-in-Ready-goal,
+    select-impl-Future-for-Select-A-B-poll-returns-in-Ready-2-goal,
+    select-impl-Future-for-Select-A-B-poll-returns-in-Ready-3-goal
+from Rattle.async_kit.specs.Pairs use Goes, HasDone
+from Rattle.async_kit.types use Done, Runs, select-Stage as Stage
+from RattleGenerated.Prelude use Option, Pending, Poll, Ready, Some, ◌≡◌
+from std.Bool use false
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The same poll, with other names for where it ended and what it gave.
+moved {𝓁} : {F Output : Type 0} (reaches : F → F → Poll Output → Type 𝓁) (start seen now : F) (result given : Poll Output)
+    → seen ≡ now
+    → result ≡ given
+    → reaches start seen result
+    → reaches start now given
+moved reaches start seen now result given same is it =
+    subst (λ given. reaches start now given) is (subst (λ now. reaches start now result) same it)
+
+pub select-impl-Future-for-Select-A-B-poll-returns-in-Ready {𝓁} :
+    select-impl-Future-for-Select-A-B-poll-returns-in-Ready-goal {𝓁}
+select-impl-Future-for-Select-A-B-poll-returns-in-Ready generics known =
+    let reaches = generics.B-Future.reaches in
+    record {
+      advances = λ start before.
+          moved reaches start.second known.borrow-poll.new known.args.self.new.second known.poll.result
+            (Ready known.in-Ready.field-0) (grind only known.end-self) known.in-Ready.is (known.poll.ensures.advances start.second before.1);
+      can_finish = λ _ _.
+          let found = known.poll.ensures.can_finish known.in-Ready.field-0 known.in-Ready.is in
+          (record { first = known.args.self.old.first; second = found.0; starts_with_second = false },
+            moved reaches found.0 known.borrow-poll.new known.args.self.new.second known.poll.result
+              (Ready known.in-Ready.field-0) (grind only known.end-self) known.in-Ready.is found.1);
+      waits = λ _ _. refl;
+    }
+
+pub select-impl-Future-for-Select-A-B-poll-returns-in-Ready-2 {𝓁} :
+    select-impl-Future-for-Select-A-B-poll-returns-in-Ready-2-goal {𝓁}
+select-impl-Future-for-Select-A-B-poll-returns-in-Ready-2 generics known =
+    let reaches = generics.A-Future.reaches in
+    record {
+      advances = λ start before.
+          moved reaches start.first known.borrow-poll-2.new known.args.self.new.first known.poll-2.result
+            (Ready known.in-Ready-poll.field-0) (grind only known.end-self) known.in-Ready-poll.is (known.poll-2.ensures.advances start.first before.0);
+      can_finish = λ _ _.
+          let found = known.poll-2.ensures.can_finish known.in-Ready-poll.field-0 known.in-Ready-poll.is in
+          (record { first = found.0; second = known.args.self.old.second; starts_with_second = false },
+            moved reaches found.0 known.borrow-poll-2.new known.args.self.new.first known.poll-2.result
+              (Ready known.in-Ready-poll.field-0) (grind only known.end-self) known.in-Ready-poll.is found.1);
+      waits = λ _ _. refl;
+    }
+
+pub select-impl-Future-for-Select-A-B-poll-returns-in-Ready-3 {𝓁} :
+    select-impl-Future-for-Select-A-B-poll-returns-in-Ready-3-goal {𝓁}
+select-impl-Future-for-Select-A-B-poll-returns-in-Ready-3 generics known =
+    let reaches = generics.B-Future.reaches in
+    let poll = known.poll-then-not-second_first in
+    record {
+      advances = λ start before.
+          moved reaches start.second known.borrow-poll-then-not-second_first.new known.args.self.new.second poll.result
+            (Ready known.in-Ready-poll-2.field-0) (grind only known.end-self) known.in-Ready-poll-2.is
+            (grind only (poll.ensures.advances start.second, before, known.if-second_first, known.if-not-second_first));
+      can_finish = λ _ _.
+          let found = poll.ensures.can_finish known.in-Ready-poll-2.field-0 known.in-Ready-poll-2.is in
+          (record { first = known.args.self.old.first; second = found.0; starts_with_second = false },
+            moved reaches found.0 known.borrow-poll-then-not-second_first.new known.args.self.new.second poll.result
+              (Ready known.in-Ready-poll-2.field-0) (grind only known.end-self) known.in-Ready-poll-2.is found.1);
+      waits = λ _ _. refl;
+    }
+
+-- What was taken from a part that is done is what it has held.
+taken : {A X : Type 0} (new : Stage A X) (result : Option X) (output : X)
+    → ((held : Option X) × (new ≡ Done held))
+    → HasDone new result
+    → result ≡ Some output
+    → new ≡ Done (Some output)
+taken (Done held) result output _ has is = ap Done (sym has ∙ is)
+taken (Runs _) result output (held, same) has is = absurd (grind only same)
+
+pub select-impl-Future-for-Join-A-X-B-Y-poll-returns {𝓁} : select-impl-Future-for-Join-A-X-B-Y-poll-returns-goal {𝓁}
+select-impl-Future-for-Join-A-X-B-Y-poll-returns generics known =
+    let one = generics.A-Future.reaches in
+    let other = generics.B-Future.reaches in
+    let first = known.advance-one.ensures.value in
+    let second = known.advance-other.ensures.value in
+    let first_done = first.1 known.if-not-one.is in
+    let second_done = second.1 known.if-not-other.is in
+    let first_is = taken known.borrow-advance.new known.take.result known.in-Some.field-0 first_done.1
+        known.take.ensures.value known.in-Some.is in
+    let second_is = taken known.borrow-advance-3.new known.take-2.result known.in-Some-2.field-0 second_done.1
+        known.take-2.ensures.value known.in-Some-2.is in
+    record {
+      advances = λ start before.
+          (subst (λ now. Goes one start.first now) first_is (first.0 start.first before.0),
+            subst (λ now. Goes other start.second now) second_is (second.0 start.second before.1));
+      can_finish = λ _ _.
+          (record { first = first_done.0.0; second = second_done.0.0 },
+            (subst (λ now. Goes one first_done.0.0 now) first_is first_done.0.1,
+              subst (λ now. Goes other second_done.0.0 now) second_is second_done.0.1));
+      waits = λ _ _. refl;
+    }

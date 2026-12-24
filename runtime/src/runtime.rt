@@ -7,8 +7,10 @@ use crate::join::{self, Canceled, JoinHandle};
 use crate::net::{TcpListener, TcpStream};
 use crate::reactor::Reactor;
 use crate::signal::SignalStream;
+use crate::any::AnyHandle;
+use crate::set::TaskSet;
 use crate::source::Source;
-use crate::time::Sleep;
+use crate::time::{Interval, Sleep};
 use std::boxed::Box;
 use std::future::Future;
 use std::io;
@@ -118,6 +120,29 @@ impl Handle {
         let (report, cell) = join::pair(&future);
         let task = self.shared.spawn(Box::pin(join::reporting(future, report)));
         JoinHandle::new(cell, task, self.shared.clone())
+    }
+
+    /// The same, for a handle whose type doesn't name the future.
+    #[partial]
+    #[unconfined]
+    pub fn spawn_any<F, T>(&self, future: F) -> AnyHandle<T>
+    where
+        F: Future<Output = T> + Send + Drop + 'static,
+        T: Send + Drop + 'static,
+    {
+        AnyHandle::start(self.shared.clone(), future)
+    }
+
+    /// A set for tasks that belong together.
+    pub fn set<T: Send + Drop + 'static>(&self) -> TaskSet<T> {
+        TaskSet::new(self.shared.clone())
+    }
+
+    /// Ticks each `period`, for the first time once that has passed.
+    #[partial]
+    #[unconfined]
+    pub fn interval(&self, period: Duration) -> Interval {
+        Interval::new(self.shared.clone(), period)
     }
 
     /// Whether every task is done, and no socket or timer is left in the reactor.

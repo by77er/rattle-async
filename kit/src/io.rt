@@ -1,0 +1,198 @@
+//! Reads by lines or by counts, and copies. It works with anything that is an `Input` or an `Output`: a runtime's sockets,
+//! or a type of yours.
+//!
+//! What was read and not asked for yet waits in an `async_core::ahead::Ahead`. There it is proved that each byte comes out
+//! once and in order, and what a line is.
+
+ghost { from native.List use length };
+
+use async_core::ahead::{Ahead, Line};
+pub use async_core::streams::{Input, Output};
+use std::future::Future;
+use std::io::{self, ErrorKind};
+use std::string::String;
+use std::task::{Context, Poll};
+use std::vec::Vec;
+
+/// Any type may claim to have moved more than there is, so nobody here believes more than can be.
+fn within(count: usize, most: usize) -> usize
+    ensures { result ≤ most }
+{
+    if count > most { most } else { count }
+}
+
+#[derive(Drop)]
+struct Fill<'a, R> {
+    input: &'a mut R,
+    buffer: &'a mut [u8],
+}
+
+impl<R: Input + Drop> Future for Fill<'_, R> {
+    type Output = io::Result<usize>;
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        self.input.poll_input(context, self.buffer)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+struct Pour<'a, W> {
+    output: &'a mut W,
+    bytes: &'a [u8],
+}
+
+impl<W: Output + Drop> Future for Pour<'_, W> {
+    type Output = io::Result<usize>;
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        self.output.poll_output(context, self.bytes)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+#[partial]
+#[unconfined]
+pub async fn write_all<W: Output + Drop>(output: &mut W, bytes: &[u8]) -> io::Result<()> {
+    let mut written = 0;
+    while written < bytes.len() {
+        let rest = &bytes[written..];
+        let answer = Pour { output: &mut *output, bytes: rest }.await;
+        let count = within(answer?, rest.len());
+        if count == 0 {
+            return Err(io::Error::from(ErrorKind::WriteZero));
+        }
+        written += count;
+    }
+    Ok(())
+}
+
+const STEP: usize = 8192;
+
+/// Reads ahead, and gives the bytes by lines or by counts. If a read is dropped before it is ready, what it has read stays
+/// here. So a timeout loses nothing.
+#[derive(Drop)]
+pub struct Reader<R: Drop> {
+    input: R,
+    ahead: Ahead,
+}
+
+impl<R: Input + Drop> Reader<R> {
+    pub fn new(input: R) -> Reader<R> {
+        Reader { input, ahead: Ahead::new() }
+    }
+
+    pub fn get(&mut self) -> &mut R {
+        &mut self.input
+    }
+
+    /// Reads more, and says whether there was any.
+    #[partial]
+    #[unconfined]
+    async fn more(&mut self) -> io::Result<bool> {
+        let mut buffer = [0u8; STEP];
+        let answer = Fill { input: &mut self.input, buffer: &mut buffer }.await;
+        let count = within(answer?, STEP);
+        self.ahead.put(&buffer[..count]);
+        Ok(count > 0)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn all(&mut self) -> Vec<u8> {
+        self.ahead.take(self.ahead.len()).unwrap_or(Vec::new())
+    }
+
+    /// What there is, and at least one byte. `None` says that it is the end.
+    #[partial]
+    #[unconfined]
+    pub async fn some(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.ahead.len() == 0 && !self.more().await? {
+            return Ok(None);
+        }
+        Ok(Some(self.all()))
+    }
+
+    /// Exactly this many bytes, or an error if the end comes first.
+    #[partial]
+    #[unconfined]
+    pub async fn exact(&mut self, count: usize) -> io::Result<Vec<u8>>
+        ensures { (bytes : _) → result ≡ Ok bytes → length bytes ≡ count }
+    {
+        loop {
+            if let Some(bytes) = self.ahead.take(count) {
+                return Ok(bytes);
+            }
+            if !self.more().await? {
+                return Err(io::Error::from(ErrorKind::UnexpectedEof));
+            }
+        }
+    }
+
+    /// The next line, without its end, which is a line feed, or a carriage return and one. A line that is longer than
+    /// `most` bytes is an error, so a peer can't make this grow for ever. At the end of the input, what is left is the last
+    /// line, and then there is none.
+    #[partial]
+    #[unconfined]
+    pub async fn line(&mut self, most: usize) -> io::Result<Option<String>> {
+        loop {
+            match self.ahead.line(most) {
+                Line::One(mut bytes) => {
+                    if bytes.last() == Some(&b'\r') {
+                        bytes.pop();
+                    }
+                    return text(bytes).map(Some);
+                }
+                Line::TooLong => return Err(io::Error::from(ErrorKind::InvalidData)),
+                Line::More => {}
+            }
+            if !self.more().await? {
+                let rest = self.all();
+                return if rest.is_empty() { Ok(None) } else { text(rest).map(Some) };
+            }
+        }
+    }
+
+    /// All that is left, or an error if that is more than `most` bytes.
+    #[partial]
+    #[unconfined]
+    pub async fn rest(&mut self, most: usize) -> io::Result<Vec<u8>> {
+        while self.more().await? {
+            if self.ahead.len() > most {
+                return Err(io::Error::from(ErrorKind::InvalidData));
+            }
+        }
+        Ok(self.all())
+    }
+}
+
+#[partial]
+#[unconfined]
+fn text(bytes: Vec<u8>) -> io::Result<String> {
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(io::Error::from(ErrorKind::InvalidData)),
+    }
+}
+
+/// Moves all bytes to the output, and says how many there were.
+#[partial]
+#[unconfined]
+pub async fn copy<R: Input + Drop, W: Output + Drop>(input: &mut Reader<R>, output: &mut W) -> io::Result<u64> {
+    let mut total = 0u64;
+    while let Some(bytes) = input.some().await? {
+        write_all(output, &bytes).await?;
+        total = total.saturating_add(bytes.len() as u64);
+    }
+    Ok(total)
+}

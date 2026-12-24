@@ -1,0 +1,145 @@
+//! A request to stop, for as many tasks as want to hear it.
+//!
+//! A token can have children: canceling it cancels them too, and canceling a child leaves the rest alone. So a server
+//! has one token, each connection a child of it, and one word stops either. That nobody waits for a token that was
+//! canceled already is proved in `async_core::flag`.
+
+use async_core::flag::Flag;
+use async_core::line::Givers;
+use async_core::lock::Lock;
+use std::future::Future;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+use std::vec::Vec;
+
+/// Who hears of it.
+#[derive(Drop)]
+enum Listener {
+    Task(Waker),
+    Child(Arc<Shared>),
+}
+
+#[derive(Drop)]
+struct Shared {
+    flag: Lock<Flag<Listener>>,
+}
+
+/// Clones are the same token.
+#[derive(Clone, Drop)]
+pub struct Token {
+    owner: Arc<Owner>,
+}
+
+/// The parent knows the child only as long as somebody has the child's token.
+struct Owner {
+    shared: Arc<Shared>,
+    parent: Option<(Arc<Shared>, u64)>,
+}
+
+impl Drop for Owner {
+    #[partial]
+    fn drop(&mut self) {
+        if let Some((parent, id)) = &self.parent {
+            let id = *id;
+            let _listener = parent.flag.with(move |flag| total_if { ⊤ } panics_only_if { ⊥ } { flag.forget(id) });
+        }
+    }
+}
+
+/// Cancels the token, its children, and theirs. It keeps a list of what is left, so a deep tree needs no deep stack.
+#[partial]
+#[unconfined]
+fn cancel(first: Arc<Shared>) {
+    let mut left = Vec::new();
+    left.push(first);
+    while let Some(shared) = left.pop() {
+        let Givers(mut listeners) = shared.flag.with(move |flag| total_if { ⊤ } panics_only_if { ⊥ } { flag.set() });
+        while let Some(listener) = listeners.take_up_to(u128::MAX) {
+            match listener {
+                Listener::Task(waker) => waker.wake(),
+                Listener::Child(child) => left.push(child),
+            }
+        }
+    }
+}
+
+impl Token {
+    pub fn new() -> Token {
+        let shared = Arc::new(Shared { flag: Lock::new(Flag::new()) });
+        Token { owner: Arc::new(Owner { shared, parent: None }) }
+    }
+
+    /// A token that is canceled with this one. If this one is canceled already, so is the child.
+    #[partial]
+    #[unconfined]
+    pub fn child(&self) -> Token {
+        let shared = Arc::new(Shared { flag: Lock::new(Flag::new()) });
+        let parent = self.owner.shared.clone();
+        let id = parent.flag.with(move |flag| total_if { ⊤ } panics_only_if { ⊥ } { flag.take_id() });
+        let listener = Listener::Child(shared.clone());
+        let known = parent.flag.with(move |flag| total_if { ⊤ } panics_only_if { ⊥ } { flag.wait(id, listener) });
+        if known.is_err() {
+            cancel(shared.clone());
+        }
+        Token { owner: Arc::new(Owner { shared, parent: Some((parent, id)) }) }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn cancel(&self) {
+        cancel(self.owner.shared.clone());
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn is_canceled(&self) -> bool {
+        self.owner.shared.flag.with(move |flag| total_if { ⊤ } panics_only_if { ⊥ } { flag.is_set() })
+    }
+
+    /// Is ready once the token is canceled.
+    pub fn canceled(&self) -> Canceled {
+        Canceled { token: self.clone(), id: None }
+    }
+}
+
+#[must_use]
+pub struct Canceled {
+    /// Whole, since a child whose tokens are all gone isn't told any more.
+    token: Token,
+    id: Option<u64>,
+}
+
+impl Future for Canceled {
+    type Output = ();
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
+        let flag = &self.token.owner.shared.flag;
+        let id = match self.id {
+            Some(id) => id,
+            None => flag.with(move |flag| total_if { ⊤ } panics_only_if { ⊥ } { flag.take_id() }),
+        };
+        let listener = Listener::Task(context.waker().clone());
+        let stored = flag.with(move |flag| total_if { ⊤ } panics_only_if { ⊥ } { flag.wait(id, listener) });
+        self.id = Some(id);
+        match stored {
+            Ok(_older) => Poll::Pending,
+            Err(_listener) => Poll::Ready(()),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+impl Drop for Canceled {
+    #[partial]
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            let _older =
+                self.token.owner.shared.flag.with(move |flag| total_if { ⊤ } panics_only_if { ⊥ } { flag.forget(id) });
+        }
+    }
+}

@@ -1,0 +1,477 @@
+//! Each part by itself.
+
+use crate::{check, start};
+use async_kit::broadcast::{Gap, broadcast, watch};
+use async_kit::cancel::Token;
+use async_kit::io::{Reader, write_all};
+use async_kit::semaphore::Semaphore;
+use async_kit::threads::Threads;
+use async_kit::{Either, join, select};
+use rattle_async::time::timeout;
+use rattle_async::{Canceled, yield_now};
+use std::format;
+use std::fs::File;
+use std::future::{pending, ready};
+use std::io::{Read, Write};
+use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
+use std::process;
+use std::string::{String, ToString};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::vec;
+use std::vec::Vec;
+
+const SHORT: Duration = Duration::from_millis(20);
+
+#[partial]
+#[unconfined]
+pub fn pairs() {
+    let runtime = start(2);
+    let handle = runtime.handle().clone();
+    check("select gives the one that is ready", runtime.run(select(pending::<u32>(), ready(5))) == Ok(Either::Second(5)));
+    check("and the first if both are", runtime.run(select(ready(4), ready(5))) == Ok(Either::First(4)));
+    check("the loser goes on if it was lent", runtime.run({
+        let handle = handle.clone();
+        async move {
+            let mut slow = Some(handle.spawn({
+                let handle = handle.clone();
+                async move {
+                    handle.sleep(SHORT * 2).await;
+                    8
+                }
+            }));
+            let Some(slow) = &mut slow else { return false };
+            let first = select(&mut *slow, handle.sleep(SHORT)).await;
+            matches!(first, Either::Second(())) && slow.await == Ok(8)
+        }
+    }) == Ok(true));
+    check("join gives both", runtime.run(join(handle.sleep(SHORT), async {
+        yield_now().await;
+        6
+    })) == Ok(((), 6)));
+}
+
+#[partial]
+#[unconfined]
+pub fn semaphore() {
+    let runtime = start(4);
+    let handle = runtime.handle().clone();
+    let permits = Semaphore::new(3);
+    let (now, most) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let mut set = handle.set();
+    for index in 0..2000u32 {
+        let (permits, now, most, handle) = (permits.clone(), now.clone(), most.clone(), handle.clone());
+        set.spawn(async move {
+            // Some give up while they wait, at any moment.
+            if index % 3 == 0 {
+                let _ = timeout(&handle, Duration::from_micros(index as u64), permits.acquire()).await;
+                return;
+            }
+            let _permit = permits.acquire().await;
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            yield_now().await;
+            now.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+    let count = runtime.run(async move {
+        let mut count = 0;
+        while let Some(outcome) = set.next().await {
+            count += outcome.is_ok() as u32;
+        }
+        count
+    });
+    check("everybody gets a permit in the end", count == Ok(2000));
+    check("never more than three at once", most.load(Ordering::SeqCst) == 3);
+    check("and all permits are back", permits.free() == 3);
+
+    let one = Semaphore::new(1);
+    let order = runtime.run({
+        let (one, handle) = (one.clone(), handle.clone());
+        async move {
+            let first = one.acquire().await;
+            let mut set = handle.set();
+            for index in 0..5u32 {
+                let (one, inner) = (one.clone(), handle.clone());
+                set.spawn(async move {
+                    inner.sleep(SHORT * index).await;
+                    let _permit = one.acquire().await;
+                    index
+                });
+            }
+            handle.sleep(SHORT * 7).await;
+            let none = one.try_acquire().is_none();
+            drop(first);
+            let mut order = Vec::new();
+            while let Some(Ok(index)) = set.next().await {
+                order.push(index);
+            }
+            (none, order)
+        }
+    });
+    check("first come, first served", order == Ok((true, vec![0, 1, 2, 3, 4])));
+}
+
+#[partial]
+#[unconfined]
+pub fn cancel() {
+    let runtime = start(4);
+    let handle = runtime.handle().clone();
+    let root = Token::new();
+    let (left, right) = (root.child(), root.child());
+    let leaf = left.child();
+    let mut set = handle.set();
+    for (name, token) in [("leaf", leaf.clone()), ("left", left.clone()), ("right", right.clone()), ("root", root.clone())] {
+        for _ in 0..50 {
+            let token = token.clone();
+            set.spawn(async move {
+                token.canceled().await;
+                name
+            });
+        }
+    }
+    thread::sleep(SHORT);
+    left.cancel();
+    let (first, rest) = runtime.run(async move {
+        let mut first = Vec::new();
+        while first.len() < 100 {
+            if let Some(Ok(name)) = set.next().await {
+                first.push(name);
+            }
+        }
+        (first, set)
+    }).unwrap_or_else(|_| process::exit(1));
+    check("a child and its child hear it, and nobody else", first.iter().all(|name| *name == "leaf" || *name == "left"));
+    check("the rest go on", !root.is_canceled() && !right.is_canceled() && leaf.is_canceled());
+    root.cancel();
+    let mut rest = rest;
+    let count = runtime.run(async move {
+        let mut count = 0;
+        while let Some(Ok(_)) = rest.next().await {
+            count += 1;
+        }
+        count
+    });
+    check("until the root is canceled", count == Ok(100));
+    check("a child that comes later is canceled at once", root.child().is_canceled());
+}
+
+#[partial]
+#[unconfined]
+pub fn intervals() {
+    let runtime = start(1);
+    let handle = runtime.handle().clone();
+    let period = Duration::from_millis(50);
+    let ticks = runtime.run(async move {
+        let begin = Instant::now();
+        let mut interval = handle.interval(period);
+        interval.tick().await;
+        interval.tick().await;
+        // Late for the ticks at 150 and 200.
+        thread::sleep(Duration::from_millis(125));
+        interval.tick().await;
+        let third = begin.elapsed();
+        interval.tick().await;
+        let fourth = begin.elapsed();
+        // A tick that somebody gave up on still comes.
+        let _ = timeout(&handle, Duration::from_millis(5), interval.tick()).await;
+        interval.tick().await;
+        (third, fourth, begin.elapsed())
+    });
+    let near = |it: Duration, wanted: u64| it >= Duration::from_millis(wanted) && it < Duration::from_millis(wanted + 40);
+    check("late ticks are left out, and the others keep their times",
+        matches!(ticks, Ok((third, fourth, fifth)) if near(third, 225) && near(fourth, 250) && near(fifth, 300)));
+}
+
+#[partial]
+#[unconfined]
+pub fn sets() {
+    let runtime = start(4);
+    let handle = runtime.handle().clone();
+    let order = runtime.run({
+        let handle = handle.clone();
+        async move {
+            let mut set = handle.set();
+            for index in [3u32, 1, 2] {
+                let inner = handle.clone();
+                set.spawn(async move {
+                    inner.sleep(SHORT * index).await;
+                    index
+                });
+            }
+            let mut order = Vec::new();
+            while let Some(Ok(index)) = set.next().await {
+                order.push(index);
+            }
+            order
+        }
+    });
+    check("results come in the order in which they are ready", order == Ok(vec![1, 2, 3]));
+    let gone = Arc::new(AtomicU64::new(0));
+    let mut set = handle.set();
+    for _ in 0..100 {
+        let mark = Mark(gone.clone());
+        set.spawn(async move {
+            let _mark = mark;
+            pending::<()>().await;
+        });
+    }
+    thread::sleep(SHORT);
+    set.cancel();
+    let count = runtime.run(async move {
+        let mut count = 0;
+        while let Some(Err(Canceled)) = set.next().await {
+            count += 1;
+        }
+        count
+    });
+    check("each canceled task comes out as one", count == Ok(100));
+    let mut set = handle.set();
+    for _ in 0..100 {
+        let mark = Mark(gone.clone());
+        set.spawn(async move {
+            let _mark = mark;
+            pending::<()>().await;
+        });
+    }
+    thread::sleep(SHORT);
+    drop(set);
+    let begin = Instant::now();
+    while gone.load(Ordering::SeqCst) < 200 && begin.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    check("a set that is dropped takes its tasks with it", gone.load(Ordering::SeqCst) == 200);
+}
+
+struct Mark(Arc<AtomicU64>);
+
+impl Drop for Mark {
+    #[partial]
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn any() {
+    let runtime = start(2);
+    let handle = runtime.handle().clone();
+    let mut tasks = Vec::new();
+    tasks.push(handle.spawn_any(async { 1u32 }));
+    tasks.push(handle.spawn_any(ready(2)));
+    tasks.push(handle.spawn_any({
+        let handle = handle.clone();
+        async move {
+            handle.sleep(SHORT).await;
+            3
+        }
+    }));
+    let stuck = handle.spawn_any(pending::<u32>());
+    stuck.cancel();
+    let sum = runtime.run(async move {
+        let mut sum = 0;
+        for task in tasks {
+            sum += task.await.unwrap_or(100);
+        }
+        (sum, stuck.await)
+    });
+    check("handles of different futures in one list", sum == Ok((6, Err(Canceled))));
+}
+
+#[partial]
+#[unconfined]
+pub fn one_to_many() {
+    let runtime = start(4);
+    let handle = runtime.handle().clone();
+    let sender = broadcast(1000);
+    let mut set = handle.set();
+    for _ in 0..20 {
+        let mut listener = sender.listen();
+        set.spawn(async move {
+            let mut wanted = 0u64;
+            while let Some(item) = listener.next().await {
+                match item {
+                    Ok(number) if *number == wanted => wanted += 1,
+                    Ok(_) => return false,
+                    Err(Gap::Missed(count)) => wanted += count,
+                }
+            }
+            wanted == 20_000
+        });
+    }
+    let sending = handle.spawn(async move {
+        for number in 0..20_000u64 {
+            sender.send(number);
+            if number % 100 == 0 {
+                yield_now().await;
+            }
+        }
+    });
+    let count = runtime.run(async move {
+        let mut count = 0;
+        while let Some(Ok(true)) = set.next().await {
+            count += 1;
+        }
+        count
+    });
+    check("each receiver gets each item in order, or hears how many it missed", count == Ok(20) && sending.wait() == Ok(()));
+
+    let slow = broadcast(2);
+    let mut listener = slow.listen();
+    for number in 0..5 {
+        slow.send(number);
+    }
+    drop(slow);
+    let heard = runtime.run(async move {
+        let missed = listener.next().await;
+        let (one, two, end) = (listener.next().await, listener.next().await, listener.next().await);
+        matches!(missed, Some(Err(Gap::Missed(3)))) && matches!(one, Some(Ok(it)) if *it == 3)
+            && matches!(two, Some(Ok(it)) if *it == 4) && end.is_none()
+    });
+    check("a slow one hears of the gap, then the rest, then the end", heard == Ok(true));
+
+    let (setter, mut viewer) = watch(1);
+    let seen = runtime.run(async move {
+        let first = viewer.changed().await;
+        setter.set(2);
+        setter.set(3);
+        let newest = viewer.changed().await;
+        let now = viewer.get();
+        drop(setter);
+        let end = viewer.changed().await;
+        matches!(first, Some(it) if *it == 1) && matches!(newest, Some(it) if *it == 3)
+            && matches!(now, Some(it) if *it == 3) && end.is_none()
+    });
+    check("a watch gives the newest value", seen == Ok(true));
+}
+
+#[partial]
+#[unconfined]
+pub fn reader() {
+    let runtime = start(2);
+    let handle = runtime.handle().clone();
+    let Ok((near, far)) = UnixStream::pair() else {
+        return check("a pair of sockets", false);
+    };
+    let (Ok(near), Ok(mut far)) = (handle.watch(near), handle.watch(far)) else {
+        return check("the reactor takes them", false);
+    };
+    let writing = handle.spawn({
+        let handle = handle.clone();
+        async move {
+            for piece in ["one\ntw", "o\r\n\nfour bytes", "last"] {
+                if write_all(&mut far, piece.as_bytes()).await.is_err() {
+                    return false;
+                }
+                handle.sleep(SHORT).await;
+            }
+            true
+        }
+    });
+    let read = runtime.run(async move {
+        let mut reader = Reader::new(near);
+        let mut lines = Vec::new();
+        // The second line's end is late, and a timeout on the way loses none of it.
+        while lines.len() < 3 {
+            match timeout(&handle, Duration::from_millis(7), reader.line(100)).await {
+                Ok(Ok(Some(line))) => lines.push(line),
+                Ok(_) => return (lines, Vec::new(), None),
+                Err(_) => {}
+            }
+        }
+        let bytes = reader.exact(5).await.unwrap_or(Vec::new());
+        let last = reader.line(100).await.unwrap_or(None);
+        let end = reader.line(100).await;
+        (lines, bytes, if matches!(end, Ok(None)) { last } else { None })
+    });
+    let wanted = (vec!["one".to_string(), "two".to_string(), String::new()], Vec::from(b"four "), Some("byteslast".to_string()));
+    check("lines and counts, however the bytes come", read == Ok(wanted) && writing.wait() == Ok(true));
+}
+
+/// Tasks that read and write one file at the same time, each at its own place.
+#[partial]
+#[unconfined]
+pub fn shared_file() {
+    let runtime = start(4);
+    let handle = runtime.handle().clone();
+    let threads = Threads::new(8);
+    let path = format!("/tmp/rattle-async-{}-shared", process::id());
+    let Ok(file) = File::options().read(true).write(true).create(true).truncate(true).open(&path) else {
+        return check("a file to share", false);
+    };
+    let file = Arc::new(file);
+    let mut set = handle.set();
+    for index in 0..400u64 {
+        let (threads, file) = (threads.clone(), file.clone());
+        set.spawn(async move {
+            let bytes = index.to_le_bytes();
+            let writer = file.clone();
+            let wrote = threads.run(move || writer.write_all_at(&bytes, index * 8).is_ok()).await;
+            let read = threads.run(move || {
+                let mut bytes = [0u8; 8];
+                file.read_exact_at(&mut bytes, index * 8).is_ok() && u64::from_le_bytes(bytes) == index
+            }).await;
+            wrote == Ok(true) && read == Ok(true)
+        });
+    }
+    let count = runtime.run(async move {
+        let mut count = 0;
+        while let Some(outcome) = set.next().await {
+            count += (outcome == Ok(true)) as u32;
+        }
+        count
+    });
+    let size = std::fs::metadata(&path).map(|it| it.len()).unwrap_or(0);
+    let _ = std::fs::remove_file(&path);
+    check("400 tasks share one file, each at its place", count == Ok(400) && size == 3200);
+}
+
+#[partial]
+#[unconfined]
+pub fn blocking() {
+    let runtime = start(1);
+    let handle = runtime.handle().clone();
+    let threads = Threads::new(4);
+    let path = format!("/tmp/rattle-async-{}-blocking", process::id());
+    let path = path.as_str();
+    let Ok(file) = File::create(path) else {
+        return check("a file", false);
+    };
+    let mut file = threads.wrap(file);
+    let written = runtime.run(async move {
+        for index in 0..200u32 {
+            // Every third caller gives up before the work is done, and its work still comes before the next.
+            let work = file.with(move |file| {
+                thread::sleep(Duration::from_micros(200));
+                file.write_all(&index.to_le_bytes()).is_ok()
+            });
+            if index % 3 == 0 {
+                let _ = timeout(&handle, Duration::from_micros(50), work).await;
+            } else if work.await != Ok(true) {
+                return false;
+            }
+        }
+        file.with(|file| file.sync_all().is_ok()).await == Ok(true)
+    });
+    let mut bytes = Vec::new();
+    let read = File::open(path).and_then(|mut file| file.read_to_end(&mut bytes)).is_ok();
+    let mut wanted = Vec::new();
+    for index in 0..200u32 {
+        wanted.extend_from_slice(&index.to_le_bytes());
+    }
+    // A call that was dropped before its first poll that got the file never began, so its number may be missing. No other
+    // number may, and the order holds.
+    let mut numbers = Vec::new();
+    for four in bytes.chunks_exact(4) {
+        numbers.push(u32::from_le_bytes([four[0], four[1], four[2], four[3]]));
+    }
+    let ordered = numbers.windows(2).all(|two| two[0] < two[1]);
+    let whole = (0..200u32).all(|index| index % 3 == 0 || numbers.contains(&index));
+    check("work on one file is done in order, whoever gives up", written == Ok(true) && read && ordered && whole);
+    check("a name is looked up", matches!(runtime.run(async move { threads.look_up("localhost:80".to_string()).await }),
+        Ok(Ok(found)) if found.iter().any(|address| address.ip().is_loopback() && address.port() == 80)));
+    let _ = std::fs::remove_file(path);
+}

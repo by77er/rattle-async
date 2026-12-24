@@ -1,0 +1,26 @@
+-- What a receiver of a `Cast` hears.
+from Rattle.async_core.specs.Tables use Puts, held
+from Rattle.async_core.types use Item, Missed, Silence, Wait, cast-Cast as Cast, cast-Heard as Heard
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, []
+
+mod _ {T W : Type 0} where
+  -- The very item with that number, or how many are gone, or that there is nothing new. It waits only for the last.
+  abbrev pub Hears : (T → T → Type 0) → (id number : ℕ) → W → Heard T W → (old new : Cast T W) → Type 0
+  Hears is_clone id number waker (Item item same) old new =
+      ((place : ℕ) × (original : T) × (number ≡ old.first + place) × (get_elem? old.items place ≡ Some original) × is_clone original item)
+      × (same ≡ waker) × (new ≡ old)
+  Hears is_clone id number waker (Missed count next same) old new =
+      (number + count ≡ next) × (next ≡ old.first) × (0 < count) × (same ≡ waker) × (new ≡ old)
+  Hears is_clone id number waker (Wait older) old new =
+      (old.first + length old.items ≤ number) × (old.is_closed ≡ false) × (older ≡ held id old.waiting)
+      × (new.items ≡ old.items) × (new.first ≡ old.first) × Puts id (Some waker) old.waiting new.waiting
+  Hears is_clone id number waker (Silence same) old new =
+      (old.first + length old.items ≤ number) × (old.is_closed ≡ true) × (same ≡ waker) × (new ≡ old)
+
+abbrev pub IsNewest : {T : Type 0} → (T → T → Type 0) → List T → Option T → Type 0
+IsNewest {T} is_clone items (Some item) =
+    (original : T) × (get_elem? items (length items - 1) ≡ Some original) × is_clone original item
+IsNewest is_clone items None = items ≡ []

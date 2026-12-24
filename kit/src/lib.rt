@@ -3,5 +3,13 @@
 
 #![targets("x86_64-linux")]
 
+pub mod broadcast;
+pub mod cancel;
 pub mod channel;
+pub mod io;
+pub mod select;
+pub mod semaphore;
 pub mod threads;
+mod wakes;
+
+pub use select::{Either, join, select};

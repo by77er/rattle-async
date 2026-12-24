@@ -13,6 +13,7 @@ use crate::net::{Watched, would_block};
 use crate::reactor::answer;
 use crate::turns::{Begin, may_begin};
 use async_core::sources::Side;
+use async_core::streams::{Input, Output};
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::marker::Unconditional;
@@ -129,6 +130,50 @@ fn within(answer: io::Result<usize>, most: usize) -> io::Result<usize>
     }
 }
 
+#[partial]
+#[unconfined]
+fn poll_read<S: AsRawFd + Drop>(watched: &Watched<S>, context: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>>
+where
+    for<'a> &'a S: Read,
+    ensures { (count : ℕ) → result ≡ Ready (Ok count) → count ≤ length buffer.new }
+{
+    loop {
+        if may_begin(context).is_pending() {
+            return Poll::Pending;
+        }
+        watched.clear(Side::Read);
+        let result = (&watched.socket).read(buffer);
+        if !would_block(&result) {
+            return Poll::Ready(within(result, buffer.len()));
+        }
+        if !watched.wait(Side::Read, context.waker().clone()) {
+            return Poll::Pending;
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn poll_write<S: AsRawFd + Drop>(watched: &Watched<S>, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>>
+where
+    for<'a> &'a S: Write,
+    ensures { (count : ℕ) → result ≡ Ready (Ok count) → count ≤ length bytes.now }
+{
+    loop {
+        if may_begin(context).is_pending() {
+            return Poll::Pending;
+        }
+        watched.clear(Side::Write);
+        let result = (&watched.socket).write(bytes);
+        if !would_block(&result) {
+            return Poll::Ready(within(result, bytes.len()));
+        }
+        if !watched.wait(Side::Write, context.waker().clone()) {
+            return Poll::Pending;
+        }
+    }
+}
+
 /// Reads at least one byte, unless the peer has closed its side or the buffer is empty.
 #[partial]
 #[unconfined]
@@ -194,19 +239,7 @@ where
     pub fn poll_read(&mut self, context: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>>
         ensures { (count : ℕ) → result ≡ Ready (Ok count) → count ≤ length buffer.new }
     {
-        loop {
-            if may_begin(context).is_pending() {
-                return Poll::Pending;
-            }
-            self.0.clear(Side::Read);
-            let result = (&self.0.socket).read(buffer);
-            if !would_block(&result) {
-                return Poll::Ready(within(result, buffer.len()));
-            }
-            if !self.0.wait(Side::Read, context.waker().clone()) {
-                return Poll::Pending;
-            }
-        }
+        poll_read(&self.0, context, buffer)
     }
 
     /// Reads at least one byte, unless the peer has closed its side or the buffer is empty.
@@ -230,19 +263,7 @@ where
     pub fn poll_write(&mut self, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>>
         ensures { (count : ℕ) → result ≡ Ready (Ok count) → count ≤ length bytes.now }
     {
-        loop {
-            if may_begin(context).is_pending() {
-                return Poll::Pending;
-            }
-            self.0.clear(Side::Write);
-            let result = (&self.0.socket).write(bytes);
-            if !would_block(&result) {
-                return Poll::Ready(within(result, bytes.len()));
-            }
-            if !self.0.wait(Side::Write, context.waker().clone()) {
-                return Poll::Pending;
-            }
-        }
+        poll_write(&self.0, context, bytes)
     }
 
     #[partial]
@@ -323,5 +344,51 @@ where
     #[unconfined]
     pub async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         write_all(&self.0, bytes).await
+    }
+}
+
+// Any runtime's sockets can be these, so that the kit reads and writes them all.
+
+impl<S: AsRawFd + Drop> Input for Source<S>
+where
+    for<'a> &'a S: Read,
+{
+    #[partial]
+    #[unconfined]
+    fn poll_input(&mut self, context: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
+        self.poll_read(context, buffer)
+    }
+}
+
+impl<S: AsRawFd + Drop> Output for Source<S>
+where
+    for<'a> &'a S: Write,
+{
+    #[partial]
+    #[unconfined]
+    fn poll_output(&mut self, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        self.poll_write(context, bytes)
+    }
+}
+
+impl<S: AsRawFd + Drop> Input for ReadHalf<S>
+where
+    for<'a> &'a S: Read,
+{
+    #[partial]
+    #[unconfined]
+    fn poll_input(&mut self, context: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
+        poll_read(&self.0, context, buffer)
+    }
+}
+
+impl<S: AsRawFd + Drop> Output for WriteHalf<S>
+where
+    for<'a> &'a S: Write,
+{
+    #[partial]
+    #[unconfined]
+    fn poll_output(&mut self, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        poll_write(&self.0, context, bytes)
     }
 }

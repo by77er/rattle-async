@@ -1,0 +1,80 @@
+//! Bytes that were read and not given yet. Every byte that comes in goes out once, in order: what comes in is added at
+//! the end, and what goes out with what is left is what was there.
+//!
+//! It is as simple as it can be, for the proofs. So a `take` moves what is left.
+
+ghost { from Rattle.async_core.specs.Aheads use IsLine, NoneEnds };
+ghost { from native.List use length };
+
+use std::mem;
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Ahead {
+    bytes: Vec<u8>,
+}
+
+pub enum Line {
+    /// Without its line feed.
+    One(Vec<u8>),
+    /// It is longer than was asked for. Nothing was taken.
+    TooLong,
+    /// Its end hasn't come yet.
+    More,
+}
+
+impl Ahead {
+    pub fn new() -> Ahead
+        ensures { result.bytes ≡ [] }
+    {
+        Ahead { bytes: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.bytes }
+    {
+        self.bytes.len()
+    }
+
+    pub fn put(&mut self, more: &[u8])
+        ensures { self.new.bytes ≡ self.old.bytes ++ more.now }
+    {
+        self.bytes.extend_from_slice(more);
+    }
+
+    /// The first so many bytes, or `None` if there are fewer.
+    pub fn take(&mut self, count: usize) -> Option<Vec<u8>>
+        ensures {
+            elim result [
+                | Some given ↦ (length given ≡ count) × (self.old.bytes ≡ given ++ self.new.bytes)
+                | None ↦ (self.new ≡ self.old) × (length self.old.bytes < count)
+            ]
+        }
+    {
+        if self.bytes.len() < count {
+            return None;
+        }
+        let rest = self.bytes.split_off(count);
+        Some(mem::replace(&mut self.bytes, rest))
+    }
+
+    /// The next line of `most` bytes at most, and takes its line feed too.
+    pub fn line(&mut self, most: usize) -> Line
+        ensures { IsLine most result self.old.bytes self.new.bytes }
+    {
+        let mut size = 0;
+        while size < self.bytes.len() {
+            if size > most {
+                return Line::TooLong;
+            }
+            if self.bytes[size] == b'\n' {
+                let rest = self.bytes.split_off(size + 1);
+                let mut line = mem::replace(&mut self.bytes, rest);
+                let _ = line.pop();
+                return Line::One(line);
+            }
+            size += 1;
+        }
+        if size > most { Line::TooLong } else { Line::More }
+    }
+}

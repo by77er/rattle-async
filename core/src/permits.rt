@@ -1,0 +1,133 @@
+//! Permits that tasks wait for in turn.
+//!
+//! A permit that comes back while somebody waits goes to the one who has waited longest, and isn't free in between: so
+//! nobody passes the others, and `none_waits` holds. If that task is gone by then, `forget` gives its permit out again.
+//! A permit is a `Slip`, which has no `Drop` and which only this file makes, so the compiler refuses code that loses one.
+
+ghost { from Rattle.async_core.specs.Permits use Asks, Forgets, NoneWaits, Returns };
+ghost { from Rattle.async_core.specs.Tables use HasNone };
+
+use crate::shelf::Owed;
+use crate::table::Table;
+use std::cell::HasKey;
+
+/// `W` wakes a task.
+#[derive(Drop)]
+pub struct Permits<W> {
+    free: usize,
+    /// By number. Who came first has the smallest.
+    waiting: Table<W>,
+    /// These have a permit, and haven't come for it yet.
+    granted: Table<()>,
+    next_id: u64,
+    ghost none_waits: { NoneWaits free waiting },
+}
+
+impl<W> HasKey for Permits<W> {
+    ghost Key = { ⊤ };
+    ghost key = { λ _. tt };
+}
+
+/// One permit.
+pub struct Slip(());
+
+/// A permit in a guard, whose drop has to give it back. A type with a `Drop` can't hold a `Slip`, so this has one, and
+/// the compiler can't check that one place.
+#[derive(Drop)]
+pub struct Kept(());
+
+impl Slip {
+    pub fn keep(self) -> Kept {
+        let Slip(()) = self;
+        Kept(())
+    }
+}
+
+impl Kept {
+    pub fn slip(self) -> Slip {
+        let Kept(()) = self;
+        Slip(())
+    }
+}
+
+pub enum Asked<W> {
+    /// The waker isn't needed.
+    Granted(Slip, W),
+    /// The waker is stored, and an older one comes back.
+    Queued(Option<W>),
+}
+
+impl<W> Permits<W> {
+    pub fn new(permits: usize) -> Permits<W>
+        ensures { (result.free ≡ permits) × HasNone result.waiting × HasNone result.granted }
+    {
+        Permits { free: permits, waiting: Table::new(), granted: Table::new(), next_id: 0 }
+    }
+
+    pub fn free(&self) -> usize
+        ensures { result ≡ self.now.free }
+    {
+        self.free
+    }
+
+    /// A number for somebody who is going to ask.
+    pub fn take_id(&mut self) -> u64
+        ensures { (result ≡ self.old.next_id) × (self.new.free ≡ self.old.free) × (self.new.waiting ≡ self.old.waiting) × (self.new.granted ≡ self.old.granted) }
+        ensures next { self.old.next_id < 2 ^ 64 - 1 → self.new.next_id ≡ self.old.next_id + 1 }
+    {
+        let id = self.next_id;
+        self.next_id = id.saturating_add(1);
+        id
+    }
+
+    /// A permit, if one is free now. Then nobody waits.
+    pub fn try_ask(&mut self) -> Option<Slip>
+        ensures {
+            elim result [
+                | Some _ ↦ (self.old.free ≡ self.new.free + 1) × HasNone self.old.waiting × (self.new.waiting ≡ self.old.waiting) × (self.new.granted ≡ self.old.granted)
+                | None ↦ (self.old.free ≡ 0) × (self.new ≡ self.old)
+            ]
+        }
+    {
+        if self.free == 0 {
+            return None;
+        }
+        self.free -= 1;
+        Some(Slip(()))
+    }
+
+    pub fn ask(&mut self, id: u64, waker: W) -> Asked<W>
+        ensures { Asks id waker result self.old self.new }
+    {
+        if self.granted.remove(id as u128).is_some() {
+            return Asked::Granted(Slip(()), waker);
+        }
+        match self.try_ask() {
+            Some(slip) => Asked::Granted(slip, waker),
+            None => Asked::Queued(self.waiting.insert(id as u128, waker)),
+        }
+    }
+
+    /// The permit goes to who has waited longest, or is free.
+    pub fn give_back(&mut self, slip: Slip) -> Option<Owed<W>>
+        ensures { Returns result self.old self.new }
+    {
+        let Slip(()) = slip;
+        if let Some(id) = self.waiting.first_key() {
+            if let Some(waker) = self.waiting.remove(id) {
+                let _ = self.granted.insert(id, ());
+                return Some(Owed(waker));
+            }
+        }
+        self.free = self.free.saturating_add(1);
+        None
+    }
+
+    /// Who asked is gone. If it had a permit, that has to go to somebody else.
+    pub fn forget(&mut self, id: u64) -> (Option<W>, Option<Slip>)
+        ensures { Forgets id result.0 result.1 self.old self.new }
+    {
+        let slip = if self.granted.remove(id as u128).is_some() { Some(Slip(())) } else { None };
+        (self.waiting.remove(id as u128), slip)
+    }
+}

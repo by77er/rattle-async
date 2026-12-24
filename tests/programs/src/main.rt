@@ -1,0 +1,56 @@
+//! Small versions of the programs that people write with an async library, and a check of each part that they need. A
+//! failed check ends the program with 1.
+
+#![targets("x86_64-linux")]
+
+mod parts;
+mod whole;
+
+use rattle_async::Runtime;
+use std::println;
+use std::process;
+
+#[partial]
+#[unconfined]
+fn check(name: &str, holds: bool) {
+    if !holds {
+        println!("FAILED: {name}");
+        process::exit(1);
+    }
+    println!("ok: {name}");
+}
+
+#[partial]
+#[unconfined]
+fn start(threads: usize) -> Runtime {
+    match Runtime::new(threads) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            println!("can't start the runtime: {error}");
+            process::exit(1)
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    parts::pairs();
+    parts::semaphore();
+    parts::cancel();
+    parts::intervals();
+    parts::sets();
+    parts::any();
+    parts::one_to_many();
+    parts::reader();
+    parts::blocking();
+    parts::shared_file();
+    whole::chat();
+    whole::pool();
+    whole::pipeline();
+    whole::requests();
+    whole::shutdown();
+    whole::copy();
+    whole::process();
+    println!("all is well");
+}

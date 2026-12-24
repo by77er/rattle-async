@@ -94,6 +94,31 @@ It doesn't say who steals from whom, when, or how much, so no choice of those ca
 - `EveryWorkerStops` in [Workers.antt](core/specs/Workers.antt): once a worker's queue is closed and stays empty, the worker stops, whatever it is doing, and even if it sleeps.
 - So a shutdown ends, if the polls that run then return, and the drops of the tasks' futures do.
 
+## What each part of the kit promises
+
+Each part has its state in one type of `core`, behind one lock, and every call on it has a contract that says what it gives and what it leaves. The words here say the same as those contracts, which are in `core/specs`. The kit and `runtime` only take the lock, call one of these, and wake whom it names. They can't forget to: `Owed`, `Givers` and `Slip` have no `Drop`, so the compiler refuses code that loses one.
+
+| | What it does, exactly | Proved in |
+| --- | --- | --- |
+| `select` | While it is pending, both are. Its output is one that the future which it names gave, by that future's own rules. If both are ready, the one that is asked first in this poll wins, and they take turns in that | `Selects` in `kit/specs/Pairs.antt` |
+| `join` | It is ready once both are, and then gives both outputs, each one that its own future gave | `Joins` in the same file |
+| `Semaphore` | No permit is made or lost: one that comes back goes to who has waited longest, or is free, and then nobody waits. Nobody passes those who wait. A permit that was kept for somebody who left comes out of `forget` | `Asks`, `Returns`, `Forgets` and `NoneWaits` in `Permits.antt` |
+| `cancel::Token` | Once it is set it stays set, everybody who waited comes out in that same step, and nobody waits after it | `NoneWaits` in `Flags.antt`, and `flag.rt` |
+| `Interval` | It ticks at whole multiples of the period after its start. The next tick is the first of those that is still to come, so late ones are left out | `next_tick` in `ticks.rt` |
+| `TaskSet` | Each task comes out once, in the order in which they ended. `None` comes only when no task is left, and nobody waits while there is a result | `Nexts`, `Finishes` and `Waits` in `Groups.antt` |
+| `spawn_any` | The handle gives the first thing that the task put in, once | `Fills` and `Takes` in `Replies.antt` |
+| `broadcast`, `watch` | A receiver that asks for item n gets item n, or the exact number of those that it has missed, or waits because n hasn't been sent, or hears that there will be none. The line holds no more than its room | `Hears` in `Casts.antt`, and `cast.rt` |
+| `Reader` | Each byte comes out once and in order. `exact` gives that many bytes. A line ends at the first line feed, and has no more bytes than was asked for | `IsLine` in `Aheads.antt`, `ahead.rt`, and the contract of `exact` |
+| `channel`, `Threads` | As in the table of [README.md](README.md#what-is-proved) | `Lines.antt`, `Staffs.antt` |
+
+What no theorem says of them:
+
+- **That a task which waits is woken in the end.** Each contract names who has to be woken, and the compiler checks that somebody does it. That the task then runs is promise 6.
+- **That what is dropped gives back what it had**: a permit, a place in the line, a child token. A type with a `Drop` can't hold a value without one, so `Permit` holds a `Kept` that anybody could drop. This is plain from those few `Drop`s, and tested by thousands of waits that are canceled at any moment.
+- **That a thing in `Threads::wrap` is worked on by one job at a time.** There is no contract for it, and none is needed: there is one value, the job has it while it works, and the borrow checker lets nobody else touch it. The next call waits until it is back. A call that is dropped before its work began doesn't begin it.
+- **That the task's output is what `TaskSet` and `spawn_any` put in.** It is plain from one line of each. Only a `JoinHandle` proves it, since its type knows the future. A `dyn` in a field can't carry such a contract today, so there is no way to turn a `JoinHandle` into a handle without the future's type.
+- **What the resolver answers** to `Threads::look_up`. It is the library's.
+
 ## What this rests on
 
 Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/THREAT_MODEL.md), and these:

@@ -2,17 +2,21 @@
 
 #![targets("x86_64-linux")]
 
+mod any;
 mod executor;
 mod join;
 pub mod net;
 mod reactor;
 mod runtime;
+mod set;
 pub mod signal;
 pub mod source;
 mod task;
 pub mod time;
 mod turns;
 
+pub use any::AnyHandle;
 pub use join::{Canceled, JoinHandle};
 pub use runtime::{Handle, Runtime};
+pub use set::TaskSet;
 pub use turns::yield_now;

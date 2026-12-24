@@ -1,0 +1,8 @@
+-- Who waits for a `Flag`.
+from Rattle.async_core.specs.Tables use HasNoKey
+from Rattle.async_core.types use table-Table as Table
+from RattleGenerated.Prelude use ◌≡◌
+from std.Bool use Bool, true
+
+abbrev pub NoneWaits : {W : Type 0} → Bool → Table W → Type 0
+NoneWaits is_set waiting = is_set ≡ true → HasNoKey waiting

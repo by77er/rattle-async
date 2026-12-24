@@ -1,0 +1,130 @@
+//! Tasks that belong together: their results as they end, and all of them canceled when the set is dropped.
+//!
+//! Each task comes out once, and nobody waits while there is a result: that is proved in `async_core::group`.
+
+use crate::executor::Shared;
+use crate::join::Canceled;
+use crate::runtime::Handle;
+use crate::task::Task;
+use async_core::group::{Group, Outcome};
+use async_core::lock::Lock;
+use async_core::shelf::Owed;
+use std::boxed::Box;
+use std::future::Future;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+type Tasks<T> = Lock<Group<Arc<Task>, Result<T, Canceled>, Waker>>;
+
+/// Made by [`Handle::set`]. The tasks may be of different futures with the same output.
+pub struct TaskSet<T: Send + Drop + 'static> {
+    shared: Arc<Shared>,
+    tasks: Arc<Tasks<T>>,
+}
+
+/// Tells the set how its task ended. If it is dropped first, the task was canceled.
+struct Member<T: Send + Drop + 'static> {
+    tasks: Arc<Tasks<T>>,
+    id: Option<u64>,
+}
+
+impl<T: Send + Drop + 'static> Member<T> {
+    #[partial]
+    #[unconfined]
+    fn tell(&mut self, outcome: Result<T, Canceled>) {
+        if let Some(id) = self.id.take() {
+            let (_task, waiter) =
+                self.tasks.with(move |tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.finish(id, outcome) });
+            if let Some(Owed(waker)) = waiter {
+                waker.wake();
+            }
+        }
+    }
+}
+
+impl<T: Send + Drop + 'static> Drop for Member<T> {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.tell(Err(Canceled));
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn belong<T: Send + Drop + 'static, F: Future<Output = T> + Drop>(future: F, member: Member<T>) {
+    let mut member = member;
+    let output = future.await;
+    member.tell(Ok(output));
+}
+
+impl<T: Send + Drop + 'static> TaskSet<T> {
+    pub(crate) fn new(shared: Arc<Shared>) -> TaskSet<T> {
+        TaskSet { shared, tasks: Arc::new(Lock::new(Group::new())) }
+    }
+
+    /// Starts a task in the set. If the runtime has shut down, the set gives a `Canceled` for it.
+    #[partial]
+    #[unconfined]
+    pub fn spawn<F: Future<Output = T> + Send + Drop + 'static>(&mut self, future: F) {
+        // After 2^64 - 1 tasks, there is no number left.
+        let Some(id) = self.tasks.with(move |tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.open() }) else {
+            return;
+        };
+        let member = Member { tasks: self.tasks.clone(), id: Some(id) };
+        if let Some(task) = self.shared.spawn(Box::pin(belong(future, member))) {
+            let _over = self.tasks.with(move |tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.attach(id, task) });
+        }
+    }
+
+    /// The result of the next task that ends, in the order in which they do. `None` says that no task is left. If the
+    /// future is dropped before it is ready, it has taken nothing.
+    pub fn next(&mut self) -> Next<'_, T> {
+        Next { set: self }
+    }
+
+    /// Asks the runtime to drop every task's future. Each still comes out of `next`.
+    #[partial]
+    #[unconfined]
+    pub fn cancel(&self) {
+        let tasks = self.tasks.with(|tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.handles() });
+        for task in &tasks {
+            if let Some(task) = task {
+                self.shared.cancel(task);
+            }
+        }
+    }
+}
+
+impl<T: Send + Drop + 'static> Drop for TaskSet<T> {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[derive(Drop)]
+#[must_use]
+pub struct Next<'a, T: Send + Drop + 'static> {
+    set: &'a mut TaskSet<T>,
+}
+
+impl<T: Send + Drop + 'static> Future for Next<'_, T> {
+    type Output = Option<Result<T, Canceled>>;
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Option<Result<T, Canceled>>> {
+        let waker = context.waker().clone();
+        match self.set.tasks.with(move |tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.next(waker) }) {
+            Outcome::One(outcome, _waker) => Poll::Ready(Some(outcome)),
+            Outcome::Later(_older) => Poll::Pending,
+            Outcome::Empty(_waker) => Poll::Ready(None),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
