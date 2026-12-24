@@ -52,13 +52,13 @@ This is a research project. It is not official, not affiliated with Anthropic, a
 | 6. Every operation asks first | Plain from the code, tested | `net.rt`, `time.rt`, `signal.rt`, `tests/fairness` | – |
 | 6. No worker sleeps while its queue has a task | **Proved** | `none_waits` in `core/src/shelf.rt`, and `Owed` has no `Drop` | – |
 | 6. No worker sleeps without a last look, or ends early | **Proved** | `Turn`, `Tired`, `Ready` and `Asleep` have no `Drop` | – |
-| 6. Every ready task is polled in the end, whoever steals or sleeps | **Proved** of every history of the queues' real contracts | `EveryReadyTaskRuns` | Fair threads, and other polls return (B). That calls under locks are a history (D) |
+| 6. Every ready task is polled in the end, whoever steals or sleeps | **Proved** of every history of the queues' real contracts, and such a history exists | `EveryReadyTaskRuns`, `SomeRunExists` in `core/specs/Workers.antt` | Fair threads, and other polls return (B). That calls under locks are a history (D) |
 | 7. The runtime's own steps never panic | **Proved** | All of `core`; queueing, waking and canceling in `runtime` | – |
 | 7. No work under a lock waits, panics or runs your code | **Proved** | `runtime/src/lock.rt` | – |
 | 7. So no deadlock among the runtime's locks | Follows from the line above, in words | `SPEC.md` | Fair threads (B) |
 | 7. After a shutdown begins, no task is added | **Proved** | `CloseIsFinal` | – |
 | 7. The workers are told to stop only after every list is closed and empty, and then each is | **Proved** of each step | `Finished`, `Emptied` and `Over` in `core/src/tasks.rt` have no `Drop` | – |
-| 7. A worker stops once its queue is closed and stays empty | **Proved** of every history of the queues' real contracts | `EveryWorkerStops` | As for `EveryReadyTaskRuns` |
+| 7. A worker stops once its queue is closed and stays empty | **Proved** of every history of the queues' real contracts, and such a history exists | `EveryWorkerStops`, `SomeRunExists` | As for `EveryReadyTaskRuns` |
 | 7. A shutdown as a whole ends | Argued from the lines above, tested | `SPEC.md`, `tests/stress` | Running polls and drops return (B, D) |
 | `epoll` does what the reactor assumes | Tested against the kernel | `tests/kernel` | – |
 | No memory leak: after each round of the stress test, as many blocks are live as after the first | Tested, by a counting allocator in the test | `tests/stress` | – |
@@ -77,7 +77,7 @@ It needs [Rattle](https://github.com/anthropics/rattle) at commit [3237c1496](ht
 
 ```sh
 bazel build //core:async_core //runtime:rattle_async //examples/echo:echo   # with every proof
-bazel test //tests/...                                                      # the kernel, a stress test, and signals
+bazel test //tests/...                                                      # the kernel, a stress test, fairness, edges and signals
 tests/mutations.py                                                          # the broken versions
 ```
 

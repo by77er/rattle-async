@@ -133,3 +133,10 @@ mod _ {J B : Type 0} where
       → (n w : ℕ) → ((worlds n).shelf w).is_over ≡ true
       → ((k : ℕ) → ((worlds (n + k)).shelf w).jobs ≡ [])
       → (k : ℕ) × ((worlds (n + k)).phase w ≡ stopped)
+
+-- The theorems above aren't about nothing: there is a run in which a worker gets a job, and later its queue is closed and
+-- stays empty. Then every other worker looks once, sleeps, is told that all is over, and stops.
+abbrev pub SomeRunExists : Type 0
+SomeRunExists = (worlds : ℕ → World ⊤ ⊤) × (steps : ℕ → Step ⊤) × IsRun worlds steps
+    × ((n : ℕ) × (w : ℕ) × (steps n ≡ pushes w tt))
+    × ((n : ℕ) × (w : ℕ) × (((worlds n).shelf w).is_over ≡ true) × ((k : ℕ) → ((worlds (n + k)).shelf w).jobs ≡ []))

@@ -8,6 +8,7 @@ pub mod Rules
 pub mod Sentry
 pub mod Slots
 pub mod Stealing
+pub mod SomeRun
 pub mod TableGoals
 pub mod TaskHistories
 pub mod TasksHistories

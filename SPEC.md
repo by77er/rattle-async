@@ -70,7 +70,7 @@ For sockets the same is `NoEventIsLost`, and the contracts of [Direction](core/s
 
 *No worker sleeps on a job.* `none_waits` is an invariant of `Shelf`: if the worker's bell is there, the queue is empty and the runtime isn't over. A push takes the bell out in the same step that puts the job in. The bell is then an `Owed`, which has no `Drop`, so the compiler refuses code that doesn't ring it.
 
-*Every job in a queue is run in the end, whatever the thieves do and whoever sleeps*: `EveryReadyTaskRuns` in [Workers.antt](core/specs/Workers.antt). It is about every endless history of all queues and workers. A step is one call of a method of `Shelf`, and what it does to the queue is that method's own contract, by the same definitions in [Shelves.antt](core/specs/Shelves.antt). What a worker may do next is a value that the method before gave it: `Turn`, `Held`, `Busy`, `Search`, `Stolen`, `Tired`, `Ready`, `Asleep` or `Risen`. None has a `Drop`, and no other file can make one, so the compiler refuses a worker that leaves the loop that the theorem is about.
+*Every job in a queue is run in the end, whatever the thieves do and whoever sleeps*: `EveryReadyTaskRuns` in [Workers.antt](core/specs/Workers.antt). It is about every endless history of all queues and workers. A step is one call of a method of `Shelf`, and what it does to the queue is that method's own contract, by the same definitions in [Shelves.antt](core/specs/Shelves.antt). What a worker may do next is a value that the method before gave it: `Turn`, `Held`, `Busy`, `Search`, `Stolen`, `Tired`, `Ready`, `Asleep` or `Risen`. None has a `Drop`, and no other file can make one, so the compiler refuses a worker that leaves the loop that the theorem is about. There is such a history, `SomeRunExists`, with a job, and a queue that is closed: so the theorems aren't about nothing.
 
 The history has to be a fair one: a worker that can do something does it in the end. One that sleeps can as soon as its bell is gone. That is so if
 
@@ -112,6 +112,8 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 | E8 | A wait ends when its time is up, and not before |
 | E9 | An event ends a wait that has already begun |
 | E10 | Events that don't fit in the buffer are reported by the next waits |
+| E11 | A new connection is news to its listener, whether or not older ones wait. To the socket that connects, so is success and refusal: it can write then |
+| E12 | A signal is news to a descriptor for signals. [tests/signals](tests/signals/run.sh) tests this one, through the runtime |
 
 **B. Linux's threads.** Its scheduler is fair in the sense of promise 6. `Thread::unpark` ends the thread's `park`, or its next one, and `Condvar` wakes whoever listened before the notice. Both are the library's, which proves that they are safe, and only tests that they wake.
 
