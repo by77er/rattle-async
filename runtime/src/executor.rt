@@ -5,7 +5,7 @@
 //! `place`, `turn`, `lists`, `sleepers`, `searching` and `count` are there only to make good ones, and a wrong value in them
 //! costs time and nothing else.
 
-use crate::lock::Lock;
+use async_core::lock::Lock;
 use crate::reactor::Reactor;
 use crate::task::{Boxed, Job, Queue, Task, Woken};
 use async_core::crew;

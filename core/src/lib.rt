@@ -1,4 +1,5 @@
-//! The part of the runtime that makes no system call and takes no lock. Everything here ends and never panics.
+//! The part of the runtime that makes no system call, and the lock around it. Everything but the wait for the lock ends, and
+//! nothing panics.
 
 #![targets("x86_64-linux")]
 #![total]
@@ -7,11 +8,14 @@
 pub mod budget;
 pub mod crew;
 pub mod direction;
+pub mod line;
+pub mod lock;
 pub mod place;
 pub mod seat;
 pub mod sentry;
 pub mod shelf;
 pub mod sources;
+pub mod staff;
 pub mod state;
 pub mod table;
 pub mod tasks;

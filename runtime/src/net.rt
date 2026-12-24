@@ -10,7 +10,7 @@ use std::net::{self, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::linux;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
@@ -36,6 +36,17 @@ impl<S: AsRawFd + Drop> Watched<S> {
     #[partial]
     pub(crate) fn clear(&self, side: Side) {
         self.shared.reactor.clear(self.id, side);
+    }
+
+    /// Whether it has become ready since the last `clear`. If not, the waker is called when it does.
+    #[partial]
+    pub(crate) fn wait(&self, side: Side, waker: Waker) -> bool {
+        self.shared.reactor.wait(self.id, side, waker)
+    }
+
+    #[partial]
+    pub(crate) fn forget(&self, side: Side) {
+        self.shared.reactor.forget(self.id, side);
     }
 
     pub(crate) fn ready(&self, side: Side) -> Ready<'_> {

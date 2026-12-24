@@ -3,7 +3,7 @@
 ghost { from Rattle.async_core.specs.Stages use IsToken, running, scheduled };
 
 use crate::executor::Shared;
-use crate::lock::Lock;
+use async_core::lock::Lock;
 use crate::turns;
 use async_core::state::State;
 use std::algebra::Half;

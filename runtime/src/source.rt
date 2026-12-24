@@ -1,0 +1,152 @@
+//! Anything with a descriptor that can wait: a UDP or Unix socket, a timer of Linux, a process, a device.
+//!
+//! So the runtime needs no copy of the library's types. The library's own type does the work, and `Source` waits when it
+//! says that it would have to:
+//!
+//! ```rust
+//! let mut socket = handle.watch(UdpSocket::bind(address)?)?;
+//! let (count, from) = socket.read_with(|socket| socket.recv_from(&mut buffer)).await?;
+//! ```
+
+use crate::executor::Shared;
+use crate::net::{Watched, would_block};
+use crate::reactor::answer;
+use crate::turns::may_begin;
+use async_core::sources::Side;
+use std::future::Future;
+use std::io;
+use std::marker::Unconditional;
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+/// `FIONBIO`, which makes a call that would wait fail instead.
+const FIONBIO: u32 = 0x5421;
+
+/// A descriptor that tasks wait for. Made by [`crate::Handle::watch`].
+#[derive(Drop)]
+pub struct Source<S: AsRawFd + Drop>(Watched<S>);
+
+#[partial]
+#[unconfined]
+fn poll_with<S: AsRawFd + Drop, R: Drop, F: FnMut(&S) -> io::Result<R> + Unconditional>(
+    watched: &Watched<S>, side: Side, call: &mut F, context: &mut Context<'_>,
+) -> Poll<io::Result<R>> {
+    loop {
+        if may_begin(context).is_pending() {
+            return Poll::Pending;
+        }
+        watched.clear(side);
+        let result = call(&watched.socket);
+        if !would_block(&result) {
+            return Poll::Ready(result);
+        }
+        if !watched.wait(side, context.waker().clone()) {
+            return Poll::Pending;
+        }
+    }
+}
+
+/// Waits for one side, and calls when it may be ready.
+struct Calling<'a, S: AsRawFd + Drop, F: Drop> {
+    watched: &'a Watched<S>,
+    side: Side,
+    call: F,
+}
+
+impl<S: AsRawFd + Drop, R: Drop, F: FnMut(&S) -> io::Result<R> + Unconditional + Drop> Future for Calling<'_, S, F> {
+    type Output = io::Result<R>;
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<io::Result<R>> {
+        poll_with(self.watched, self.side, &mut self.call, context)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+/// The reactor forgets the waker.
+impl<S: AsRawFd + Drop, F: Drop> Drop for Calling<'_, S, F> {
+    #[partial]
+    fn drop(&mut self) {
+        self.watched.forget(self.side);
+    }
+}
+
+impl<S: AsRawFd + Drop> Source<S> {
+    #[partial]
+    #[unconfined]
+    pub(crate) fn new(shared: Arc<Shared>, it: S) -> io::Result<Source<S>> {
+        let on: [u8; 4] = [1, 0, 0, 0];
+        let descriptor = it.as_raw_fd().cast_unsigned();
+        if descriptor > 0x7fff_ffff {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        answer(linux::ioctl_fionbio(descriptor, FIONBIO, Some(&on)))?;
+        Ok(Source(Watched::new(shared, it)?))
+    }
+
+    /// For calls that never wait, such as asking for an address.
+    pub fn get(&self) -> &S {
+        &self.0.socket
+    }
+
+    /// Calls this until it doesn't say `WouldBlock`, each time that there may be something to read. It takes nothing if
+    /// the future is dropped before it is ready, as long as the call takes nothing when it says `WouldBlock`.
+    #[partial]
+    #[unconfined]
+    pub async fn read_with<R: Drop, F: FnMut(&S) -> io::Result<R> + Unconditional + Drop>(&mut self, call: F) -> io::Result<R> {
+        Calling { watched: &self.0, side: Side::Read, call }.await
+    }
+
+    /// The same for calls that need room to write.
+    #[partial]
+    #[unconfined]
+    pub async fn write_with<R: Drop, F: FnMut(&S) -> io::Result<R> + Unconditional + Drop>(&mut self, call: F) -> io::Result<R> {
+        Calling { watched: &self.0, side: Side::Write, call }.await
+    }
+
+    /// Two halves for two tasks.
+    pub fn split(self) -> (ReadHalf<S>, WriteHalf<S>) {
+        let Source(watched) = self;
+        let both = Arc::new(watched);
+        (ReadHalf(both.clone()), WriteHalf(both))
+    }
+}
+
+/// The descriptor closes once both halves are gone.
+#[derive(Drop)]
+pub struct ReadHalf<S: AsRawFd + Drop>(Arc<Watched<S>>);
+
+#[derive(Drop)]
+pub struct WriteHalf<S: AsRawFd + Drop>(Arc<Watched<S>>);
+
+impl<S: AsRawFd + Drop> ReadHalf<S> {
+    pub fn get(&self) -> &S {
+        &self.0.socket
+    }
+
+    /// As [`Source::read_with`].
+    #[partial]
+    #[unconfined]
+    pub async fn read_with<R: Drop, F: FnMut(&S) -> io::Result<R> + Unconditional + Drop>(&mut self, call: F) -> io::Result<R> {
+        Calling { watched: &self.0, side: Side::Read, call }.await
+    }
+}
+
+impl<S: AsRawFd + Drop> WriteHalf<S> {
+    pub fn get(&self) -> &S {
+        &self.0.socket
+    }
+
+    /// As [`Source::write_with`].
+    #[partial]
+    #[unconfined]
+    pub async fn write_with<R: Drop, F: FnMut(&S) -> io::Result<R> + Unconditional + Drop>(&mut self, call: F) -> io::Result<R> {
+        Calling { watched: &self.0, side: Side::Write, call }.await
+    }
+}

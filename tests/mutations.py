@@ -2,7 +2,7 @@
 """Breaks the code in many ways, and checks that the compiler or a proof refuses each one.
 
 Run it from the repository's root:  tests/mutations.py [word]
-With a word, it runs only the mutations whose names have it. It changes only a copy of the sources.
+With a word, it runs only the mutations whose names or files have it. It changes only a copy of the sources.
 
 One kind of mistake passes, so it isn't here: code that never goes on, such as `loop { thread::park() }` in a worker. The
 theorems assume that a worker that can do something does it in the end.
@@ -20,6 +20,7 @@ STATE, SHELF, TASKS = "core/src/state.rt", "core/src/shelf.rt", "core/src/tasks.
 SIDE, TIMERS, SOURCES = "core/src/direction.rt", "core/src/timers.rt", "core/src/sources.rt"
 SEAT, CREW = "core/src/seat.rt", "core/src/crew.rt"
 BUDGET, SENTRY = "core/src/budget.rt", "core/src/sentry.rt"
+LINE, STAFF = "core/src/line.rt", "core/src/staff.rt"
 EXECUTOR, TASK, JOIN, NET, REACTOR = (f"runtime/src/{name}.rt" for name in ("executor", "task", "join", "net", "reactor"))
 TURNS = "runtime/src/turns.rt"
 
@@ -201,6 +202,17 @@ MUTATIONS = [
      "let slot = Slot { of: Seen::of(future), content: Content::Empty(None) };\n"
      "    let _ = future;\n    let slot = Slot { of: slot.of, content: made_up() };"),
     ("a write runs past the end", NET, "written += count;", "written += count + 1;"),
+    ("an item is taken and those who wait for room aren't called", LINE,
+     "Taken::Item(item, waker, Givers(mem::replace(&mut self.givers, Table::new())))", "Taken::Item(item, waker, Givers(Table::new()))"),
+    ("an item passes the others", LINE, "        let taker = mem::replace(&mut self.taker, None);\n        self.items.push_back(item);",
+     "        let taker = mem::replace(&mut self.taker, None);\n        self.items.push_front(item);"),
+    ("the line takes an item too many", LINE, "self.items.len() >= self.room {\n            return Given", "self.items.len() > self.room {\n            return Given"),
+    ("who takes sleeps on after the end", LINE, "                if self.is_closed {\n                    return Taken::Ended(waker);\n                }\n", ""),
+    ("an item comes and who takes isn't called", LINE, "Given::There(waker, taker)", "let _taker = taker;\n        Given::There(waker, None)"),
+    ("blocking work waits while a thread sleeps", STAFF, "if self.idle > 0 && self.called < usize::MAX {", "if false {"),
+    ("one thread too many for blocking work", STAFF, "if self.threads < self.most {", "if self.threads <= self.most {"),
+    ("a free thread takes another's call", STAFF, "        let Free(()) = free;\n",
+     "        let Free(()) = free;\n        self.called = self.called.saturating_sub(1);\n"),
 ]
 
 MADE_UP = "\nfn made_up<T>() -> Content<T> {\n    loop {}\n}\n"
@@ -247,7 +259,7 @@ def refusal(root, work, states, mutation):
 def main():
     root = pathlib.Path(__file__).resolve().parent.parent
     word = sys.argv[1] if len(sys.argv) > 1 else ""
-    chosen = [mutation for mutation in MUTATIONS if word in mutation[0]]
+    chosen = [mutation for mutation in MUTATIONS if word in mutation[0] or word in mutation[1]]
     missed = 0
     with (tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as states,
           concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", "4"))) as pool):

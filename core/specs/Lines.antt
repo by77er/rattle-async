@@ -1,0 +1,47 @@
+-- What the calls of a `Line` do.
+from Rattle.async_core.specs.Tables use HasNone, Puts, held
+from Rattle.async_core.types use
+    Dry, Ended, Full, Item, Shut, There, line-Given as Given, line-Givers as Givers, line-Line as Line, line-Taken as Taken,
+    shelf-Owed as Owed, table-Table as Table
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ◌<◌, ◌≡◌, ◌⊎◌
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- The waker that has to be called.
+abbrev pub called : {W : Type 0} → Option (Owed W) → Option W
+called (Some owed) = Some owed.field-0
+called None = None
+
+mod _ {T W : Type 0} where
+  -- Who takes waits only while there is nothing, and more may come.
+  abbrev pub WaitsToTake : List T → Bool → Option W → Type 0
+  WaitsToTake items is_closed taker = (taker ≡ None) ⊎ ((items ≡ []) × (is_closed ≡ false))
+
+  -- Nobody waits to give while there is room, or after the end.
+  abbrev pub WaitsToGive : List T → ℕ → Bool → Table W → Type 0
+  WaitsToGive items room is_closed givers = HasNone givers ⊎ ((length items ≡ room) × (is_closed ≡ false))
+
+  -- Everybody's waker has come out, so somebody has to call them.
+  abbrev pub Calls : Option (Owed W) → Givers W → (old new : Line T W) → Type 0
+  Calls taker givers old new =
+      (called taker ≡ old.taker) × (givers.field-0 ≡ old.givers) × (new.taker ≡ None) × HasNone new.givers
+
+  abbrev pub Gives : ℕ → T → W → Given T W → (old new : Line T W) → Type 0
+  Gives id item waker (There same owed) old new =
+      (same ≡ waker) × (new.items ≡ old.items ++ (item ∷ [])) × (old.is_closed ≡ false) × (new.is_closed ≡ false) × (new.room ≡ old.room)
+      × (called owed ≡ old.taker) × (new.taker ≡ None) × (new.givers ≡ old.givers)
+  Gives id item waker (Full back older) old new =
+      (back ≡ item) × (older ≡ held id old.givers) × (length old.items ≡ old.room) × (new.items ≡ old.items)
+      × (old.is_closed ≡ false) × (new.is_closed ≡ false) × (new.room ≡ old.room) × (new.taker ≡ old.taker)
+      × Puts id (Some waker) old.givers new.givers
+  Gives id item waker (Shut back same) old new = (back ≡ item) × (same ≡ waker) × (old.is_closed ≡ true) × (new ≡ old)
+
+  abbrev pub Takes : W → Taken T W → (old new : Line T W) → Type 0
+  Takes waker (Item item same givers) old new =
+      (same ≡ waker) × (old.items ≡ item ∷ new.items) × (new.is_closed ≡ old.is_closed) × (new.room ≡ old.room)
+      × (givers.field-0 ≡ old.givers) × HasNone new.givers
+  Takes waker (Dry older) old new =
+      (old.items ≡ []) × (new.items ≡ []) × (old.is_closed ≡ false) × (new.is_closed ≡ false) × (new.room ≡ old.room)
+      × (older ≡ old.taker) × (new.taker ≡ Some waker) × (new.givers ≡ old.givers)
+  Takes waker (Ended same) old new = (same ≡ waker) × (old.items ≡ []) × (old.is_closed ≡ true) × (new ≡ old)

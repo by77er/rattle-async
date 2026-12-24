@@ -4,7 +4,7 @@ ghost { from Rattle.rattle_async.specs.Results use IsFor, IsResultOf, Joins };
 ghost { from Rattle.rattle_async.types use Full, Taken };
 
 use crate::executor::Shared;
-use crate::lock::Lock;
+use async_core::lock::Lock;
 use crate::task::Task;
 use std::cell::{HasKey, Seen};
 use std::future::Future;

@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# What tasks use with any executor: it needs nothing but wakers and threads.
+rattle_library(
+    name = "async_kit",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//core:async_core",
+        "@rattle//library/std",
+    ],
+)

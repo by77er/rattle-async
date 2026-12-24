@@ -1,0 +1,187 @@
+//! Threads that do work which blocks, such as reading a file, and the jobs that wait for one.
+//!
+//! No job waits while a thread has nothing to do, or while there may be one more thread: `nobody_idles`. What a caller or
+//! a thread has to do next is a value, as in `shelf.rt`: `Call`, `Hire`, `Free` or `Idle`. None has a `Drop`, so the
+//! compiler refuses code that calls nobody, or a thread that ends while the staff goes on.
+
+ghost { from Rattle.async_core.types use Calls, Denied, Do, Doze, Hires, Leave, Waits };
+ghost { from Rattle.async_core.specs.Staffs use NobodyIdles };
+ghost { from native.List use length };
+
+use std::cell::HasKey;
+use std::collections::VecDeque;
+use std::mem;
+
+#[derive(Drop)]
+pub struct Staff<J> {
+    jobs: VecDeque<J>,
+    /// Threads that sleep, and that nobody has called.
+    idle: usize,
+    /// Threads that were called, and haven't come yet.
+    called: usize,
+    threads: usize,
+    most: usize,
+    is_over: bool,
+    ghost few: { threads ≤ most },
+    ghost some: { 0 < most },
+    ghost none_left: { is_over ≡ true → jobs ≡ [] },
+    ghost nobody_idles: { NobodyIdles jobs idle called threads most },
+}
+
+impl<J> HasKey for Staff<J> {
+    ghost Key = { ⊤ };
+    ghost key = { λ _. tt };
+}
+
+/// One sleeping thread has to be called.
+pub struct Call(());
+
+impl Call {
+    /// It has been.
+    pub fn made(self) {
+        let Call(()) = self;
+    }
+}
+
+/// A new thread has to be started, for this job.
+pub struct Hire<J>(J);
+
+impl<J> Hire<J> {
+    /// For the new thread.
+    pub fn start(self) -> (J, Free) {
+        let Hire(job) = self;
+        (job, Free(()))
+    }
+}
+
+/// The thread has to ask for the next job.
+pub struct Free(());
+
+/// The thread has to sleep until it is called.
+pub struct Idle(());
+
+pub enum Placed<J> {
+    /// Every thread works, and the first that is free takes it.
+    Waits,
+    Calls(Call),
+    Hires(Hire<J>),
+    /// It is over.
+    Denied(J),
+}
+
+pub enum Task<J> {
+    Do(J, Free),
+    Doze(Idle),
+    Leave,
+}
+
+impl<J> Staff<J> {
+    /// One thread at least. They are started when they are needed.
+    pub fn new(most: usize) -> Staff<J>
+        ensures { (result.jobs ≡ []) × (result.threads ≡ 0) × (result.most ≡ max 1 most) × (result.is_over ≡ false) }
+    {
+        let most = if most == 0 { 1 } else { most };
+        Staff { jobs: VecDeque::new(), idle: 0, called: 0, threads: 0, most, is_over: false }
+    }
+
+    pub fn place(&mut self, job: J) -> Placed<J>
+        ensures {
+            elim result [
+                | Waits ↦ self.new.jobs ≡ self.old.jobs ++ (job ∷ [])
+                | Calls _ ↦ (self.new.jobs ≡ self.old.jobs ++ (job ∷ [])) × (self.new.called ≡ self.old.called + 1)
+                | Hires hire ↦ (hire.field-0 ≡ job) × (self.new.jobs ≡ self.old.jobs) × (self.new.threads ≡ self.old.threads + 1)
+                | Denied same ↦ (same ≡ job) × (self.old.is_over ≡ true) × (self.new ≡ self.old)
+            ]
+        }
+    {
+        if self.is_over {
+            return Placed::Denied(job);
+        }
+        if self.idle > 0 && self.called < usize::MAX {
+            self.idle -= 1;
+            self.called += 1;
+            self.jobs.push_back(job);
+            return Placed::Calls(Call(()));
+        }
+        if self.threads < self.most {
+            self.threads += 1;
+            return Placed::Hires(Hire(job));
+        }
+        self.jobs.push_back(job);
+        Placed::Waits
+    }
+
+    /// A thread is free.
+    pub fn next(&mut self, free: Free) -> Task<J>
+        ensures calls { self.new.called ≡ self.old.called }
+        ensures {
+            elim result [
+                | Do job _ ↦ (self.old.jobs ≡ job ∷ self.new.jobs)
+                | Doze _ ↦ (self.old.jobs ≡ []) × (self.old.is_over ≡ false) × (self.old.idle < 2 ^ 64 - 1 → self.new.idle ≡ self.old.idle + 1)
+                | Leave ↦ (self.old.jobs ≡ []) × (self.old.is_over ≡ true)
+            ]
+        }
+    {
+        let Free(()) = free;
+        self.find()
+    }
+
+    /// The next job, or none for now, or for ever.
+    fn find(&mut self) -> Task<J>
+        ensures calls { self.new.called ≡ self.old.called }
+        ensures {
+            elim result [
+                | Do job _ ↦ (self.old.jobs ≡ job ∷ self.new.jobs)
+                | Doze _ ↦ (self.old.jobs ≡ []) × (self.old.is_over ≡ false) × (self.old.idle < 2 ^ 64 - 1 → self.new.idle ≡ self.old.idle + 1)
+                | Leave ↦ (self.old.jobs ≡ []) × (self.old.is_over ≡ true)
+            ]
+        }
+    {
+        match self.jobs.pop_front() {
+            Some(job) => Task::Do(job, Free(())),
+            None => {
+                if self.is_over {
+                    return Task::Leave;
+                }
+                self.idle = self.idle.saturating_add(1);
+                Task::Doze(Idle(()))
+            }
+        }
+    }
+
+    /// A thread that slept looks up. It may be too soon.
+    pub fn wake(&mut self, idle: Idle) -> Task<J>
+        ensures calls { self.new.called ≡ self.old.called - 1 }
+        ensures {
+            elim result [
+                | Do job _ ↦ (self.old.jobs ≡ job ∷ self.new.jobs)
+                | Doze _ ↦ (self.old.jobs ≡ []) ⊎ (self.new ≡ self.old)
+                | Leave ↦ (self.old.jobs ≡ []) × (self.old.is_over ≡ true)
+            ]
+        }
+    {
+        if self.called == 0 && !self.is_over {
+            return Task::Doze(idle);
+        }
+        let Idle(()) = idle;
+        // The call is answered in the same step in which the job is taken. Nobody else may come between the two.
+        match self.jobs.pop_front() {
+            Some(job) => {
+                self.called = self.called.saturating_sub(1);
+                Task::Do(job, Free(()))
+            }
+            None => {
+                self.called = self.called.saturating_sub(1);
+                self.find()
+            }
+        }
+    }
+
+    /// The jobs that no thread has begun come back. Every thread that sleeps has to be called.
+    pub fn end(&mut self) -> (VecDeque<J>, Call)
+        ensures { (result.0 ≡ self.old.jobs) × (self.new.jobs ≡ []) × (self.new.is_over ≡ true) }
+    {
+        self.is_over = true;
+        (mem::replace(&mut self.jobs, VecDeque::new()), Call(()))
+    }
+}

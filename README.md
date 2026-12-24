@@ -54,12 +54,14 @@ This is a research project. It is not official, not affiliated with Anthropic, a
 | 6. No worker sleeps without a last look, or ends early | **Proved** | `Turn`, `Tired`, `Ready` and `Asleep` have no `Drop` | – |
 | 6. Every ready task is polled in the end, whoever steals or sleeps | **Proved** of every history of the queues' real contracts, and such a history exists | `EveryReadyTaskRuns`, `SomeRunExists` in `core/specs/Workers.antt` | Fair threads, and other polls return (B). That calls under locks are a history (D) |
 | 7. The runtime's own steps never panic | **Proved** | All of `core`; queueing, waking and canceling in `runtime` | – |
-| 7. No work under a lock waits, panics or runs your code | **Proved** | `runtime/src/lock.rt` | – |
+| 7. No work under a lock waits, panics or runs your code | **Proved** | `core/src/lock.rt` | – |
 | 7. So no deadlock among the runtime's locks | Follows from the line above, in words | `SPEC.md` | Fair threads (B) |
 | 7. After a shutdown begins, no task is added | **Proved** | `CloseIsFinal` | – |
 | 7. The workers are told to stop only after every list is closed and empty, and then each is | **Proved** of each step | `Finished`, `Emptied` and `Over` in `core/src/tasks.rt` have no `Drop` | – |
 | 7. A worker stops once its queue is closed and stays empty | **Proved** of every history of the queues' real contracts, and such a history exists | `EveryWorkerStops`, `SomeRunExists` | As for `EveryReadyTaskRuns` |
 | 7. A shutdown as a whole ends | Argued from the lines above, tested | `SPEC.md`, `tests/stress` | Running polls and drops return (B, D) |
+| A channel's items come once and in order, and nobody waits while there is an item or room for one | **Proved** of each step | `core/src/line.rt`; `Owed` and `Givers` have no `Drop` | – |
+| No blocking work waits while a thread of the pool has nothing to do, and there are never more threads than asked for | **Proved** of each step | `nobody_idles` and `few` in `core/src/staff.rt` | That who has a `Call` rings the bell, which is plain from the code |
 | `epoll` does what the reactor assumes | Tested against the kernel | `tests/kernel` | – |
 | No memory leak: after each round of the stress test, as many blocks are live as after the first | Tested, by a counting allocator in the test | `tests/stress` | – |
 
@@ -69,14 +71,14 @@ There are no axioms, no starred clauses and no skipped goals. The tests and the 
 
 ### Do the proofs say anything?
 
-`tests/mutations.py` breaks the code in 86 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
+`tests/mutations.py` breaks the code in 94 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
 
 ## Building
 
 It needs [Rattle](https://github.com/anthropics/rattle) at commit [3237c1496](https://github.com/anthropics/rattle/commit/3237c1496), with its compiler built at `build/rattle`, in `../ext/rattle/rattle`. For another place, add `--override_module=rattle=/path/to/rattle/rattle`.
 
 ```sh
-bazel build //core:async_core //runtime:rattle_async //examples/echo:echo   # with every proof
+bazel build //core:async_core //kit:async_kit //runtime:rattle_async //examples/echo:echo   # with every proof
 bazel test //tests/...                                                      # the kernel, a stress test, fairness, edges and signals
 tests/mutations.py                                                          # the broken versions
 ```
@@ -89,6 +91,25 @@ git_override(module_name = "rattle_async", remote = "https://github.com/by77er/r
 ```
 
 and `@rattle_async//runtime:rattle_async` in a target's `deps`.
+
+## The parts
+
+The library is in three parts, and none of them copies the types of `std`:
+
+| | What it has | What it needs |
+| --- | --- | --- |
+| `//core:async_core` | What the other two decide, and nearly all proofs | No system calls |
+| `//kit:async_kit` | `channel`, and `Threads` for work that blocks, such as files and host names | Wakers and threads. It works with any executor |
+| `//runtime:rattle_async` | Tasks, timers, signals, TCP, and `Handle::watch` for anything with a descriptor | Linux |
+
+`Handle::watch` takes the library's own type, so a UDP or Unix socket needs nothing new here:
+
+```rust
+let mut socket = handle.watch(UdpSocket::bind(address)?)?;
+let (count, from) = socket.read_with(|socket| socket.recv_from(&mut buffer)).await?;
+```
+
+A `Source` can be split in two halves for two tasks. There is no hidden runtime and no hidden pool of threads: a program makes each one, and hands it on.
 
 ## Speed against Tokio
 
@@ -133,15 +154,15 @@ Twenty threads:
 ## What Tokio has and this doesn't
 
 - **A slot for the task that was woken last**, which runs next. Messages between two tasks are faster with it.
-- **Threads for blocking work**, `spawn_local`, a runtime on the current thread, channels, `select!`, files, processes, UDP and Unix sockets. Of signals, it has only those a program subscribes to before it starts the runtime.
+- **`spawn_local`**, a runtime on the current thread, `select!`, processes, broadcast channels, semaphores and async locks. Of signals, it has only those a program subscribes to before it starts the runtime.
 - **Other systems than Linux on x86-64.**
 
 ## Versioning
 
 Releases follow [semantic versioning](https://semver.org): the version is in `MODULE.bazel`, and each release has a tag
 `vX.Y.Z` and a GitHub release. While the version is 0.x, a minor release (0.1 → 0.2) may break what uses it, and a patch
-release (0.1.0 → 0.1.1) only fixes. The public API is the public items of `@rattle_async//runtime:rattle_async` and
-`@rattle_async//core:async_core`, the contracts on those items, and the labels of those targets. A contract that asks
+release (0.1.0 → 0.1.1) only fixes. The public API is the public items of `@rattle_async//runtime:rattle_async`,
+`@rattle_async//kit:async_kit` and `@rattle_async//core:async_core`, the contracts on those items, and the labels of those targets. A contract that asks
 more of its caller, or promises less, is a breaking change. Examples, tests and tools may change in any release. So may
 the benchmarks, and `SPEC.md`, which describes the runtime inside.
 

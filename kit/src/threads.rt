@@ -1,0 +1,132 @@
+//! Threads for work that blocks, such as reading a file or asking for a host's address, so that no worker of a runtime
+//! waits for it.
+//!
+//! There is no hidden pool: whoever needs one makes it, says how many threads it may have, and hands it on. Threads are
+//! started when they are needed. What a caller and a thread do next is in `async_core::staff`, with its proofs: no job
+//! waits while a thread has nothing to do, or while there may be one more.
+
+use crate::channel::{Receiver, channel};
+use async_core::lock::Lock;
+use async_core::staff::{Free, Placed, Staff, Task};
+use std::boxed::Box;
+use std::marker::Unconditional;
+use std::future::Future;
+use std::sync::{Arc, Condvar};
+use std::task::{Context, Poll};
+use std::thread;
+
+type Job = Box<dyn FnOnce() + Unconditional + Send + Drop>;
+
+#[derive(Drop)]
+struct Shared {
+    staff: Lock<Staff<Job>>,
+    bell: Condvar,
+}
+
+/// Dropping it drops the work that no thread has begun, and doesn't wait for the rest: work that blocks can't be
+/// stopped, and a program that ends shouldn't wait for it.
+pub struct Threads {
+    shared: Arc<Shared>,
+}
+
+/// The work was dropped before a thread began it, since its `Threads` are gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dropped;
+
+impl Threads {
+    #[partial]
+    #[unconfined]
+    pub fn new(most: usize) -> Threads {
+        Threads { shared: Arc::new(Shared { staff: Lock::new(Staff::new(most)), bell: Condvar::new() }) }
+    }
+
+    /// Does the work in one of the threads. If the answer is dropped, the work goes on.
+    #[partial]
+    #[unconfined]
+    pub fn run<T, F>(&self, work: F) -> Answer<T>
+    where
+        T: Send + Drop + 'static,
+        F: FnOnce() -> T + Unconditional + Send + Drop + 'static,
+    {
+        let (sender, receiver) = channel(1);
+        let job: Job = Box::new(move || {
+            // There is room for one. If nobody waits for the answer any more, it is dropped.
+            let _ = sender.try_send(work());
+        });
+        match self.shared.staff.with(move |staff| total_if { ⊤ } panics_only_if { ⊥ } { staff.place(job) }) {
+            Placed::Waits => {}
+            Placed::Calls(call) => {
+                self.shared.bell.notify_one();
+                call.made();
+            }
+            Placed::Hires(hire) => {
+                let shared = self.shared.clone();
+                let (job, free) = hire.start();
+                let _thread = thread::spawn(move || serve(shared, job, free));
+            }
+            Placed::Denied(_job) => {}
+        }
+        Answer(receiver)
+    }
+}
+
+impl Drop for Threads {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        let (_jobs, call) = self.shared.staff.with(move |staff| total_if { ⊤ } panics_only_if { ⊥ } { staff.end() });
+        self.shared.bell.notify_all();
+        call.made();
+    }
+}
+
+/// What a thread does.
+#[partial]
+#[unconfined]
+fn serve(shared: Arc<Shared>, job: Job, free: Free) {
+    job();
+    let mut task = shared.staff.with(move |staff| total_if { ⊤ } panics_only_if { ⊥ } { staff.next(free) });
+    loop {
+        task = match task {
+            Task::Do(job, free) => {
+                job();
+                shared.staff.with(move |staff| total_if { ⊤ } panics_only_if { ⊥ } { staff.next(free) })
+            }
+            Task::Doze(idle) => {
+                // Whoever calls after this ends the wait below, and who called before it is seen by `wake`.
+                let listener = shared.bell.listen();
+                match shared.staff.with(move |staff| total_if { ⊤ } panics_only_if { ⊥ } { staff.wake(idle) }) {
+                    Task::Doze(idle) => {
+                        listener.wait();
+                        shared.staff.with(move |staff| total_if { ⊤ } panics_only_if { ⊥ } { staff.wake(idle) })
+                    }
+                    other => other,
+                }
+            }
+            Task::Leave => return,
+        };
+    }
+}
+
+/// What the work gives, once it is done.
+#[derive(Drop)]
+#[must_use]
+pub struct Answer<T: Drop>(Receiver<T>);
+
+impl<T: Drop> Future for Answer<T> {
+    type Output = Result<T, Dropped>;
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Result<T, Dropped>> {
+        match self.0.poll_next(context) {
+            Poll::Ready(Some(value)) => Poll::Ready(Ok(value)),
+            Poll::Ready(None) => Poll::Ready(Err(Dropped)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}

@@ -1,0 +1,7 @@
+//! What tasks need besides a runtime. It knows nothing of ours, and works with any executor: a task that waits here
+//! leaves its waker, and whoever changes something calls it.
+
+#![targets("x86_64-linux")]
+
+pub mod channel;
+pub mod threads;

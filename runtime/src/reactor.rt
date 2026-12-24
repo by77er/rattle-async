@@ -1,6 +1,6 @@
 //! Watches sockets and the clock, and wakes the tasks that wait for them. Whichever worker has the seat does it.
 
-use crate::lock::Lock;
+use async_core::lock::Lock;
 use async_core::direction::Wait;
 use async_core::seat::{Check, Desk, Seat};
 use async_core::sentry::{Post, Resting};

@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.async_kit.crate.given use async_core-table-Table-is_parametric-goal
+from Rattle.async_kit.crate.proofs.Filled use same_filled
+from Rattle.std.contracts use collections-btree_map-BTreeMap-read-Hidden
+from std.Path use ◌∙◌
+
+pub async_core-table-Table-is_parametric {𝓁} :
+    ⦃tree : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄ → async_core-table-Table-is_parametric-goal {𝓁}
+async_core-table-Table-is_parametric _ _ ends read read_code =
+    (λ it. record {
+      lower = record {
+        sound = record {
+          full = λ key place is. same_filled _ _ (λ _. grind) _ place ∙ it.lower.sound.full key place is;
+          apart = it.lower.sound.apart;
+        };
+      };
+    },
+      λ it. record {
+        lower = record {
+          sound = record {
+            full = λ key place is. same_filled _ _ (λ _. grind) _ place ∙ it.lower.sound.full key place is;
+            apart = it.lower.sound.apart;
+          };
+        };
+      })

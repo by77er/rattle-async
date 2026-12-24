@@ -1,0 +1,10 @@
+-- The threads that do work which blocks, and the jobs that wait for one.
+from Rattle.async_core.types use staff-Staff as Staff
+from RattleGenerated.Prelude use ℕ, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use length
+from std.List use List, []
+
+mod _ {J : Type 0} where
+  -- No job waits while somebody could do it: each has a thread that was called, or all threads work.
+  abbrev pub NobodyIdles : (jobs : List J) → (idle called threads most : ℕ) → Type 0
+  NobodyIdles jobs idle called threads most = (length jobs ≤ called) ⊎ ((idle ≡ 0) × (threads ≡ most))

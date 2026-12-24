@@ -7,12 +7,14 @@ use crate::join::{self, Canceled, JoinHandle};
 use crate::net::{TcpListener, TcpStream};
 use crate::reactor::Reactor;
 use crate::signal::SignalStream;
+use crate::source::Source;
 use crate::time::Sleep;
 use std::boxed::Box;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::signal::Signals;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -135,6 +137,13 @@ impl Handle {
     #[unconfined]
     pub async fn connect(&self, address: SocketAddr) -> io::Result<TcpStream> {
         TcpStream::connect(self.shared.clone(), address).await
+    }
+
+    /// Lets a task wait for anything with a descriptor. It fails for a file on a disk, which is always ready.
+    #[partial]
+    #[unconfined]
+    pub fn watch<S: AsRawFd + Drop>(&self, it: S) -> io::Result<Source<S>> {
+        Source::new(self.shared.clone(), it)
     }
 
     /// Lets tasks wait for signals. Subscribe before the runtime starts, with [`crate::signal::stop_requests`] or
