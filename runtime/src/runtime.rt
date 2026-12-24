@@ -73,6 +73,12 @@ impl Runtime {
     #[unconfined]
     fn stop(&mut self) {
         let _tasks = self.handle.shared.close();
+        if self.handle.shared.me().is_some() {
+            // One of its own tasks drops it. This thread can't wait for its own end, so nobody waits, and each thread ends
+            // by itself: the workers once every task is done, this one too.
+            self.handle.shared.reactor.dismiss();
+            return;
+        }
         while let Some(worker) = self.workers.pop() {
             worker.join();
         }
@@ -83,7 +89,8 @@ impl Runtime {
     }
 }
 
-/// Cancels every task, and waits until each future is dropped and each thread has ended.
+/// Cancels every task, and waits until each future is dropped and each thread has ended. If one of its own tasks drops
+/// it, it cancels them and doesn't wait.
 impl Drop for Runtime {
     #[partial]
     #[unconfined]

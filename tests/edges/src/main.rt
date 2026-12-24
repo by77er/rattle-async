@@ -40,6 +40,14 @@ fn check(name: &str, holds: bool) {
 
 #[partial]
 #[unconfined]
+fn check_quietly(name: &str, holds: bool) {
+    if !holds {
+        check(name, false);
+    }
+}
+
+#[partial]
+#[unconfined]
 fn watch() {
     loop {
         thread::sleep(Duration::from_millis(200));
@@ -216,6 +224,27 @@ fn wake_after_shutdown() {
     }
     check("a waker may outlive its runtime", canceled == 100);
     wakers.lock().clear();
+}
+
+/// A task may drop the runtime that it runs on. Its threads end then too.
+#[partial]
+#[unconfined]
+fn dropped_by_its_own_task() {
+    begin("a runtime that its own task drops");
+    thread::sleep(Duration::from_millis(50));
+    let threads = entries("/proc/self/task");
+    for round in 0..50 {
+        let runtime = start(round % 4 + 1);
+        let handle = runtime.handle().clone();
+        let drops = Arc::new(AtomicU64::new(0));
+        for _ in 0..10 {
+            let _ = handle.spawn(yield_and_count(Counted(drops.clone()), u32::MAX));
+        }
+        let task = handle.spawn(async move { drop(runtime) });
+        let _ = task.wait();
+        check_quietly("the other tasks are canceled then", wait_until(move || drops.load(Ordering::SeqCst) == 10));
+    }
+    check("a task may drop its own runtime", wait_until(move || entries("/proc/self/task") <= threads));
 }
 
 /// How many times the threads of this process have gone to sleep.
@@ -577,6 +606,7 @@ fn main() {
     }
     if runs("runtimes") {
         many_runtimes();
+        dropped_by_its_own_task();
         two_runtimes();
     }
     if runs("idle") {

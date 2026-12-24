@@ -138,4 +138,5 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 - After 2^64 - 1 tasks that were started by one worker, that worker refuses more, and `spawn` gives a handle that says `Canceled`.
 - After 2^64 - 1 timers, two timers with the same time may share an entry, and then one of them may not wake.
 - A `JoinHandle::wait` blocks its thread. Called from a task, it can deadlock the runtime, like any other call that blocks.
+- A `Runtime` that one of its own tasks drops cancels every task and doesn't wait for its threads, since one of them is its own.
 - Two tasks can deadlock each other if each awaits the other. The runtime doesn't look for that.

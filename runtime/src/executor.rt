@@ -154,7 +154,7 @@ impl Shared {
     /// This thread's number, if it is a worker of this runtime.
     #[partial]
     #[never_panics]
-    fn me(&self) -> Option<usize> {
+    pub(crate) fn me(&self) -> Option<usize> {
         let (runtime, index) = place::get()?;
         if runtime == self.runtime { Some(index) } else { None }
     }
