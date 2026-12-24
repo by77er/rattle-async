@@ -6,7 +6,7 @@
 //! costs time and nothing else.
 
 use crate::lock::Lock;
-use crate::reactor::{Events, Reactor};
+use crate::reactor::Reactor;
 use crate::task::{Boxed, Job, Queue, Task, Woken};
 use async_core::crew;
 use async_core::place;
@@ -368,23 +368,36 @@ impl Shared {
     /// Sleeps until somebody has taken the bell or an event comes, or not at all if there is something to do.
     #[partial]
     #[unconfined]
-    fn sleep(&self, me: usize, ready: Ready) -> Risen {
+    fn sleep(&self, me: usize, ready: Ready) -> Turn {
         let thread = thread::current();
         match self.worker(me).shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.rest(ready, thread) }) {
-            Rest::Look(risen, _bell) => risen,
+            Rest::Look(risen, _bell) => self.go_back(risen),
             Rest::Sleep(asleep) => {
                 // The bell is there now, so whoever sees this can ring it.
                 self.note_sleep(me);
-                let risen = self.wait(me, asleep);
+                let turn = self.wait(me, asleep);
                 self.note_awake(me);
-                risen
+                turn
             }
         }
     }
 
+    /// If the worker has the seat, it looks for events before it gives it back, and doesn't wait for one.
     #[partial]
     #[unconfined]
-    fn wait(&self, me: usize, asleep: Asleep) -> Risen {
+    fn go_back(&self, risen: Risen) -> Turn {
+        let risen = match risen.go() {
+            Ok(turn) => return turn,
+            Err(risen) => risen,
+        };
+        let events = self.reactor.wait_for_events(risen.held(), false);
+        let looked = self.reactor.handle(events);
+        self.reactor.leave(risen, looked)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn wait(&self, me: usize, asleep: Asleep) -> Turn {
         let shelf = &self.worker(me).shelf;
         let mut asleep = asleep;
         loop {
@@ -392,25 +405,17 @@ impl Shared {
                 self.watcher.store(me, Ordering::Relaxed);
                 let events = self.reactor.wait_for_events(seat, true);
                 // The bell that it gives is this worker's own: only a worker sleeps on its own shelf.
-            let (risen, _bell) = shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.rise(asleep) });
-                self.handle(me, &risen, &events);
-                return risen;
+                let (risen, _bell) = shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.rise(asleep) });
+                // The tasks that the events wake join this worker's queue.
+                self.note_awake(me);
+                let looked = self.reactor.handle(events);
+                return self.reactor.leave(risen, looked);
             }
             match shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.wake_up(asleep) }) {
-                Ok(risen) => return risen,
+                Ok(risen) => return self.go_back(risen),
                 Err(still) => asleep = still,
             }
             thread::park();
-        }
-    }
-
-    /// The tasks that it wakes join this worker's queue.
-    #[partial]
-    #[unconfined]
-    fn handle(&self, me: usize, risen: &Risen, events: &Events) {
-        self.note_awake(me);
-        if let Some(seat) = risen.seat() {
-            self.reactor.handle(seat, events);
         }
     }
 
@@ -433,7 +438,7 @@ impl Shared {
                 Next::Search(search) => match self.search(me, search, &mut spare) {
                     Ok(held) => held,
                     Err(tired) => {
-                        turn = self.reactor.leave(self.sleep(me, self.reactor.ask(tired)));
+                        turn = self.sleep(me, self.reactor.ask(tired));
                         continue;
                     }
                 },
@@ -445,14 +450,7 @@ impl Shared {
             }
             turn = match busy.done() {
                 Done::Go(turn) => turn,
-                Done::Visit(due) => {
-                    let risen = self.reactor.visit(due);
-                    if let Some(seat) = risen.seat() {
-                        let events = self.reactor.wait_for_events(seat, false);
-                        self.reactor.handle(seat, &events);
-                    }
-                    self.reactor.leave(risen)
-                }
+                Done::Visit(due) => self.go_back(self.reactor.visit(due)),
             };
         }
     }

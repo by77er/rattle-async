@@ -42,7 +42,7 @@ This is a research project. It is not official, not affiliated with Anthropic, a
 | 5. A worker waits for events, or one is awake and will: again and again, for as long as the runtime goes on | **Proved** of every history of the real contracts of the seat, and such a history exists | `SomebodyWatches`, `EventsAreCollected`, `SomeRunExists`, and `Seat` has no `Drop` | Fair threads, and every poll returns (B). That calls under a lock are a history (D). One desk per runtime (D) |
 | 5. There is one seat: nobody has it while it is on the desk, and no two workers have it | **Proved** of every history of the real contracts | `OneSeat` | As above |
 | 5. A worker that polls task after task asks for the seat after 61 polls | **Proved** of the count | `Busy::done` in `core/src/shelf.rt`, and `Due` has no `Drop` | – |
-| 5. The worker with the seat then looks at `epoll` and the timers | Plain from the code, tested | `runtime/src/executor.rt`, `tests/stress` | – |
+| 5. A worker with the seat looks at `epoll` and the timers before it gives the seat back, and forgets no events that it got | **Proved** | `Events` and `Looked` in `runtime/src/reactor.rt` have no `Drop` | That `wait_for_events` and `handle` do what they say, which is plain from their code, and tested |
 | 5. The bell of a worker fits the place where it waits | **Proved** | `bell_for` in `core/specs/Shelves.antt` | That a byte ends `epoll_wait` (A) |
 | 6. A poll that never has to wait is refused after 128 operations on sockets and timers, and not before | **Proved** of every history of the real contract of the budget | `PollsAreBounded`, `NoneIsRefusedEarly` in `core/specs/Budgets.antt` | That a thread local keeps what its thread wrote (D) |
 | 6. The refused task is woken, so it gets another turn | **Proved** | `Refused` has no `Drop` | – |
@@ -66,7 +66,7 @@ There are no axioms, no starred clauses and no skipped goals. The tests and the 
 
 ### Do the proofs say anything?
 
-`tests/mutations.py` breaks the code in 77 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
+`tests/mutations.py` breaks the code in 79 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
 
 ## Building
 

@@ -31,12 +31,16 @@ const PARTS: u64 = 16;
 const EVENTS: usize = 64;
 const EVENT_SIZE: usize = 12;
 
-/// What Linux wrote.
-#[derive(Drop)]
+/// What Linux wrote. It has no `Drop`, so the compiler refuses code that asks for events and forgets them. Only
+/// `wait_for_events` makes one.
 pub(crate) struct Events {
     bytes: [u8; EVENTS * EVENT_SIZE],
     count: usize,
 }
+
+/// Somebody has looked at `epoll` and at the timers. Only `handle` makes one, and nobody can give the seat back without
+/// one.
+pub(crate) struct Looked(());
 
 #[derive(Drop)]
 pub(crate) struct Reactor {
@@ -232,13 +236,12 @@ impl Reactor {
         self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.visit(due) })
     }
 
+    /// Gives the seat back.
     #[partial]
     #[never_panics]
-    pub(crate) fn leave(&self, risen: Risen) -> Turn {
-        match risen.go() {
-            Ok(turn) => turn,
-            Err(risen) => self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.leave(risen) }),
-        }
+    pub(crate) fn leave(&self, risen: Risen, looked: Looked) -> Turn {
+        let Looked(()) = looked;
+        self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.leave(risen) })
     }
 
     /// If it may wait, it waits for the first event or time, or for the bell.
@@ -255,16 +258,18 @@ impl Reactor {
     /// Wakes the tasks whose sockets or times are ready.
     #[partial]
     #[unconfined]
-    pub(crate) fn handle(&self, _seat: &Seat, events: &Events) {
+    pub(crate) fn handle(&self, events: Events) -> Looked {
+        let Events { bytes, count } = events;
         let mut index = 0;
-        while index < events.count && index < EVENTS {
-            self.handle_one(&events.bytes, index);
+        while index < count && index < EVENTS {
+            self.handle_one(&bytes, index);
             index += 1;
         }
         let now = self.now();
         while let Some(waker) = self.timers.with(|timers| total_if { ⊤ } panics_only_if { ⊥ } { timers.take_due(now) }) {
             waker.wake();
         }
+        Looked(())
     }
 
     #[partial]

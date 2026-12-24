@@ -212,9 +212,19 @@ impl Risen {
         self.seat.as_ref()
     }
 
+    /// The seat that `go` found.
+    pub fn held(&self) -> &Seat
+        requires { self.now.seat ≡ None → ⊥ }
+    {
+        match &self.seat {
+            Some(seat) => seat,
+            None => unreachable!(),
+        }
+    }
+
     /// A worker without the seat has nothing to give back.
     pub fn go(self) -> Result<Turn, Risen>
-        ensures { elim result [ | Ok _ ↦ self.seat ≡ None | Err risen ↦ risen ≡ self ] }
+        ensures { elim result [ | Ok _ ↦ self.seat ≡ None | Err risen ↦ (risen ≡ self) × (self.seat ≡ None → ⊥) ] }
     {
         let Risen { seat } = self;
         match seat {

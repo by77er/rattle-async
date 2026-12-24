@@ -56,7 +56,7 @@ For sockets the same is `NoEventIsLost`, and the contracts of [Direction](core/s
 - `OneSeat`: while the seat is on the desk, no worker has it, and no two workers ever have it at once.
 - `SomeRunExists`: there is a history that meets every assumption, so the theorems aren't about nothing.
 - `EventsAreCollected`: from any time on, some worker has the seat again. That needs each worker that is awake to go to the desk in the end, so it needs what promise 6 needs of threads and polls. It is about a runtime that goes on, and says nothing about one that is over.
-- That a worker which has the seat calls `epoll_wait`, wakes whom that names, and then the timers that are due, is in the code of `executor.rt` and `reactor.rt`, and no theorem says it. Both ask for the seat, so a worker without it can't.
+- A worker which has the seat has to look before it gives it back: `leave` in [reactor.rt](runtime/src/reactor.rt) asks for a `Looked`. Only `handle` makes one, and it takes the `Events` that only `wait_for_events` gives, for which the worker has to have the seat. Neither has a `Drop`. That `wait_for_events` calls `epoll_wait`, and that `handle` wakes whom that names and then the timers that are due, is in the code of these two functions, and no theorem says it.
 - The worker with the seat leaves a bell that writes a byte to the socket it waits for, and any other one a bell for `park`: `rest` has this in its contract.
 
 An event can still wait for a long poll. The worker that had the seat may run one, while the others sleep.
@@ -118,7 +118,7 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 - that a history of calls under one lock is a sequence is what a lock means, and the logic has no statement of it here;
 - that each poll of a task returns, which the fairness of every history needs: a worker that polls for ever never comes to the desk;
 - that a seat goes back to the desk that gave it. Each runtime has one desk, but nothing in the types ties a seat to its desk;
-- that the worker with the seat calls `epoll_wait` and wakes whom it names, which is in the code and not in a theorem;
+- that `wait_for_events` calls `epoll_wait` and `handle` wakes whom it names, which is in their code and not in a theorem;
 - that shutdown, which rings the bell of the worker with the seat, ends: the theorems about the seat are about a runtime that goes on;
 - that a thread local keeps what its thread wrote last, which the budget needs, and that each operation asks for its part;
 - that the running threads are a history as `IsRun` in `Workers.antt` wants it: the steps are the real contracts, but that there is such a history, and that it is fair, is about threads and not about one call.
