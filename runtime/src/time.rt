@@ -1,5 +1,7 @@
 //! Timers and timeouts.
 
+use std::error::Error;
+use std::fmt;
 use crate::executor::Shared;
 use crate::runtime::Handle;
 use crate::turns::may_begin;
@@ -72,6 +74,16 @@ impl Drop for Sleep {
 /// The time ran out first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Elapsed;
+
+impl fmt::Display for Elapsed {
+    #[partial]
+    #[unconfined]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the time ran out")
+    }
+}
+
+impl Error for Elapsed {}
 
 /// Gives the future's output, or cancels it when the time has passed.
 #[partial]

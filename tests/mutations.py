@@ -22,7 +22,7 @@ SEAT, CREW = "core/src/seat.rt", "core/src/crew.rt"
 BUDGET, SENTRY = "core/src/budget.rt", "core/src/sentry.rt"
 LINE, STAFF = "core/src/line.rt", "core/src/staff.rt"
 EXECUTOR, TASK, JOIN, NET, REACTOR = (f"runtime/src/{name}.rt" for name in ("executor", "task", "join", "net", "reactor"))
-TURNS = "runtime/src/turns.rt"
+TURNS, SOURCE = "runtime/src/turns.rt", "runtime/src/source.rt"
 
 # What it breaks, the file, the text to replace, and the new text.
 MUTATIONS = [
@@ -201,7 +201,7 @@ MUTATIONS = [
      "let slot = Slot { of: Seen::of(future), content: Content::Empty(None) };",
      "let slot = Slot { of: Seen::of(future), content: Content::Empty(None) };\n"
      "    let _ = future;\n    let slot = Slot { of: slot.of, content: made_up() };"),
-    ("a write runs past the end", NET, "written += count;", "written += count + 1;"),
+    ("a write runs past the end", SOURCE, "written += count;", "written += count + 1;"),
     ("an item is taken and those who wait for room aren't called", LINE,
      "Taken::Item(item, waker, Givers(mem::replace(&mut self.givers, Table::new())))", "Taken::Item(item, waker, Givers(Table::new()))"),
     ("an item passes the others", LINE, "        let taker = mem::replace(&mut self.taker, None);\n        self.items.push_back(item);",

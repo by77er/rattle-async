@@ -10,7 +10,6 @@ use rattle_async::time::timeout;
 use rattle_async::{Handle, Runtime};
 use std::fs::File;
 use std::future::Future;
-use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::pin::pin;
@@ -110,7 +109,7 @@ async fn pour(mut half: WriteHalf<UnixStream>, total: usize) -> bool {
     let mut written = 0;
     while written < total {
         let size = (total - written).min(bytes.len());
-        match half.write_with(|stream| { let mut stream = stream; stream.write(&bytes[..size]) }).await {
+        match half.write(&bytes[..size]).await {
             Ok(count) => written += count,
             Err(_) => return false,
         }
@@ -124,7 +123,7 @@ async fn drink(mut half: ReadHalf<UnixStream>) -> usize {
     let mut buffer = vec![0u8; 10_000];
     let mut total = 0;
     loop {
-        match half.read_with(|stream| { let mut stream = stream; stream.read(&mut buffer) }).await {
+        match half.read(&mut buffer).await {
             Ok(0) | Err(_) => return total,
             Ok(count) => total += count,
         }
@@ -243,6 +242,22 @@ fn channels() {
     }
     let count = taking.wait().unwrap_or(0);
     check("a canceled sender takes no wake-up with it", count >= 11 && count <= 21);
+
+    // One worker, and a task that never has to wait for its channel.
+    let single = start(1);
+    let handle = single.handle().clone();
+    let busy = handle.spawn(async {
+        let (sender, mut receiver) = channel(1);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            let _ = sender.try_send(1);
+            let _ = receiver.next().await;
+        }
+    });
+    let start_of_sleep = Instant::now();
+    let _ = handle.spawn(handle.sleep(Duration::from_millis(20))).wait();
+    check("a channel that always has an item lets the other tasks run", start_of_sleep.elapsed() < Duration::from_millis(200));
+    let _ = busy.wait();
 
     let (mut sender, receiver) = channel::<u32>(1);
     drop(receiver);

@@ -109,7 +109,7 @@ let mut socket = handle.watch(UdpSocket::bind(address)?)?;
 let (count, from) = socket.read_with(|socket| socket.recv_from(&mut buffer)).await?;
 ```
 
-A `Source` can be split in two halves for two tasks. There is no hidden runtime and no hidden pool of threads: a program makes each one, and hands it on.
+It is one type, `Source<S>`. `TcpStream`, `TcpListener` and the stream of signals are names for it too, so a Unix socket reads and writes as TCP does. A `Source` can be split in two halves for two tasks. There is no hidden runtime and no hidden pool of threads: a program makes each one, and hands it on.
 
 ## Speed against Tokio
 

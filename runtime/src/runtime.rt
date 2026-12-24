@@ -158,6 +158,6 @@ impl Handle {
     #[partial]
     #[unconfined]
     pub fn signals(&self, signals: Signals) -> io::Result<SignalStream> {
-        SignalStream::new(self.shared.clone(), signals)
+        self.watch(signals)
     }
 }
