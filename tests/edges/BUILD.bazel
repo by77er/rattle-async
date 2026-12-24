@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# What a program may do at the edges: shut down while other threads use the runtime, run out of descriptors, and so on.
+rattle_binary(
+    name = "edges",
+    o3 = True,
+    proved = False,
+    deps = [
+        "//runtime:rattle_async",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "edges_test",
+    timeout = "short",
+    srcs = ["//tests:run.sh"],
+    args = ["$(rootpath :edges)"],
+    data = [":edges"],
+    tags = ["requires-network"],
+)

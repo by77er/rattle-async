@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# Whether one task can hold up the others. It says how late a timer was in the worst case, and exits with 1 if a check fails.
+rattle_binary(
+    name = "fairness",
+    o3 = True,
+    proved = False,
+    deps = [
+        "//runtime:rattle_async",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "fairness_test",
+    timeout = "short",
+    srcs = ["//tests:run.sh"],
+    args = ["$(rootpath :fairness)"],
+    data = [":fairness"],
+    tags = ["requires-network"],
+)
