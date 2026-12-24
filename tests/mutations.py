@@ -19,7 +19,7 @@ import tempfile
 STATE, SHELF, TASKS = "core/src/state.rt", "core/src/shelf.rt", "core/src/tasks.rt"
 SIDE, TIMERS, SOURCES = "core/src/direction.rt", "core/src/timers.rt", "core/src/sources.rt"
 SEAT, CREW = "core/src/seat.rt", "core/src/crew.rt"
-BUDGET = "core/src/budget.rt"
+BUDGET, SENTRY = "core/src/budget.rt", "core/src/sentry.rt"
 EXECUTOR, TASK, JOIN, NET, REACTOR = (f"runtime/src/{name}.rt" for name in ("executor", "task", "join", "net", "reactor"))
 TURNS = "runtime/src/turns.rt"
 
@@ -78,26 +78,41 @@ MUTATIONS = [
     ("a worker's thread ends while the runtime goes on", EXECUTOR,
      "                Done::Go(turn) => turn,", "                Done::Go(_turn) => return,"),
     ("a worker sleeps and leaves no bell", EXECUTOR,
-     "            thread::park();\n        }\n    }", "            thread::park();\n        }\n    }\n\n"
-     "    #[partial]\n    #[unconfined]\n    fn doze(&self, ready: Ready) -> Risen {\n        thread::park();\n"
+     "                Err(still) => asleep = still,\n            }\n            thread::park();\n        }\n    }",
+     "                Err(still) => asleep = still,\n            }\n            thread::park();\n        }\n    }\n\n"
+     "    #[partial]\n    #[unconfined]\n    fn nod(&self, ready: Ready) -> Risen {\n        thread::park();\n"
      "        Risen { seat: ready.seat }\n    }"),
     ("a worker sleeps and doesn't ask for the seat", EXECUTOR,
      "self.sleep(me, self.reactor.ask(tired))", "self.sleep(me, tired)"),
     ("a worker keeps the seat while it works", REACTOR,
-     "        self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.leave(risen) })",
-     "        let _risen = risen;\n        self.desk.with(move |_desk| total_if { ⊤ } panics_only_if { ⊥ } { Turn::fresh() })"),
+     "        let (turn, bell) = self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.leave(risen) });",
+     "        let _risen = risen;\n"
+     "        let (turn, bell) = self.desk.with(move |_desk| total_if { ⊤ } panics_only_if { ⊥ } { (Turn::fresh(), None) });"),
     ("a worker loses the seat", SEAT, "            self.has_seat = true;\n", ""),
     ("two workers get the seat", SEAT, "            self.has_seat = false;\n", ""),
     ("a worker that asks for the seat doesn't get it", SEAT,
      "Ready { seat: self.take() }", "let _ = self;\n        Ready { seat: None }"),
     ("a worker looks for events without the seat", EXECUTOR,
-     "            thread::park();\n        }", "            let _events = self.reactor.wait_for_events(asleep.seat(), true);\n        }"),
+     "                Err(still) => asleep = still,\n            }\n            thread::park();\n        }",
+     "                Err(still) => asleep = still,\n            }\n            let _events = self.reactor.wait_for_events(asleep.seat(), true);\n        }"),
     ("a worker gives the seat back and hasn't looked for events", EXECUTOR,
      "        let looked = self.reactor.handle(events);\n        self.reactor.leave(risen, looked)",
      "        let _events = events;\n        self.reactor.leave(risen)"),
     ("a worker forgets the events that it got", EXECUTOR,
      "                let looked = self.reactor.handle(events);\n                return self.reactor.leave(risen, looked);",
      "                return self.go_back(risen);"),
+    ("the sentry rests while the seat lies there", SEAT, "if !self.has_seat && may_rest {", "if may_rest {"),
+    ("the seat comes back and the sentry rests on", SEAT, "let bell = self.rouse();", "let bell = None;"),
+    ("the sentry sees the seat lie there and does nothing", SEAT, "if self.has_seat && self.is_stale {", "if false {"),
+    ("the sentry calls a worker although somebody was there", SEAT,
+     "        self.is_stale = false;\n        if self.has_seat {", "        if self.has_seat {"),
+    ("the sentry calls the same worker for ever", SENTRY,
+     "if worker + 1 < of { worker + 1 } else { 0 }", "{ let _of = of; worker }"),
+    ("the sentry takes a bell and doesn't ring it", EXECUTOR,
+     "                Called::Hit(post, bell) => {\n                    self.ring(Some(bell));", "                Called::Hit(post, _bell) => {"),
+    ("the sentry ends while the runtime goes on", EXECUTOR,
+     "                Check::Doze(same) => {\n                    self.doze();\n                    same\n                }",
+     "                Check::Doze(_same) => return,"),
     ("a busy worker never looks for events", SHELF, "if count < POLLS {", "if true {"),
     ("a busy worker forgets how often it polled", SHELF, "Turn { polls: Polls { count } }", "Turn { polls: Polls { count: 0 } }"),
     ("a thief forgets how often it polled", SHELF, "(Held(first, polls), bell, Spare", "(Held(first, Polls { count: 0 }), bell, Spare"),

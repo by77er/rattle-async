@@ -1,0 +1,274 @@
+-- The seat never lies on the desk for ever while a free worker sleeps.
+--
+-- While it lies there and worker v sleeps with its bell in place, each step of the sentry brings it nearer to calling v:
+-- `far` counts how many steps are left. All other steps leave that as it is, or take the seat, or wake v.
+from Rattle.async_core.specs.Sentry use
+    BySentry, CanGoOn, Checked, Duty, EventsAreCollectedAnyway, Guarded, IsFree, IsRun, Left, Moves, Next, Rested, Roused,
+    SameWorkers, Step, Took, World, after, asks, calling, dozes, gets_up, hits, leaves, lies_down, misses, posted, resting,
+    rings, rouses, sees, visits, wakes
+from Rattle.async_core.specs.Stealing use set
+from Rattle.async_core.specs.Watching use Role, rests, up, watches, with
+from Rattle.async_core.types use seat-Desk as Desk
+from RattleGenerated.Prelude use None, Option, Some, ⊤, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from Prim.Native.Nat use suc, zero
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- How many workers are called before v, if this one is next.
+distance : (of v next : ℕ) → ℕ
+distance of v next = cond (leb next v) (v - next) (of - next + v)
+
+nearer : (of v next : ℕ) → next < of → v < of → ¬ (next ≡ v) → distance of v (after of next) + 1 ≡ distance of v next
+unfolding distance
+nearer of v next here there other = grind
+
+arrived : (of v : ℕ) → distance of v v ≡ 0
+unfolding distance
+arrived of v = grind
+
+same : (a b : ℕ) → (a ≡ b) ⊎ ¬ (a ≡ b)
+same a b = grind
+
+mod _ {S B : Type 0} (workers : ℕ) (worlds : ℕ → World S B) (steps : ℕ → Step) (run : IsRun workers worlds steps) where
+  abbrev Held : ℕ → Type 0
+  Held n = (w : ℕ) × (seat : S) × ((worlds n).role w ≡ watches seat)
+
+  abbrev Goal : ℕ → Type 0
+  Goal n = (k w : ℕ) × (seat : S) × ((worlds (n + k)).role w ≡ watches seat)
+
+  now : (n : ℕ) → Held n → Goal n
+  now n (w, seat, holds) = (0, w, seat, subst (λ m. (worlds m).role w ≡ watches seat) omega holds)
+
+  later : (n k : ℕ) → Goal (n + k) → Goal n
+  later n k (j, w, seat, holds) = (k + j, w, seat, subst (λ m. (worlds m).role w ≡ watches seat) omega holds)
+
+  next : (n : ℕ) → Goal (suc n) → Goal n
+  next n goal = later n 1 (subst Goal omega goal)
+
+  moves_as : (n : ℕ) (step : Step) → steps n ≡ step → Moves workers step (worlds n) (worlds (suc n))
+  moves_as n step is = subst (λ it. Moves workers it (worlds n) (worlds (suc n))) is (run.moves n)
+
+  -- ---- If the seat isn't on the desk, a worker has it
+
+  abbrev Safe : World S B → Type 0
+  Safe it = (it.desk.has_seat ≡ true) ⊎ ((w : ℕ) × (seat : S) × (it.role w ≡ watches seat))
+
+  -- The desk and the roles are as before.
+  still : (old new : World S B) → new.desk.has_seat ≡ old.desk.has_seat → new.role ≡ old.role → Safe old → Safe new
+  still old new desk role (inl lies) = inl (desk ∙ lies)
+  still old new desk role (inr (w, seat, holds)) = inr (w, seat, ap (λ f. f w) role ∙ holds)
+
+  -- A worker that hasn't the seat changes its role, and the seat stays where it was.
+  moved : (old new : World S B) (w : ℕ) (before after' : Role S) → old.role w ≡ before → ((s : S) → ¬ (before ≡ watches s))
+      → new.role ≡ set old.role w after' → new.desk.has_seat ≡ old.desk.has_seat → Safe old → Safe new
+  moved old new w before after' was differs is desk (inl lies) = inl (desk ∙ lies)
+  moved old new w before after' was differs is desk (inr (v, seat, holds)) = elim (same v w) [
+      | inl here ↦ absurd (differs seat (sym was ∙ ap old.role (sym here) ∙ holds))
+      | inr other ↦ inr (v, seat, grind only (is, other, holds))
+    ]
+
+  takes : (old new : World S B) (w : ℕ) (otherwise : Role S) (given : Option S) → old.role w ≡ up
+      → Took given old.desk new.desk → new.role ≡ set old.role w (with otherwise given) → Safe old → Safe new
+  takes old new w otherwise (Some seat) was _ is _ = inr (w, seat, grind only is)
+  takes old new w otherwise None was ((none, empty), _, _, _) is safe =
+      moved old new w up otherwise was (λ s e. cc only e) is (empty ∙ sym none) safe
+
+  safe_step : (step : Step) (old new : World S B) → Moves workers step old new → Safe old → Safe new
+  safe_step (asks w sleeps) old new (was, _, _, (given, took, is)) safe = takes old new w rests given was took is safe
+  safe_step (visits w) old new (was, _, _, (given, took, is)) safe = takes old new w up given was took is safe
+  safe_step (leaves w) old new (_, _, (seat, was, (back, _, _), is)) safe = inl back
+  safe_step (wakes w) old new (was, _, _, _, desk, is) safe =
+      moved old new w rests up was (λ s e. cc only e) is (ap (λ d. d.has_seat) desk) safe
+  safe_step (rings w) old new (_, desk, role, _) safe = still old new (ap (λ d. d.has_seat) desk) role safe
+  safe_step rouses old new (_, (role, _), (desk, _, _, _)) safe = still old new desk role safe
+  safe_step lies_down old new (_, _, _, _, (role, _), (was, is, _, _, _)) safe = still old new (is ∙ sym was) role safe
+  safe_step dozes old new (_, _, _, _, (role, _), (_, desk, _, _, _, _)) safe = still old new desk role safe
+  safe_step sees old new (_, _, _, _, _, (role, _), (was, _, is, _, _, _, _, _, _)) safe =
+      still old new (is ∙ sym was) role safe
+  safe_step gets_up old new (_, _, _, (role, _), desk, _) safe = still old new (ap (λ d. d.has_seat) desk) role safe
+  safe_step hits old new (_, _, _, _, desk, role, _, _) safe = still old new (ap (λ d. d.has_seat) desk) role safe
+  safe_step misses old new (_, _, _, _, desk, (role, _), _) safe = still old new (ap (λ d. d.has_seat) desk) role safe
+
+  safe : (n : ℕ) → Safe (worlds n)
+  safe zero = inl run.starts
+  safe (suc n) = safe_step (steps n) (worlds n) (worlds (suc n)) (run.moves n) (safe n)
+
+  -- When the seat is gone from the desk, somebody has it.
+  gone : (n : ℕ) → (worlds n).desk.has_seat ≡ false → Goal n
+  gone n empty = elim (safe n) [ | inl lies ↦ absurd (grind only (lies, empty)) | inr held ↦ now n held ]
+
+  mod _ (v : ℕ) (exists : v < workers) (free : IsFree workers worlds steps v) where
+    emptied : (given : Option S) (old new : Desk B) → Took given old new → new.has_seat ≡ false
+    emptied None old new ((_, empty), _, _, _) = empty
+    emptied (Some _) old new ((_, empty), _, _, _) = empty
+
+    -- ---- Worker v comes to the desk once it is awake
+
+    when_up : (n : ℕ) → (worlds n).role v ≡ up → Goal n
+    when_up n awake =
+        let (k, comes) = free n awake in
+        later n k (next (n + k) (gone (suc (n + k)) (elim comes [
+          | inl visits' ↦
+              let (_, _, _, (given, took, _)) = moves_as (n + k) (visits v) visits' in
+              emptied given (worlds (n + k)).desk (worlds (suc (n + k))).desk took
+          | inr (sleeps, asks') ↦
+              let (_, _, _, (given, took, _)) = moves_as (n + k) (asks v sleeps) asks' in
+              emptied given (worlds (n + k)).desk (worlds (suc (n + k))).desk took
+        ])))
+
+    when_called : (n : ℕ) → (worlds n).role v ≡ rests → (worlds n).bell v ≡ false → Goal n
+    when_called n sleeps called =
+        let (k, wakes') = run.wakes_up n v sleeps called in
+        let (_, _, _, _, _, is) = moves_as (n + k) (wakes v) wakes' in
+        later n k (next (n + k) (when_up (suc (n + k)) (grind only is)))
+
+    -- ---- Until then, the sentry comes nearer
+
+    -- The seat lies on the desk, and worker v sleeps.
+    abbrev Waits : World S B → Type 0
+    Waits it = (it.desk.has_seat ≡ true) × (it.role v ≡ rests) × (it.bell v ≡ true)
+
+    -- How many steps the sentry needs at most.
+    abbrev far : World S B → ℕ
+    far it = elim it.duty [
+        | posted n ↦ 4 * distance workers v n + cond it.desk.is_stale 1 2
+        | resting n ↦ 4 * distance workers v n + 3
+        | calling n _ ↦ 4 * distance workers v n
+      ]
+
+    -- A worker or a thread's step that leaves worker v asleep and the seat where it is.
+    unchanged : (old new : World S B) → Waits old → new.duty ≡ old.duty → new.desk.has_seat ≡ old.desk.has_seat
+        → new.desk.is_stale ≡ old.desk.is_stale → new.role v ≡ old.role v → new.bell v ≡ old.bell v
+        → Waits new × (far new ≤ far old)
+    unchanged old new (lies, sleeps, bell) duty desk stale role bells =
+        ((desk ∙ lies, role ∙ sleeps, bells ∙ bell), grind only (duty, stale))
+
+    by_others : (n : ℕ) (step : Step) → (BySentry step → ⊥) → Moves workers step (worlds n) (worlds (suc n))
+        → Waits (worlds n) → Goal n ⊎ (Waits (worlds (suc n)) × (far (worlds (suc n)) ≤ far (worlds n)))
+    by_others n (asks w sleeps) _ (_, _, _, (given, took, _)) _ =
+        inl (next n (gone (suc n) (emptied given (worlds n).desk (worlds (suc n)).desk took)))
+    by_others n (visits w) _ (_, _, _, (given, took, _)) _ =
+        inl (next n (gone (suc n) (emptied given (worlds n).desk (worlds (suc n)).desk took)))
+    by_others n (leaves w) _ (_, _, (seat, was, _, _)) _ = inl (now n (w, seat, was))
+    by_others n (wakes w) _ (_, called, duty, bells, desk, is) waits = elim (same v w) [
+        | inl here ↦ absurd (grind only (waits.2, called, here))
+        | inr other ↦ inr (unchanged (worlds n) (worlds (suc n)) waits duty (ap (λ d. d.has_seat) desk)
+            (ap (λ d. d.is_stale) desk) (grind only (is, other)) (ap (λ f. f v) bells))
+      ]
+    by_others n (rings w) _ (duty, desk, role, bells) waits = elim (same v w) [
+        | inl here ↦ inl (next n (when_called (suc n) (ap (λ f. f v) role ∙ waits.1) (grind only (bells, here))))
+        | inr other ↦ inr (unchanged (worlds n) (worlds (suc n)) waits duty (ap (λ d. d.has_seat) desk)
+            (ap (λ d. d.is_stale) desk) (ap (λ f. f v) role) (grind only (bells, other)))
+      ]
+    by_others n rouses _ (duty, (role, bells), (seat, stale, _, _)) waits =
+        inr (unchanged (worlds n) (worlds (suc n)) waits duty seat stale (ap (λ f. f v) role) (ap (λ f. f v) bells))
+    by_others n lies_down never _ _ = absurd (never tt)
+    by_others n dozes never _ _ = absurd (never tt)
+    by_others n sees never _ _ = absurd (never tt)
+    by_others n gets_up never _ _ = absurd (never tt)
+    by_others n hits never _ _ = absurd (never tt)
+    by_others n misses never _ _ = absurd (never tt)
+
+    -- The sentry's step brings it nearer.
+    by_sentry : (n : ℕ) (step : Step) → BySentry step → Moves workers step (worlds n) (worlds (suc n))
+        → Waits (worlds n) → Goal n ⊎ (Waits (worlds (suc n)) × (far (worlds (suc n)) + 1 ≤ far (worlds n)))
+    by_sentry n (asks _ _) never _ _ = absurd never
+    by_sentry n (visits _) never _ _ = absurd never
+    by_sentry n (leaves _) never _ _ = absurd never
+    by_sentry n (wakes _) never _ _ = absurd never
+    by_sentry n (rings _) never _ _ = absurd never
+    by_sentry n rouses never _ _ = absurd never
+    by_sentry n lies_down _ (_, _, _, _, _, (empty, _, _, _, _)) waits = absurd (grind only (waits.0, empty))
+    by_sentry n dozes _ (post, it, before, then, (role, bells), (is, seat, stale, fresh, _, _)) waits =
+        let was = fresh waits.0 in
+        let next_is : it.next ≡ post.next = ap (λ p. p.next) is in
+        inr ((seat ∙ waits.0, ap (λ f. f v) role ∙ waits.1, ap (λ f. f v) bells ∙ waits.2),
+          grind only (before, then, next_is, was, stale, waits.0))
+    by_sentry n sees _ (post, round, before, _, then, (role, bells), (_, was, seat, _, next_is, _, _, _, _)) waits =
+        inr ((seat, ap (λ f. f v) role ∙ waits.1, ap (λ f. f v) bells ∙ waits.2),
+          grind only (before, then, next_is, was))
+    by_sentry n gets_up _ (it, before, then, (role, bells), desk, _) waits =
+        inr ((ap (λ d. d.has_seat) desk ∙ waits.0, ap (λ f. f v) role ∙ waits.1, ap (λ f. f v) bells ∙ waits.2),
+          grind only (before, then))
+    by_sentry n hits _ (it, left, before, then, desk, role, _, bells) waits = elim (same it v) [
+        | inl here ↦ inl (next n (when_called (suc n) (ap (λ f. f v) role ∙ waits.1) (grind only (bells, here))))
+        | inr other ↦
+            let inside : it < workers = subst (λ d. Next d < workers) before (run.in_range n) in
+            let less = nearer workers v it inside exists other in
+            inr ((ap (λ d. d.has_seat) desk ∙ waits.0, ap (λ f. f v) role ∙ waits.1, grind only (bells, other, waits.2)),
+              grind only (before, then, less))
+      ]
+    by_sentry n misses _ (it, left, before, then, desk, (role, bells), awake) waits = elim (same it v) [
+        | inl here ↦ absurd (grind only (awake, waits.2, here))
+        | inr other ↦
+            let inside : it < workers = subst (λ d. Next d < workers) before (run.in_range n) in
+            let less = nearer workers v it inside exists other in
+            inr ((ap (λ d. d.has_seat) desk ∙ waits.0, ap (λ f. f v) role ∙ waits.1, ap (λ f. f v) bells ∙ waits.2),
+              elim then [ | inl posted' ↦ grind only (before, posted', less) | inr (_, calling') ↦ grind only (before, calling', less) ])
+      ]
+
+    kind : (step : Step) → BySentry step ⊎ (BySentry step → ⊥)
+    kind (asks _ _) = inr λ it. it
+    kind (visits _) = inr λ it. it
+    kind (leaves _) = inr λ it. it
+    kind (wakes _) = inr λ it. it
+    kind (rings _) = inr λ it. it
+    kind rouses = inr λ it. it
+    kind lies_down = inl tt
+    kind dozes = inl tt
+    kind sees = inl tt
+    kind gets_up = inl tt
+    kind hits = inl tt
+    kind misses = inl tt
+
+    can : (d : Duty) (desk : Desk B) → Guarded desk.has_seat desk.sentry → desk.has_seat ≡ true → CanGoOn d desk
+    can (posted _) desk _ _ = tt
+    can (resting _) desk guarded lies = λ rested. grind only (guarded rested, lies)
+    can (calling _ _) desk _ _ = tt
+
+    -- From here to the sentry's next step.
+    walk : (bound : ℕ) → ((n : ℕ) → Waits (worlds n) → far (worlds n) + 1 ≤ bound → Goal n)
+        → (k n : ℕ) → Waits (worlds n) → far (worlds n) ≤ bound → BySentry (steps (n + k)) → Goal n
+    walk bound rest zero n waits few comes =
+        let here : BySentry (steps n) = subst (λ m. BySentry (steps m)) omega comes in
+        elim (by_sentry n (steps n) here (run.moves n) waits) [
+          | inl goal ↦ goal
+          | inr (waits', less) ↦ next n (rest (suc n) waits' omega)
+        ]
+    walk bound rest (suc k) n waits few comes = elim (kind (steps n)) [
+        | inl here ↦ elim (by_sentry n (steps n) here (run.moves n) waits) [
+            | inl goal ↦ goal
+            | inr (waits', less) ↦ next n (rest (suc n) waits' omega)
+          ]
+        | inr not_here ↦ elim (by_others n (steps n) not_here (run.moves n) waits) [
+            | inl goal ↦ goal
+            | inr (waits', less) ↦
+                next n (walk bound rest k (suc n) waits' omega (subst (λ m. BySentry (steps m)) omega comes))
+          ]
+      ]
+
+    reached : (bound n : ℕ) → Waits (worlds n) → far (worlds n) ≤ bound → Goal n
+    reached zero n waits few =
+        let (k, comes) = run.goes_on n (can (worlds n).duty (worlds n).desk (run.guarded n) waits.0) in
+        walk 0 (λ _ _ never. absurd omega) k n waits few comes
+    reached (suc bound) n waits few =
+        let (k, comes) = run.goes_on n (can (worlds n).duty (worlds n).desk (run.guarded n) waits.0) in
+        walk (suc bound) (λ m waits' less. reached bound m waits' omega) k n waits few comes
+
+    collected : (n : ℕ) → Goal n
+    collected n = elim (safe n) [
+        | inr held ↦ now n held
+        | inl lies ↦ by_role ((worlds n).role v) refl ((worlds n).bell v) refl lies
+      ]
+      where
+        by_role : (role : Role S) → (worlds n).role v ≡ role → (bell : Bool) → (worlds n).bell v ≡ bell
+            → (worlds n).desk.has_seat ≡ true → Goal n
+        by_role up is _ _ _ = when_up n is
+        by_role (watches seat) is _ _ _ = now n (v, seat, is)
+        by_role rests is false called _ = when_called n is called
+        by_role rests is true there lies = reached (far (worlds n)) n (lies, is, there) omega
+
+pub events_are_collected_anyway : {S B : Type 0} (workers : ℕ) → EventsAreCollectedAnyway {S = S} {B = B} workers
+events_are_collected_anyway workers worlds steps run v exists free n = collected workers worlds steps run v exists free n

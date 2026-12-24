@@ -1,0 +1,195 @@
+-- Events are collected even if a task never lets its worker go, as long as one worker isn't held up.
+--
+-- `Watching.antt` asks of each worker that its polls return. Here nothing is asked of them, but for one worker. There is
+-- also the sentry, which runs no task. A step is a call of one of the methods of `Desk` or of a sentry's value, by its
+-- contract, or the taking of a worker's bell, or a worker that wakes.
+from Rattle.async_core.specs.Stealing use set
+from Rattle.async_core.specs.Watching use Returned, Role, Visited, rests, up, watches, with
+from Rattle.async_core.types use
+    Call, Doze, Dozes, Rest, Rests, Stop, Up, seat-Check as Check, seat-Desk as Desk, seat-Nap as Nap,
+    sentry-Post as Post, sentry-Resting as Resting, sentry-Round as Round
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, ⊤, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌⊎◌
+from Prim.Native.Nat use suc
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true
+
+-- The worker that is called after this one.
+abbrev pub after : (of worker : ℕ) → ℕ
+after of worker = cond (ltb (worker + 1) of) (worker + 1) 0
+
+mod _ {B : Type 0} where
+  abbrev pub Rested : Nap B → Type 0
+  Rested Up = ⊥
+  Rested (Dozes _) = ⊥
+  Rested (Rests _) = ⊤
+
+  abbrev pub Guarded : Bool → Nap B → Type 0
+  Guarded has_seat sentry = Rested sentry → has_seat ≡ false
+
+mod _ {S B : Type 0} where
+  -- A worker comes for the seat.
+  abbrev pub Took : Option S → (old new : Desk B) → Type 0
+  Took given old new =
+      Visited given old.has_seat new.has_seat × (new.is_stale ≡ false) × (new.sentry ≡ old.sentry)
+      × (new.is_over ≡ old.is_over)
+
+mod _ {B : Type 0} where
+  abbrev pub Roused : (old new : Desk B) → Type 0
+  Roused old new =
+      (new.has_seat ≡ old.has_seat) × (new.is_stale ≡ old.is_stale) × (Rested new.sentry → ⊥)
+      × (new.is_over ≡ old.is_over)
+
+  abbrev pub Dismissed : (old new : Desk B) → Type 0
+  Dismissed old new = (new.has_seat ≡ old.has_seat) × (new.sentry ≡ Up) × (new.is_over ≡ true)
+
+  abbrev pub Checked : Check → Post → (old new : Desk B) → Type 0
+  Checked (Rest resting) post old new =
+      (old.has_seat ≡ false) × (new.has_seat ≡ false) × (resting.next ≡ post.next) × (resting.of ≡ post.of)
+      × (new.is_over ≡ old.is_over)
+  Checked (Doze same) post old new =
+      (same ≡ post) × (new.has_seat ≡ old.has_seat) × (new.is_stale ≡ old.has_seat)
+      × (old.has_seat ≡ true → old.is_stale ≡ false) × (Rested new.sentry → ⊥) × (new.is_over ≡ old.is_over)
+  Checked (Call round) post old new =
+      (old.has_seat ≡ true) × (old.is_stale ≡ true) × (new.has_seat ≡ true) × (new.is_stale ≡ false)
+      × (round.next ≡ post.next) × (round.of ≡ post.of) × (round.left ≡ post.of) × (Rested new.sentry → ⊥)
+      × (new.is_over ≡ old.is_over)
+  Checked Stop post old new = (old.is_over ≡ true) × (new ≡ old)
+
+  abbrev pub Found : Result Post Resting → Resting → Desk B → Type 0
+  Found (Ok post) resting it = (Rested it.sentry → ⊥) × (post.next ≡ resting.next) × (post.of ≡ resting.of)
+  Found (Err same) resting it = Rested it.sentry × (same ≡ resting)
+
+mod _ {S B : Type 0} where
+  abbrev pub Left : Option S → (old new : Desk B) → Type 0
+  Left given old new =
+      Returned given old.has_seat new.has_seat × (Rested new.sentry → ⊥) × (new.is_over ≡ old.is_over)
+
+-- What the sentry is about to do. The number is the worker that it calls next.
+pub data Duty : Type 0 where
+  posted : (next : ℕ) → Duty
+  resting : (next : ℕ) → Duty
+  -- It has seen the seat lie there, and may still try this many workers.
+  calling : (next left : ℕ) → Duty
+
+pub data Step : Type 0 where
+  -- A worker goes to the desk before it sleeps, and leaves its bell in its queue, unless a job is there.
+  asks : (w : ℕ) (sleeps : Bool) → Step
+  visits : (w : ℕ) → Step
+  leaves : (w : ℕ) → Step
+  wakes : (w : ℕ) → Step
+  -- Any thread takes the bell of a worker, for a job or to steal, or ends the sentry's rest.
+  rings : (w : ℕ) → Step
+  rouses : Step
+  -- The sentry was at the desk, and rests, dozes, or begins to call.
+  lies_down : Step
+  dozes : Step
+  sees : Step
+  -- It finds that its rest is over.
+  gets_up : Step
+  -- It takes a worker's bell, or finds none.
+  hits : Step
+  misses : Step
+
+pub record World (S B : Type 0) : Type 0 where
+  pub desk : Desk B
+  pub role : ℕ → Role S
+  -- Whether a worker's bell is in its queue. It leaves it there when it goes to sleep.
+  pub bell : ℕ → Bool
+  pub duty : Duty
+
+abbrev pub BySentry : Step → Type 0
+BySentry (asks _ _) = ⊥
+BySentry (visits _) = ⊥
+BySentry (leaves _) = ⊥
+BySentry (wakes _) = ⊥
+BySentry (rings _) = ⊥
+BySentry rouses = ⊥
+BySentry lies_down = ⊤
+BySentry dozes = ⊤
+BySentry sees = ⊤
+BySentry gets_up = ⊤
+BySentry hits = ⊤
+BySentry misses = ⊤
+
+-- The worker that it calls next.
+abbrev pub Next : Duty → ℕ
+Next (posted next) = next
+Next (resting next) = next
+Next (calling next _) = next
+
+-- Whether the sentry can go on. If it rests, it can once its bell is gone.
+abbrev pub CanGoOn : {B : Type 0} → Duty → Desk B → Type 0
+CanGoOn (posted _) _ = ⊤
+CanGoOn (resting _) desk = Rested desk.sentry → ⊥
+CanGoOn (calling _ _) _ = ⊤
+
+mod _ {S B : Type 0} (workers : ℕ) where
+  abbrev pub SameWorkers : (old new : World S B) → Type 0
+  SameWorkers old new = (new.role ≡ old.role) × (new.bell ≡ old.bell)
+
+  abbrev pub Moves : Step → (old new : World S B) → Type 0
+  Moves (asks w sleeps) old new =
+      (old.role w ≡ up) × (new.duty ≡ old.duty) × (new.bell ≡ set old.bell w sleeps)
+      × ((given : Option S) × Took given old.desk new.desk × (new.role ≡ set old.role w (with rests given)))
+  Moves (visits w) old new =
+      (old.role w ≡ up) × (new.duty ≡ old.duty) × (new.bell ≡ old.bell)
+      × ((given : Option S) × Took given old.desk new.desk × (new.role ≡ set old.role w (with up given)))
+  Moves (leaves w) old new =
+      (new.duty ≡ old.duty) × (new.bell ≡ old.bell)
+      × ((seat : S) × (old.role w ≡ watches seat) × Left (Some seat) old.desk new.desk × (new.role ≡ set old.role w up))
+  Moves (wakes w) old new =
+      (old.role w ≡ rests) × (old.bell w ≡ false) × (new.duty ≡ old.duty) × (new.bell ≡ old.bell)
+      × (new.desk ≡ old.desk) × (new.role ≡ set old.role w up)
+  Moves (rings w) old new =
+      (new.duty ≡ old.duty) × (new.desk ≡ old.desk) × (new.role ≡ old.role) × (new.bell ≡ set old.bell w false)
+  Moves rouses old new = (new.duty ≡ old.duty) × SameWorkers old new × Roused old.desk new.desk
+  Moves lies_down old new =
+      (post : Post) × (rest : Resting) × (old.duty ≡ posted post.next) × (new.duty ≡ resting rest.next)
+      × SameWorkers old new × Checked (Rest rest) post old.desk new.desk
+  Moves dozes old new =
+      (post same : Post) × (old.duty ≡ posted post.next) × (new.duty ≡ posted same.next)
+      × SameWorkers old new × Checked (Doze same) post old.desk new.desk
+  Moves sees old new =
+      (post : Post) × (round : Round) × (old.duty ≡ posted post.next) × (post.of ≡ workers)
+      × (new.duty ≡ calling round.next round.left) × SameWorkers old new × Checked (Call round) post old.desk new.desk
+  Moves gets_up old new =
+      (next : ℕ) × (old.duty ≡ resting next) × (new.duty ≡ posted next)
+      × SameWorkers old new × (new.desk ≡ old.desk) × (Rested old.desk.sentry → ⊥)
+  -- It calls the worker that `Round` names, and goes on with the one after it.
+  Moves hits old new =
+      (next left : ℕ) × (old.duty ≡ calling next left) × (new.duty ≡ posted (after workers next))
+      × (new.desk ≡ old.desk) × (new.role ≡ old.role) × (old.bell next ≡ true) × (new.bell ≡ set old.bell next false)
+  Moves misses old new =
+      (next left : ℕ) × (old.duty ≡ calling next left)
+      × ((new.duty ≡ posted (after workers next)) ⊎ ((more : ℕ) × (new.duty ≡ calling (after workers next) more)))
+      × (new.desk ≡ old.desk) × SameWorkers old new × (old.bell next ≡ false)
+
+  pub record IsRun (worlds : ℕ → World S B) (steps : ℕ → Step) : Type 0 where
+    pub starts : ((worlds 0).desk.has_seat ≡ true)
+    pub moves : (n : ℕ) → Moves (steps n) (worlds n) (worlds (suc n))
+    -- The invariants of `Desk` and of the sentry's values, which the code keeps.
+    pub guarded : (n : ℕ) → Guarded (worlds n).desk.has_seat (worlds n).desk.sentry
+    pub in_range : (n : ℕ) → Next (worlds n).duty < workers
+    -- A worker that sleeps wakes once its bell is gone. Whoever takes a bell rings it.
+    pub wakes_up : (n w : ℕ) → (worlds n).role w ≡ rests → (worlds n).bell w ≡ false
+        → (k : ℕ) × (steps (n + k) ≡ wakes w)
+    -- The sentry gets time from Linux. It runs no task, so this asks nothing of any poll.
+    pub goes_on : (n : ℕ) → CanGoOn (worlds n).duty (worlds n).desk → (k : ℕ) × BySentry (steps (n + k))
+
+  -- A worker that isn't held up: whenever it is awake, it goes to the desk in the end.
+  abbrev pub IsFree : (ℕ → World S B) → (ℕ → Step) → ℕ → Type 0
+  IsFree worlds steps w = (n : ℕ) → (worlds n).role w ≡ up
+      → (k : ℕ) × ((steps (n + k) ≡ visits w) ⊎ ((sleeps : Bool) × (steps (n + k) ≡ asks w sleeps)))
+
+  -- If one worker isn't held up, somebody looks for events again and again, whatever the tasks on the others do.
+  abbrev pub EventsAreCollectedAnyway : Type 0
+  EventsAreCollectedAnyway = (worlds : ℕ → World S B) (steps : ℕ → Step) → IsRun worlds steps
+      → (v : ℕ) → v < workers → IsFree worlds steps v
+      → (n : ℕ) → (k w : ℕ) × (seat : S) × ((worlds (n + k)).role w ≡ watches seat)
+
+-- That isn't about nothing. There is a run of two workers in which a task holds worker 0 up for ever, right after it gave
+-- the seat back, while worker 1 sleeps and is free.
+abbrev pub SomeHeldUpRunExists : Type 0
+SomeHeldUpRunExists = (worlds : ℕ → World ⊤ ⊤) × (steps : ℕ → Step) × IsRun 2 worlds steps × IsFree 2 worlds steps 1
+    × (((worlds 0).role 0 ≡ up) × ((worlds 0).role 1 ≡ rests) × ((worlds 0).bell 1 ≡ true))
+    × ((n : ℕ) → (steps n ≡ visits 0 → ⊥) × ((sleeps : Bool) → steps n ≡ asks 0 sleeps → ⊥))

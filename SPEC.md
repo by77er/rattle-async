@@ -59,7 +59,12 @@ For sockets the same is `NoEventIsLost`, and the contracts of [Direction](core/s
 - A worker which has the seat has to look before it gives it back: `leave` in [reactor.rt](runtime/src/reactor.rt) asks for a `Looked`. Only `handle` makes one, and it takes the `Events` that only `wait_for_events` gives, for which the worker has to have the seat. Neither has a `Drop`. That `wait_for_events` calls `epoll_wait`, and that `handle` wakes whom that names and then the timers that are due, is in the code of these two functions, and no theorem says it.
 - The worker with the seat leaves a bell that writes a byte to the socket it waits for, and any other one a bell for `park`: `rest` has this in its contract.
 
-An event can still wait for a long poll. The worker that had the seat may run one, while the others sleep.
+*A long poll doesn't hold up the events.* The worker that had the seat may run a task that computes for long, while the others sleep. So there is one more thread, the **sentry**, if there are two workers or more. It runs no task, so none can hold it up. While some worker is awake it looks at the desk every 10 ms. If the seat has lain there since its last look, it wakes a worker that sleeps, which comes for the seat. While all the workers sleep, it does too, and whoever gives the seat back wakes it.
+
+- `EventsAreCollectedAnyway` in [Sentry.antt](core/specs/Sentry.antt): from any time on, some worker has the seat again, if there is one worker that isn't held up, whatever the tasks on the others do. `SomeHeldUpRunExists` is a history in which one worker never comes back.
+- That needs the sentry never to rest while the seat lies there, which is the invariant `guarded` of [Desk](core/src/seat.rt), and to try each worker in turn, which is in the contract of `Round::call` in [sentry.rt](core/src/sentry.rt).
+- If every worker is held up, events wait, as nobody is left to run what they wake.
+- At each look, the sentry also calls a thief if a job waits in some queue, since nobody was called for a job that was alone behind a long poll. No theorem says that this helps, and `tests/fairness` tests it.
 
 **6. Every ready task gets its turn.** There are two parts.
 
@@ -119,6 +124,7 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 - that each poll of a task returns, which the fairness of every history needs: a worker that polls for ever never comes to the desk;
 - that a seat goes back to the desk that gave it. Each runtime has one desk, but nothing in the types ties a seat to its desk;
 - that `wait_for_events` calls `epoll_wait` and `handle` wakes whom it names, which is in their code and not in a theorem;
+- that the sentry asks the queue of the worker that `Round::next` names;
 - that shutdown, which rings the bell of the worker with the seat, ends: the theorems about the seat are about a runtime that goes on;
 - that a thread local keeps what its thread wrote last, which the budget needs, and that each operation asks for its part;
 - that the running threads are a history as `IsRun` in `Workers.antt` wants it: the steps are the real contracts, but that there is such a history, and that it is fair, is about threads and not about one call.

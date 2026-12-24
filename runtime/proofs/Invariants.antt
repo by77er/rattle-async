@@ -2,12 +2,16 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.rattle_async.contracts use net-impl-TcpStream-write-future-Hidden
 from Rattle.rattle_async.crate.given use
+    async_core-seat-Desk-is_parametric-goal,
     async_core-state-State-is_parametric-goal, executor-impl-Shared-new-given, net-impl-TcpStream-write_all-given
 from RattleGenerated.Prelude use max, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use length
 
 pub async_core-state-State-is_parametric {𝓁} : async_core-state-State-is_parametric-goal {𝓁}
 async_core-state-State-is_parametric = grind
+
+pub async_core-seat-Desk-is_parametric {𝓁} : async_core-seat-Desk-is_parametric-goal {𝓁}
+async_core-seat-Desk-is_parametric = grind
 
 abbrev pub net-impl-TcpStream-write_all {𝓁} :
     ⦃write : net-impl-TcpStream-write-future-Hidden {𝓁}⦄ → net-impl-TcpStream-write_all-given {𝓁, _}

@@ -2,7 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 use Rattle.async_core.crate.given as given
 from Rattle.async_core.crate.given use
-    direction-Direction-is_parametric-goal, sources-Sources-is_parametric-goal,
+    direction-Direction-is_parametric-goal, seat-Desk-is_parametric-goal, sources-Sources-is_parametric-goal,
     state-State-is_parametric-goal,
     table-Table-is_parametric-goal
 from Rattle.async_core.crate.proofs.Slots use same_filled
@@ -79,3 +79,6 @@ shelf-split_half _ = record {
       × (length now.taken + length now.queue.old ≡ length now.args.queue.old);
   loop-left-measure = λ now. now.left;
 }
+
+pub seat-Desk-is_parametric {𝓁} : seat-Desk-is_parametric-goal {𝓁}
+seat-Desk-is_parametric = grind

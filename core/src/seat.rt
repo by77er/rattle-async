@@ -2,39 +2,83 @@
 //!
 //! There is one seat, and the worker that has it waits for sockets and times while it sleeps. It lies on the desk while
 //! nobody has it. A worker goes to the desk before it sleeps, and when it has polled often. So while the seat lies there,
-//! some worker is awake and will come for it: `SomebodyWatches` in `specs/Watching.antt`.
+//! some worker is awake and will come for it: `SomebodyWatches` in `specs/Watching.antt`. If that one is held up by a
+//! task, the sentry finds out: `sentry.rt`.
 //!
 //! The values from `shelf.rt` see to the order. No worker sleeps before it has asked for the seat, and none that has it
 //! gets another turn before it gives it back.
 
-ghost { from Rattle.async_core.specs.Watching use Returned, Visited };
+ghost { from Rattle.async_core.types use Call, Doze, Dozes, Rest, Rests, Stop, Up };
+ghost { from Rattle.async_core.specs.Sentry use Checked, Dismissed, Found, Guarded, Left, Roused, Took };
 
-use crate::shelf::{Due, Ready, Risen, Tired, Turn};
+use crate::sentry::{Post, Resting, Round};
+use crate::shelf::{Due, Owed, Ready, Risen, Tired, Turn};
 use std::cell::HasKey;
+use std::mem;
 
 /// The right to wait for events. A desk has one, and only gives it out while it is there. It has no `Drop`.
 pub struct Seat(());
 
+/// What the sentry does, and what wakes it.
 #[derive(Drop)]
-pub struct Desk {
-    has_seat: bool,
+pub enum Nap<B> {
+    Up,
+    /// It will come by itself.
+    Dozes(B),
+    /// It comes only if somebody rings.
+    Rests(B),
 }
 
-impl HasKey for Desk {
+/// `B` wakes the sentry.
+#[derive(Drop)]
+pub struct Desk<B> {
+    has_seat: bool,
+    /// The sentry has seen the seat here, and nobody has taken it since.
+    is_stale: bool,
+    sentry: Nap<B>,
+    is_over: bool,
+    /// The sentry never rests while the seat lies here.
+    ghost guarded: { Guarded has_seat sentry },
+}
+
+impl<B> HasKey for Desk<B> {
     ghost Key = { ⊤ };
     ghost key = { λ _. tt };
 }
 
-impl Desk {
-    pub fn new() -> Desk
-        ensures { result.has_seat ≡ true }
+/// What the sentry has to do after it was at the desk.
+pub enum Check {
+    /// Somebody has the seat, so it sleeps until it is called.
+    Rest(Resting),
+    /// It comes back in a moment.
+    Doze(Post),
+    /// The seat has been here for a while, so it calls a worker.
+    Call(Round),
+    /// The runtime is over.
+    Stop,
+}
+
+fn put<B>(place: &mut Nap<B>, nap: Nap<B>)
+    requires { place.old ≡ Up }
+    ensures { place.new ≡ nap }
+{
+    match mem::replace(place, nap) {
+        Nap::Up => {}
+        Nap::Dozes(_bell) => unreachable!(),
+        Nap::Rests(_bell) => unreachable!(),
+    }
+}
+
+impl<B> Desk<B> {
+    pub fn new() -> Desk<B>
+        ensures { (result.has_seat ≡ true) × (result.is_stale ≡ false) × (result.sentry ≡ Up) × (result.is_over ≡ false) }
     {
-        Desk { has_seat: true }
+        Desk { has_seat: true, is_stale: false, sentry: Nap::Up, is_over: false }
     }
 
     /// A worker that is about to sleep takes the seat, if it is there.
     pub fn ask(&mut self, tired: Tired) -> Ready
-        ensures { Visited result.seat self.old.has_seat self.new.has_seat }
+        ensures { Took result.seat self.old self.new }
     {
         let Tired(()) = tired;
         Ready { seat: self.take() }
@@ -42,20 +86,24 @@ impl Desk {
 
     /// A worker that has polled often takes the seat for a moment, if it is there.
     pub fn visit(&mut self, due: Due) -> Risen
-        ensures { Visited result.seat self.old.has_seat self.new.has_seat }
+        ensures { Took result.seat self.old self.new }
     {
         let Due(()) = due;
         Risen { seat: self.take() }
     }
 
-    pub fn leave(&mut self, risen: Risen) -> Turn
-        ensures { Returned risen.seat self.old.has_seat self.new.has_seat }
+    /// If the sentry rests, the caller gets its bell and has to ring it.
+    pub fn leave(&mut self, risen: Risen) -> (Turn, Option<Owed<B>>)
+        ensures step { Left risen.seat self.old self.new }
+        ensures gives { elim result.1 [ | Some owed ↦ self.old.sentry ≡ Rests owed.field-0 | None ↦ self.new.sentry ≡ self.old.sentry ] }
     {
         let Risen { seat } = risen;
+        let bell = self.rouse();
         if let Some(Seat(())) = seat {
             self.has_seat = true;
+            self.is_stale = false;
         }
-        Turn::fresh()
+        (Turn::fresh(), bell)
     }
 
     /// Whether a worker has the seat, and may wait for events.
@@ -66,13 +114,83 @@ impl Desk {
     }
 
     fn take(&mut self) -> Option<Seat>
-        ensures { Visited result self.old.has_seat self.new.has_seat }
+        ensures { Took result self.old self.new }
     {
+        self.is_stale = false;
         if self.has_seat {
             self.has_seat = false;
             Some(Seat(()))
         } else {
             None
+        }
+    }
+
+    // ---- The sentry
+
+    /// The sentry looks whether the seat lies here, and leaves its bell. It may rest only while somebody has the seat.
+    /// The old bell comes back, since its drop may do anything.
+    pub fn check(&mut self, post: Post, bell: B, may_rest: bool) -> (Check, Nap<B>)
+        ensures { Checked result.0 post self.old self.new }
+    {
+        if self.is_over {
+            let Post { next: _, of: _ } = post;
+            return (Check::Stop, Nap::Dozes(bell));
+        }
+        if !self.has_seat && may_rest {
+            let Post { next, of } = post;
+            return (Check::Rest(Resting { next, of }), mem::replace(&mut self.sentry, Nap::Rests(bell)));
+        }
+        let old = mem::replace(&mut self.sentry, Nap::Dozes(bell));
+        if self.has_seat && self.is_stale {
+            self.is_stale = false;
+            let Post { next, of } = post;
+            return (Check::Call(Round { next, of, left: of }), old);
+        }
+        self.is_stale = self.has_seat;
+        (Check::Doze(post), old)
+    }
+
+    /// Whether somebody has rung for the sentry.
+    pub fn is_up(&self, resting: Resting) -> Result<Post, Resting>
+        ensures { Found result resting self.now }
+    {
+        if let Nap::Rests(_) = &self.sentry {
+            return Err(resting);
+        }
+        let Resting { next, of } = resting;
+        Ok(Post { next, of })
+    }
+
+    /// Ends the sentry's rest. The caller gets its bell and has to ring it.
+    pub fn rouse(&mut self) -> Option<Owed<B>>
+        ensures step { Roused self.old self.new }
+        ensures gives { elim result [ | Some owed ↦ self.old.sentry ≡ Rests owed.field-0 | None ↦ self.new.sentry ≡ self.old.sentry ] }
+    {
+        match mem::replace(&mut self.sentry, Nap::Up) {
+            Nap::Rests(bell) => Some(Owed(bell)),
+            Nap::Dozes(bell) => {
+                put(&mut self.sentry, Nap::Dozes(bell));
+                None
+            }
+            Nap::Up => None,
+        }
+    }
+
+    /// The runtime is over, so the sentry can stop.
+    pub fn dismiss(&mut self) -> Option<Owed<B>>
+        ensures step { Dismissed self.old self.new }
+        ensures gives {
+            elim result [
+                | Some owed ↦ (self.old.sentry ≡ Rests owed.field-0) ⊎ (self.old.sentry ≡ Dozes owed.field-0)
+                | None ↦ self.old.sentry ≡ Up
+            ]
+        }
+    {
+        self.is_over = true;
+        match mem::replace(&mut self.sentry, Nap::Up) {
+            Nap::Rests(bell) => Some(Owed(bell)),
+            Nap::Dozes(bell) => Some(Owed(bell)),
+            Nap::Up => None,
         }
     }
 }

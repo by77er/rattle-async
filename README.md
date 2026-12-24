@@ -40,6 +40,9 @@ This is a research project. It is not official, not affiliated with Anthropic, a
 | 5. A wake during or after a poll leads to another poll | **Proved** of the task | `NoWakeIsLost`, and `Woken` has no `Drop` | Promise 6 for the poll to happen |
 | 5. An event between a try and a wait isn't lost | **Proved** | `NoEventIsLost`, `core/src/direction.rt` | That `epoll` reports it (A) |
 | 5. A worker waits for events, or one is awake and will: again and again, for as long as the runtime goes on | **Proved** of every history of the real contracts of the seat, and such a history exists | `SomebodyWatches`, `EventsAreCollected`, `SomeRunExists`, and `Seat` has no `Drop` | Fair threads, and every poll returns (B). That calls under a lock are a history (D). One desk per runtime (D) |
+| 5. The same even if a task never lets its worker go, as long as one worker isn't held up | **Proved** of every history of the real contracts of the desk and the sentry, and such a history exists | `EventsAreCollectedAnyway`, `SomeHeldUpRunExists` in `core/specs/Sentry.antt` | Fair threads, but of the polls only those of one worker return. That calls under a lock are a history (D) |
+| 5. The sentry never rests while the seat lies on the desk, and calls a worker each time that it finds it there twice | **Proved** | `guarded` in `core/src/seat.rt`, and `Post`, `Resting` and `Round` have no `Drop` | – |
+| 5. A job behind a long poll goes to a worker that sleeps within about 10 ms | Tested | `doze` in `runtime/src/executor.rt`, `tests/fairness` | – |
 | 5. There is one seat: nobody has it while it is on the desk, and no two workers have it | **Proved** of every history of the real contracts | `OneSeat` | As above |
 | 5. A worker that polls task after task asks for the seat after 61 polls | **Proved** of the count | `Busy::done` in `core/src/shelf.rt`, and `Due` has no `Drop` | – |
 | 5. A worker with the seat looks at `epoll` and the timers before it gives the seat back, and forgets no events that it got | **Proved** | `Events` and `Looked` in `runtime/src/reactor.rt` have no `Drop` | That `wait_for_events` and `handle` do what they say, which is plain from their code, and tested |
@@ -66,7 +69,7 @@ There are no axioms, no starred clauses and no skipped goals. The tests and the 
 
 ### Do the proofs say anything?
 
-`tests/mutations.py` breaks the code in 79 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
+`tests/mutations.py` breaks the code in 86 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
 
 ## Building
 
@@ -130,7 +133,6 @@ Twenty threads:
 ## What Tokio has and this doesn't
 
 - **A slot for the task that was woken last**, which runs next. Messages between two tasks are faster with it.
-- **Something that notices a long poll.** In both runtimes, a long poll can delay events, if the worker that waited for them runs it and the others sleep.
 - **Threads for blocking work**, `spawn_local`, a runtime on the current thread, channels, `select!`, files, processes, UDP and Unix sockets. Of signals, it has only those a program subscribes to before it starts the runtime.
 - **Other systems than Linux on x86-64.**
 

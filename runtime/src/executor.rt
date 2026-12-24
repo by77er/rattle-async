@@ -10,6 +10,8 @@ use crate::reactor::Reactor;
 use crate::task::{Boxed, Job, Queue, Task, Woken};
 use async_core::crew;
 use async_core::place;
+use async_core::seat::Check;
+use async_core::sentry::{Called, Post, Resting, Round};
 use async_core::shelf::{Asleep, Bell, Done, Haul, Held, Next, Owed, Ready, Rest, Risen, Search, Shelf, Spare, Tired, Turn};
 use async_core::state::Finished;
 use async_core::tasks::{Emptied, Open, Tasks};
@@ -18,10 +20,15 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, Thread};
+use std::time::Duration;
 use std::vec::Vec;
 
 /// How many jobs in a row from outside go to the same busy worker.
 const RUN: usize = 32;
+
+/// How often the sentry looks, while some worker is awake. Events wait for a long poll about this long at most, if
+/// another worker sleeps.
+const PERIOD: Duration = Duration::from_millis(10);
 
 static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
 
@@ -54,6 +61,8 @@ pub(crate) struct Shared {
     /// Which list the next task joins. They take turns, so that no list has all of one spawner's tasks: a task's
     /// list is locked when it starts and again when it ends, by whichever worker ran it.
     lists: AtomicUsize,
+    /// The sentry rests or is about to, so a worker that wakes has to rouse it.
+    is_quiet: AtomicBool,
     pub(crate) reactor: Reactor,
     ghost some: { 0 < length workers },
     ghost each_has_a_bit: { length sleepers ≡ (length workers + 63) / 64 },
@@ -131,6 +140,7 @@ impl Shared {
             searching: AtomicUsize::new(0),
             turn: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
+            is_quiet: AtomicBool::new(false),
             reactor,
         };
         (shared, turns)
@@ -181,7 +191,7 @@ impl Shared {
     #[never_panics]
     fn note_sleep(&self, worker: usize) {
         let worker = worker % self.workers.len();
-        self.sleepers[crew::word_of(worker)].fetch_or(crew::bit_of(worker), Ordering::Relaxed);
+        self.sleepers[crew::word_of(worker)].fetch_or(crew::bit_of(worker), Ordering::SeqCst);
     }
 
     /// Notes that this worker is awake, or is being woken, and says whether it seemed to sleep until now.
@@ -189,7 +199,7 @@ impl Shared {
     fn note_awake(&self, worker: usize) -> bool {
         let worker = worker % self.workers.len();
         let bit = crew::bit_of(worker);
-        self.sleepers[crew::word_of(worker)].fetch_and(!bit, Ordering::Relaxed) & bit != 0
+        self.sleepers[crew::word_of(worker)].fetch_and(!bit, Ordering::SeqCst) & bit != 0
     }
 
     #[partial]
@@ -375,9 +385,7 @@ impl Shared {
             Rest::Sleep(asleep) => {
                 // The bell is there now, so whoever sees this can ring it.
                 self.note_sleep(me);
-                let turn = self.wait(me, asleep);
-                self.note_awake(me);
-                turn
+                self.wait(me, asleep)
             }
         }
     }
@@ -412,7 +420,13 @@ impl Shared {
                 return self.reactor.leave(risen, looked);
             }
             match shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { shelf.wake_up(asleep) }) {
-                Ok(risen) => return self.go_back(risen),
+                Ok(risen) => {
+                    self.note_awake(me);
+                    if self.is_quiet.load(Ordering::SeqCst) {
+                        self.reactor.rouse();
+                    }
+                    return self.go_back(risen);
+                }
                 Err(still) => asleep = still,
             }
             thread::park();
@@ -453,6 +467,98 @@ impl Shared {
                 Done::Visit(due) => self.go_back(self.reactor.visit(due)),
             };
         }
+    }
+
+    // ---- The sentry
+
+    /// What the sentry begins with. One worker alone needs none, since nobody could take over from it.
+    #[never_panics]
+    pub(crate) fn post(&self) -> Option<Post> {
+        if self.workers.len() > 1 { Some(Post::new(self.workers.len())) } else { None }
+    }
+
+    /// Sees to it that somebody looks for events and runs what is ready while a task keeps its worker, as long as another
+    /// worker sleeps. This is a thread of its own, and runs no task. It rests while all the workers sleep.
+    #[partial]
+    #[unconfined]
+    pub(crate) fn guard(&self, post: Post) {
+        let mut post = post;
+        loop {
+            self.is_quiet.store(true, Ordering::SeqCst);
+            let check = self.reactor.check(post, self.all_sleep());
+            post = match check {
+                Check::Rest(resting) => self.rest(resting),
+                Check::Doze(same) => {
+                    self.doze();
+                    same
+                }
+                Check::Call(round) => {
+                    let post = self.call(round);
+                    self.doze();
+                    post
+                }
+                Check::Stop => return,
+            };
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn doze(&self) {
+        self.is_quiet.store(false, Ordering::SeqCst);
+        // A job may wait behind a long poll. Nobody was called for it if it was the only one.
+        if self.workers.iter().any(|worker| worker.count.load(Ordering::Relaxed) != 0) {
+            self.call_thief();
+        }
+        thread::park_timeout(PERIOD);
+    }
+
+    /// Sleeps until a worker gives the seat back or wakes.
+    #[partial]
+    #[unconfined]
+    fn rest(&self, resting: Resting) -> Post {
+        // A worker may have woken just before the sentry's bell was there.
+        if !self.all_sleep() {
+            self.reactor.rouse();
+        }
+        let mut resting = resting;
+        loop {
+            match self.reactor.is_up(resting) {
+                Ok(post) => return post,
+                Err(still) => resting = still,
+            }
+            thread::park();
+        }
+    }
+
+    /// Wakes one worker that sleeps, if there is any. It comes for the seat once it finds nothing else to do.
+    #[partial]
+    #[unconfined]
+    #[never_panics]
+    fn call(&self, round: Round) -> Post {
+        let mut round = round;
+        loop {
+            let worker = self.worker(round.next());
+            match worker.shelf.with(move |shelf| total_if { ⊤ } panics_only_if { ⊥ } { round.call(shelf) }) {
+                Called::Hit(post, bell) => {
+                    self.ring(Some(bell));
+                    return post;
+                }
+                Called::Miss(more) => round = more,
+                Called::Over(post) => return post,
+            }
+        }
+    }
+
+    /// Whether every worker seems to sleep.
+    #[partial]
+    #[never_panics]
+    fn all_sleep(&self) -> bool {
+        let mut left = self.workers.len();
+        for word in &self.sleepers {
+            left = left.saturating_sub(word.load(Ordering::SeqCst).count_ones() as usize);
+        }
+        left == 0
     }
 
     /// Whether every task is done, and nobody waits for a socket or a time.

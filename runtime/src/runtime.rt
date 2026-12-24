@@ -22,10 +22,13 @@ use std::vec::Vec;
 pub struct Runtime {
     handle: Handle,
     workers: Vec<thread::JoinHandle<()>>,
+    sentry: Option<thread::JoinHandle<()>>,
 }
 
 impl Runtime {
-    /// This many threads poll tasks, and always at least one. One that has nothing to do watches sockets and timers.
+    /// This many threads poll tasks, and always at least one. One that has nothing to do watches sockets and timers. With
+    /// two or more there is one other thread, which sees to it that a task that computes for long doesn't hold up the
+    /// rest. It sleeps while they all do.
     #[partial]
     #[unconfined]
     pub fn new(threads: usize) -> io::Result<Runtime> {
@@ -38,7 +41,14 @@ impl Runtime {
             workers.push(thread::spawn(move || working.work(me, turn)));
         }
         turns.destroy_empty();
-        Ok(Runtime { handle: Handle { shared }, workers })
+        let sentry = match shared.post() {
+            Some(post) => {
+                let guarded = shared.clone();
+                Some(thread::spawn(move || guarded.guard(post)))
+            }
+            None => None,
+        };
+        Ok(Runtime { handle: Handle { shared }, workers, sentry })
     }
 
     pub fn handle(&self) -> &Handle {
@@ -63,6 +73,10 @@ impl Runtime {
         let _tasks = self.handle.shared.close();
         while let Some(worker) = self.workers.pop() {
             worker.join();
+        }
+        self.handle.shared.reactor.dismiss();
+        if let Some(sentry) = self.sentry.take() {
+            sentry.join();
         }
     }
 }
