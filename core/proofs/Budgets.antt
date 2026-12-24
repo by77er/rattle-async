@@ -1,0 +1,40 @@
+from Rattle.async_core.specs.Budgets use
+    Asked, IsRun, Moves, NoneIsRefusedEarly, PollsAreBounded, Step, asks, begins
+from RattleGenerated.Prelude use ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+from Prim.Native.Nat use suc, zero
+from std.Bool use false, true
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+bound : (step : Step) (old new : ℕ) → Moves step old new → old ≤ 128 → new ≤ 128
+bound begins old new full _ = omega full
+bound (asks true) old new less few = omega (less, few)
+bound (asks false) old new (_, full) _ = omega full
+
+mod _ (left : ℕ → ℕ) (steps : ℕ → Step) (run : IsRun left steps) where
+  within : (n : ℕ) → left n ≤ 128
+  within zero = run.starts
+  within (suc n) = bound (steps n) (left n) (left (suc n)) (run.moves n) (within n)
+
+  -- Each question that is granted takes one from the budget.
+  granted : (n : ℕ) → steps n ≡ asks true → left n ≡ left (suc n) + 1
+  granted n is = subst (λ step. Moves step (left n) (left (suc n))) is (run.moves n)
+
+  falls : (n k : ℕ) → ((i : ℕ) → i < k → steps (n + i) ≡ asks true) → left n ≡ left (n + k) + k
+  falls n zero _ = grind
+  falls n (suc k) all =
+      let before = falls n k (λ i lt. all i omega) in
+      let last = granted (n + k) (all k omega) in
+      let place : suc (n + k) ≡ n + suc k = omega in
+      grind only (before, last, place)
+
+pub polls_are_bounded : PollsAreBounded
+polls_are_bounded left steps run n all =
+    omega (falls left steps run n 129 (λ i lt. all i omega), within left steps run n)
+
+pub none_is_refused_early : NoneIsRefusedEarly
+none_is_refused_early left steps run n k starts few all refused =
+    let full : left (suc n) ≡ 128 = subst (λ step. Moves step (left n) (left (suc n))) starts (run.moves n) in
+    let place : (i : ℕ) → suc (n + i) ≡ suc n + i = λ i. omega in
+    let fallen = falls left steps run (suc n) k (λ i lt. ap steps (sym (place i)) ∙ all i lt) in
+    let empty = (subst (λ step. Moves step (left (suc (n + k))) (left (suc (suc (n + k))))) refused (run.moves (suc (n + k)))).0 in
+    omega (full, fallen, ap left (place k), empty, few)

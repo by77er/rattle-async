@@ -1,0 +1,36 @@
+//! How much a task may do before the others get a turn.
+//!
+//! A future that never has to wait, such as a read from a peer that sends all the time, would keep its worker for ever.
+//! So each operation on a socket or a timer asks first. Once a poll has done `MOST` of them, the next one is refused.
+//! Nothing has been read or written then, so nothing is lost if the task is canceled there.
+//!
+//! A refusal gives a new budget. So an executor of somebody else's that polls on in the same thread gets on too, and
+//! doesn't turn for ever.
+
+ghost { from Rattle.async_core.specs.Budgets use Asked };
+
+/// This many operations in a row may go through without a wait.
+pub const MOST: u32 = 128;
+
+/// What is left for one poll.
+#[derive(Clone, Copy, Drop)]
+pub struct Budget {
+    left: u32,
+    ghost within: { left ≤ 128 },
+}
+
+impl Budget {
+    /// What a poll begins with.
+    pub const fn full() -> Budget
+        ensures { result.left ≡ 128 }
+    {
+        Budget { left: MOST }
+    }
+
+    /// The budget after one more operation, and whether that one may begin.
+    pub fn ask(self) -> (Budget, bool)
+        ensures { Asked result.1 self.left result.0.left }
+    {
+        if self.left == 0 { (Budget::full(), false) } else { (Budget { left: self.left - 1 }, true) }
+    }
+}

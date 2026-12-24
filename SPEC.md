@@ -77,6 +77,8 @@ The theorem also takes it that nobody pushes to a queue after all is over. Promi
 
 It doesn't say who steals from whom, when, or how much, so no choice of those can starve a task. It needs stolen jobs to go in front of what came to the thief's queue meanwhile. If they went behind, a job could be stolen for ever and never run.
 
+*No poll goes on for ever only because its sockets are always ready.* Each operation on a socket, a timer or a signal asks for a part of the poll's budget first. After 128 of them, one is refused: the task is woken and says that it is pending, so it goes behind the others. `PollsAreBounded` and `NoneIsRefusedEarly` in [Budgets.antt](core/specs/Budgets.antt) hold of every history of [budget.rt](core/src/budget.rt)'s contract. Nothing has been read or written when an operation is refused, so a cancel there loses nothing. A future that isn't the runtime's own, or that computes, isn't counted, and can await `yield_now`. A `timeout` counts its future's operations and not its own timer, so it still ends one that is always ready.
+
 **7. No panic, no deadlock, and an end.**
 
 - The runtime's own steps never panic: `core` as a whole, and queueing, stealing, waking, canceling and closing in `executor.rt` and `task.rt`. Rattle's panics end the process, so a panic in *your* future ends the process too.
@@ -118,6 +120,7 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 - that a seat goes back to the desk that gave it. Each runtime has one desk, but nothing in the types ties a seat to its desk;
 - that the worker with the seat calls `epoll_wait` and wakes whom it names, which is in the code and not in a theorem;
 - that shutdown, which rings the bell of the worker with the seat, ends: the theorems about the seat are about a runtime that goes on;
+- that a thread local keeps what its thread wrote last, which the budget needs, and that each operation asks for its part;
 - that the running threads are a history as `IsRun` in `Workers.antt` wants it: the steps are the real contracts, but that there is such a history, and that it is fair, is about threads and not about one call.
 
 **E. Memory and threads.** Running out of memory, or failing to start a thread in `Runtime::new`, ends the process.

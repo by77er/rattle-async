@@ -1,0 +1,101 @@
+//! Gives the other tasks a turn, when one could go on without a wait.
+
+use async_core::budget::Budget;
+use std::cell::Cell;
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
+
+std::thread_local! {
+    /// What is left for the poll that this thread is in.
+    static LEFT: Cell<Budget> = const { Cell::new(Budget::full()) };
+}
+
+/// The task has to be woken, and to say that it is pending. It has no `Drop`, and only `wake` ends it. So the compiler
+/// refuses code that says that it is pending and doesn't wake it, since then nobody would poll it again.
+struct Refused(());
+
+impl Refused {
+    #[partial]
+    fn wake(self, waker: &Waker) {
+        let Refused(()) = self;
+        waker.wake_by_ref();
+    }
+}
+
+/// A poll of a task begins.
+#[partial]
+pub(crate) fn begin_poll() {
+    let _ = LEFT.try_with(|it| it.set(Budget::full()));
+}
+
+#[partial]
+fn ask() -> Result<(), Refused> {
+    match LEFT.try_with(|it| {
+        let (left, may) = it.get().ask();
+        it.set(left);
+        may
+    }) {
+        Ok(false) => Err(Refused(())),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the operation may begin now. If not, the task is woken, so that its next turn comes after the others'.
+#[partial]
+pub(crate) fn may_begin(context: &Context<'_>) -> Poll<()> {
+    match ask() {
+        Ok(()) => Poll::Ready(()),
+        Err(refused) => {
+            refused.wake(context.waker());
+            Poll::Pending
+        }
+    }
+}
+
+/// The same for an `async fn`, which awaits it before each operation.
+#[derive(Drop)]
+pub(crate) struct Begin;
+
+impl Future for Begin {
+    type Output = ();
+
+    #[partial]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
+        may_begin(context)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+struct Once {
+    is_over: bool,
+}
+
+impl Future for Once {
+    type Output = ();
+
+    #[partial]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
+        if self.is_over {
+            return Poll::Ready(());
+        }
+        self.is_over = true;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+/// Lets the other tasks have a turn. A task that computes for long awaits this now and then. Sockets and timers do it
+/// by themselves, after 128 operations without a wait.
+#[partial]
+#[unconfined]
+pub async fn yield_now() {
+    Once { is_over: false }.await
+}

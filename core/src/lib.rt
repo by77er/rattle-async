@@ -4,6 +4,7 @@
 #![total]
 #![never_panics]
 
+pub mod budget;
 pub mod crew;
 pub mod direction;
 pub mod place;

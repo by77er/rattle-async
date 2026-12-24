@@ -13,6 +13,7 @@
 use crate::executor::Shared;
 use crate::net::{Watched, would_block};
 use crate::reactor::answer;
+use crate::turns::Begin;
 use async_core::sources::Side;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -59,6 +60,7 @@ impl SignalStream {
     #[unconfined]
     pub async fn next(&mut self) -> io::Result<Signal> {
         loop {
+            Begin.await;
             self.0.clear(Side::Read);
             let result = self.0.socket.wait();
             if !would_block(&result) {

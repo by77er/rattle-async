@@ -44,6 +44,9 @@ This is a research project. It is not official, not affiliated with Anthropic, a
 | 5. A worker that polls task after task asks for the seat after 61 polls | **Proved** of the count | `Busy::done` in `core/src/shelf.rt`, and `Due` has no `Drop` | – |
 | 5. The worker with the seat then looks at `epoll` and the timers | Plain from the code, tested | `runtime/src/executor.rt`, `tests/stress` | – |
 | 5. The bell of a worker fits the place where it waits | **Proved** | `bell_for` in `core/specs/Shelves.antt` | That a byte ends `epoll_wait` (A) |
+| 6. A poll that never has to wait is refused after 128 operations on sockets and timers, and not before | **Proved** of every history of the real contract of the budget | `PollsAreBounded`, `NoneIsRefusedEarly` in `core/specs/Budgets.antt` | That a thread local keeps what its thread wrote (D) |
+| 6. The refused task is woken, so it gets another turn | **Proved** | `Refused` has no `Drop` | – |
+| 6. Every operation asks first | Plain from the code, tested | `net.rt`, `time.rt`, `signal.rt`, `tests/fairness` | – |
 | 6. No worker sleeps while its queue has a task | **Proved** | `none_waits` in `core/src/shelf.rt`, and `Owed` has no `Drop` | – |
 | 6. No worker sleeps without a last look, or ends early | **Proved** | `Turn`, `Tired`, `Ready` and `Asleep` have no `Drop` | – |
 | 6. Every ready task is polled in the end, whoever steals or sleeps | **Proved** of every history of the queues' real contracts | `EveryReadyTaskRuns` | Fair threads, and other polls return (B). That calls under locks are a history (D) |
@@ -63,7 +66,7 @@ There are no axioms, no starred clauses and no skipped goals. The tests and the 
 
 ### Do the proofs say anything?
 
-`tests/mutations.py` breaks the code in 73 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
+`tests/mutations.py` breaks the code in 77 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
 
 ## Building
 
@@ -127,7 +130,7 @@ Twenty threads:
 ## What Tokio has and this doesn't
 
 - **A slot for the task that was woken last**, which runs next. Messages between two tasks are faster with it.
-- **A limit on how much one task may do in one poll.** Here a future that is always ready keeps its worker. Other workers steal the tasks behind it. In both runtimes, a long poll can delay events, if the worker that waited for them runs it and the others sleep.
+- **Something that notices a long poll.** In both runtimes, a long poll can delay events, if the worker that waited for them runs it and the others sleep.
 - **Threads for blocking work**, `spawn_local`, a runtime on the current thread, channels, `select!`, files, processes, UDP and Unix sockets. Of signals, it has only those a program subscribes to before it starts the runtime.
 - **Other systems than Linux on x86-64.**
 
