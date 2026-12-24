@@ -1,0 +1,62 @@
+//! Which workers seem to sleep: a bit for each worker, in as many words as that takes.
+//!
+//! No promise depends on these bits, which are only good guesses. What is proved here is that they are of the right
+//! worker, however many there are.
+
+ghost { from native.Bits use test_bit };
+
+/// How many workers have their bits in one word.
+pub const WIDTH: usize = 64;
+
+/// A worker that finds nothing looks at each other queue this many times at most, before it sleeps.
+const ROUNDS: usize = 8;
+
+/// With many workers it looks at each less often, so that its search stays about this long.
+const MOST_LOOKS: usize = 512;
+
+/// How many words it takes for this many workers.
+pub fn words(workers: usize) -> usize
+    ensures { result ≡ (workers + 63) / 64 }
+{
+    workers / WIDTH + if workers % WIDTH == 0 { 0 } else { 1 }
+}
+
+/// Which word has this worker's bit.
+pub fn word_of(worker: usize) -> usize
+    ensures { result ≡ worker / 64 }
+{
+    worker / WIDTH
+}
+
+/// The worker's bit in that word.
+pub fn bit_of(worker: usize) -> u64
+    ensures { result ≡ 2 ^ (worker % 64) }
+{
+    1 << (worker % WIDTH)
+}
+
+/// A worker whose bit is in this word. It is `last` only if there is no other.
+pub fn pick(word: usize, bits: u64, last: usize) -> Option<usize>
+    requires { word < 2 ^ 58 }
+    ensures {
+        elim result [
+            | Some worker ↦ (worker / 64 ≡ word) × (test_bit bits (worker % 64) ≡ true)
+            | None ↦ bits ≡ 0
+        ]
+    }
+{
+    if bits == 0 {
+        return None;
+    }
+    let others = if word_of(last) == word { bits & !bit_of(last) } else { bits };
+    let place = (if others != 0 { others } else { bits }).trailing_zeros();
+    Some(word * WIDTH + place as usize)
+}
+
+/// How many looks at other queues a worker has before it sleeps. The last round is only for the last one that searches.
+pub fn looks(workers: usize) -> usize
+    ensures { workers ≤ result ⊎ result ≡ 2 ^ 64 - 1 }
+{
+    let rounds = workers.saturating_mul(ROUNDS);
+    workers.saturating_add(if rounds < MOST_LOOKS { rounds } else { MOST_LOOKS })
+}

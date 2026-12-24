@@ -1,4 +1,5 @@
 pub mod Clones
+pub mod Crew
 pub mod Lists
 pub mod ReactorHistories
 pub mod Rules
@@ -11,3 +12,4 @@ pub mod Watching
 pub mod Workers
 pub from Rattle.async_core.crate.proofs.Rules use default_tactic
 pub from Rattle.async_core.crate.proofs.TableGoals use *
+pub from Rattle.async_core.crate.proofs.Crew use *

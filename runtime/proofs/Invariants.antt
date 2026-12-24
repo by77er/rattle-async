@@ -3,7 +3,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.rattle_async.contracts use net-impl-TcpStream-write-future-Hidden
 from Rattle.rattle_async.crate.given use
     async_core-state-State-is_parametric-goal, executor-impl-Shared-new-given, net-impl-TcpStream-write_all-given
-from RattleGenerated.Prelude use ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use max, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use length
 
 pub async_core-state-State-is_parametric {𝓁} : async_core-state-State-is_parametric-goal {𝓁}
@@ -14,4 +14,10 @@ abbrev pub net-impl-TcpStream-write_all {𝓁} :
 net-impl-TcpStream-write_all = record { loop-written = λ now. now.written ≤ length now.bytes.now }
 
 abbrev pub executor-impl-Shared-new {𝓁} : executor-impl-Shared-new-given {𝓁, _}
-executor-impl-Shared-new = record { loop-workers = λ now. 0 < length now.workers }
+executor-impl-Shared-new = record {
+  loop-workers = λ now.
+      (0 < length now.workers) × (length now.workers ≤ max 1 now.count) × (length now.turns ≡ length now.workers);
+  loop-sleepers = λ now.
+      (0 < length now.workers) × (length now.workers ≡ max 1 now.count) × (length now.turns ≡ length now.workers)
+      × (length now.sleepers ≤ (length now.workers + 63) / 64);
+}

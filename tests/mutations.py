@@ -18,7 +18,7 @@ import tempfile
 
 STATE, SHELF, TASKS = "core/src/state.rt", "core/src/shelf.rt", "core/src/tasks.rt"
 SIDE, TIMERS, SOURCES = "core/src/direction.rt", "core/src/timers.rt", "core/src/sources.rt"
-SEAT = "core/src/seat.rt"
+SEAT, CREW = "core/src/seat.rt", "core/src/crew.rt"
 EXECUTOR, TASK, JOIN, NET, REACTOR = (f"runtime/src/{name}.rt" for name in ("executor", "task", "join", "net", "reactor"))
 
 # What it breaks, the file, the text to replace, and the new text.
@@ -129,6 +129,14 @@ MUTATIONS = [
     ("a runtime has no worker", EXECUTOR,
      "        workers.push(worker);\n        turns.push(turn);\n        while",
      "        let _worker = worker;\n        turns.push(turn);\n        while"),
+    ("a runtime has fewer workers than asked for", EXECUTOR,
+     "while workers.len() < count {", "while workers.len() < count && workers.len() < 64 {"),
+    ("not every worker has a bit", EXECUTOR,
+     "while sleepers.len() < crew::words(workers.len()) {", "while sleepers.len() < 1 {"),
+    ("a worker's bit is another's", CREW, "1 << (worker % WIDTH)", "1 << (worker / WIDTH % WIDTH)"),
+    ("the worker that is picked isn't the one with the bit", CREW,
+     "Some(word * WIDTH + place as usize)", "Some(place as usize)"),
+    ("a worker that sleeps isn't found", CREW, "if bits == 0 {", "if bits == 0 || word > 0 {"),
     ("an event is lost between a try and a wait", SIDE, "if self.is_ready {", "if false {"),
     ("an event isn't recorded", SIDE, "self.is_ready = true;", ""),
     ("a timer that is due is left out", TIMERS, "key_of(now, u64::MAX)", "key_of(now, 0)"),

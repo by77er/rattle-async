@@ -63,7 +63,7 @@ There are no axioms, no starred clauses and no skipped goals. The tests and the 
 
 ### Do the proofs say anything?
 
-`tests/mutations.py` breaks the code in 68 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
+`tests/mutations.py` breaks the code in 73 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
 
 ## Building
 
@@ -128,7 +128,6 @@ Twenty threads:
 
 - **A slot for the task that was woken last**, which runs next. Messages between two tasks are faster with it.
 - **A limit on how much one task may do in one poll.** Here a future that is always ready keeps its worker. Other workers steal the tasks behind it. In both runtimes, a long poll can delay events, if the worker that waited for them runs it and the others sleep.
-- **More than 64 workers.** `Runtime::new` makes 64 at most.
 - **Threads for blocking work**, `spawn_local`, a runtime on the current thread, channels, `select!`, files, processes, UDP and Unix sockets. Of signals, it has only those a program subscribes to before it starts the runtime.
 - **Other systems than Linux on x86-64.**
 
