@@ -1,0 +1,524 @@
+//! Whole programs, each a few dozen lines, as one would write them.
+
+use crate::{check, start};
+use async_kit::broadcast::{Broadcast, broadcast};
+use async_kit::cancel::Token;
+use async_kit::channel::channel;
+use async_kit::io::{Reader, copy as pour, write_all};
+use async_kit::semaphore::{Permit, Semaphore};
+use async_kit::threads::Threads;
+use async_kit::{Either, join, select};
+use rattle_async::net::{TcpListener, TcpStream};
+use rattle_async::time::timeout;
+use rattle_async::{Handle, yield_now};
+use std::env;
+use std::format;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::linux;
+use std::string::{String, ToString};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use std::vec;
+use std::vec::Vec;
+
+const SHORT: Duration = Duration::from_millis(20);
+
+#[partial]
+#[unconfined]
+fn listen(handle: &Handle) -> (TcpListener, SocketAddr) {
+    let here = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    match handle.listen(here).and_then(|listener| listener.local_addr().map(|address| (listener, address))) {
+        Ok(both) => both,
+        Err(_) => {
+            check("a listener", false);
+            std::process::exit(1)
+        }
+    }
+}
+
+// ---- A chat: what anyone says goes to all, and the server ends when it is told to.
+
+#[partial]
+#[unconfined]
+async fn chat_client(stream: TcpStream, room: Broadcast<String>, stop: Token) {
+    let mut heard = room.listen();
+    let (input, mut output) = stream.split();
+    let mut lines = Reader::new(input);
+    if write_all(&mut output, b"welcome\n").await.is_err() {
+        return;
+    }
+    loop {
+        match select(stop.canceled(), select(lines.line(1000), heard.next())).await {
+            Either::First(()) => return,
+            Either::Second(Either::First(Ok(Some(line)))) => room.send(line),
+            Either::Second(Either::First(_)) => return,
+            Either::Second(Either::Second(Some(Ok(line)))) => {
+                if write_all(&mut output, format!("{line}\n").as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+            Either::Second(Either::Second(_)) => {}
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn chat_server(handle: Handle, mut listener: TcpListener, stop: Token) -> u32 {
+    let room = broadcast(100);
+    let mut clients = handle.set();
+    let mut count = 0;
+    while let Either::Second(Ok((stream, _))) = select(stop.canceled(), listener.accept()).await {
+        clients.spawn(chat_client(stream, room.clone(), stop.clone()));
+        count += 1;
+    }
+    while clients.next().await.is_some() {}
+    count
+}
+
+/// Says a few things, and gives all that it heard until the server has ended.
+#[partial]
+#[unconfined]
+async fn talk(handle: Handle, address: SocketAddr, who: u32, all_in: Semaphore, ready: Semaphore) -> io::Result<Vec<String>> {
+    let (input, mut output) = handle.connect(address).await?.split();
+    let mut lines = Reader::new(input);
+    lines.line(100).await?;
+    // Nobody speaks before all are in.
+    drop(all_in.acquire().await);
+    let _turn = ready.acquire().await;
+    let mut heard = Vec::new();
+    for index in 0..5 {
+        write_all(&mut output, format!("{who}: {index}\n").as_bytes()).await?;
+    }
+    while let Some(line) = lines.line(100).await? {
+        heard.push(line);
+    }
+    Ok(heard)
+}
+
+#[partial]
+#[unconfined]
+pub fn chat() {
+    let runtime = start(4);
+    let handle = runtime.handle().clone();
+    let (listener, address) = listen(&handle);
+    let stop = Token::new();
+    let server = handle.spawn(chat_server(handle.clone(), listener, stop.clone()));
+    let all_in = Semaphore::new(1);
+    let Some(closed) = all_in.try_acquire() else { return check("a permit", false) };
+    let mut talkers = handle.set();
+    for who in 0..20 {
+        talkers.spawn(talk(handle.clone(), address, who, all_in.clone(), Semaphore::new(1)));
+    }
+    std::thread::sleep(SHORT * 5);
+    drop(closed);
+    std::thread::sleep(SHORT * 10);
+    stop.cancel();
+    let fine = runtime.run(async move {
+        let mut fine = 0;
+        while let Some(outcome) = talkers.next().await {
+            let Ok(Ok(heard)) = outcome else { return 1000 };
+            // All that each has said, in the order in which it did.
+            let whole = heard.len() == 100 && (0..20u32).all(|who| {
+                let start = format!("{who}: ");
+                let mut wanted = 0u32;
+                for line in &heard {
+                    if line.starts_with(&start) {
+                        if *line != format!("{who}: {wanted}") {
+                            return false;
+                        }
+                        wanted += 1;
+                    }
+                }
+                wanted == 5
+            });
+            fine += whole as u32;
+        }
+        fine
+    });
+    check("a chat server", fine == Ok(20) && server.wait() == Ok(20));
+}
+
+// ---- A pool of connections: a semaphore for how many, and a list of those that are idle.
+
+#[derive(Clone, Drop)]
+struct Pool {
+    handle: Handle,
+    address: SocketAddr,
+    permits: Semaphore,
+    idle: Arc<Mutex<Vec<Reader<TcpStream>>>>,
+}
+
+/// Goes back into the pool when it is dropped, unless it broke.
+struct Pooled {
+    idle: Arc<Mutex<Vec<Reader<TcpStream>>>>,
+    connection: Option<Reader<TcpStream>>,
+    /// After the connection is back.
+    permit: Option<Permit>,
+}
+
+impl Drop for Pooled {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            self.idle.lock().push(connection);
+        }
+        drop(self.permit.take());
+    }
+}
+
+impl Pool {
+    #[partial]
+    #[unconfined]
+    async fn get(&self) -> io::Result<Pooled> {
+        let permit = self.permits.acquire().await;
+        let idle = self.idle.lock().pop();
+        let connection = match idle {
+            Some(connection) => connection,
+            None => Reader::new(self.handle.connect(self.address).await?),
+        };
+        Ok(Pooled { idle: self.idle.clone(), connection: Some(connection), permit: Some(permit) })
+    }
+
+    #[partial]
+    #[unconfined]
+    async fn ask(&self, question: u32) -> io::Result<String> {
+        let mut pooled = self.get().await?;
+        // It is out of the pool until the answer is whole, so a call that is canceled leaves no half-read connection there.
+        let Some(mut connection) = pooled.connection.take() else {
+            return Err(io::Error::from(io::ErrorKind::NotConnected));
+        };
+        write_all(connection.get(), format!("{question}\n").as_bytes()).await?;
+        let answer = connection.line(100).await?;
+        pooled.connection = Some(connection);
+        answer.ok_or(io::Error::from(io::ErrorKind::UnexpectedEof))
+    }
+}
+
+/// Answers each line with twice its number. It says how many connections it had.
+#[partial]
+#[unconfined]
+async fn doubler(handle: Handle, mut listener: TcpListener, stop: Token) -> u32 {
+    let mut clients = handle.set();
+    let mut count = 0;
+    while let Either::Second(Ok((stream, _))) = select(stop.canceled(), listener.accept()).await {
+        count += 1;
+        let handle = handle.clone();
+        clients.spawn(async move {
+            let mut lines = Reader::new(stream);
+            while let Ok(Some(line)) = lines.line(100).await {
+                let number: u32 = line.parse().unwrap_or(0);
+                if number % 10 == 0 {
+                    handle.sleep(Duration::from_millis(3)).await;
+                }
+                if write_all(lines.get(), format!("{}\n", number * 2).as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    count
+}
+
+#[partial]
+#[unconfined]
+pub fn pool() {
+    let runtime = start(4);
+    let handle = runtime.handle().clone();
+    let (listener, address) = listen(&handle);
+    let stop = Token::new();
+    let server = handle.spawn(doubler(handle.clone(), listener, stop.clone()));
+    let pool = Pool { handle: handle.clone(), address, permits: Semaphore::new(5), idle: Arc::new(Mutex::new(Vec::new())) };
+    let mut set = handle.set();
+    for question in 0..1000u32 {
+        let pool = pool.clone();
+        set.spawn(async move { matches!(pool.ask(question).await, Ok(answer) if answer == (question * 2).to_string()) });
+    }
+    let right = runtime.run(async move {
+        let mut right = 0;
+        while let Some(outcome) = set.next().await {
+            right += (outcome == Ok(true)) as u32;
+        }
+        right
+    });
+    stop.cancel();
+    check("a pool of connections", right == Ok(1000) && server.wait() == Ok(5) && pool.permits.free() == 5);
+}
+
+// ---- Stages, with channels between them that hold the fast ones back, and eight at work at most
+
+#[partial]
+#[unconfined]
+pub fn pipeline() {
+    let runtime = start(4);
+    let handle = runtime.handle().clone();
+    let sum = runtime.run(async move {
+        let (mut jobs, mut queue) = channel(10);
+        let (results, mut done) = channel(10);
+        let feeding = async move {
+            for job in 1..=10_000u64 {
+                let mut job = Some(job);
+                if jobs.send(&mut job).await.is_err() {
+                    return;
+                }
+            }
+        };
+        let working = async move {
+            let workers = Semaphore::new(8);
+            while let Some(job) = queue.next().await {
+                let permit = workers.acquire().await;
+                let mut results = results.clone();
+                let _task = handle.spawn(async move {
+                    let _permit = permit;
+                    yield_now().await;
+                    let _ = results.send(&mut Some(job * job)).await;
+                });
+            }
+        };
+        let adding = async move {
+            let mut sum = 0;
+            while let Some(result) = done.next().await {
+                sum += result;
+            }
+            sum
+        };
+        join(join(feeding, working), adding).await.1
+    });
+    check("a pipeline of workers", sum == Ok(333_383_335_000));
+}
+
+// ---- Many requests at once, each with a time limit, and again if it failed
+
+#[partial]
+#[unconfined]
+async fn fetch(handle: Handle, address: SocketAddr, question: u32) -> Option<String> {
+    for _ in 0..3 {
+        let request = async {
+            let mut lines = Reader::new(handle.connect(address).await?);
+            write_all(lines.get(), format!("{question}\n").as_bytes()).await?;
+            lines.line(100).await
+        };
+        if let Ok(Ok(Some(answer))) = timeout(&handle, Duration::from_millis(100), request).await {
+            return Some(answer);
+        }
+    }
+    None
+}
+
+#[partial]
+#[unconfined]
+pub fn requests() {
+    let runtime = start(4);
+    let handle = runtime.handle().clone();
+    let (mut listener, address) = listen(&handle);
+    // Never answers 13, and answers 7 at the second try.
+    let server = handle.spawn({
+        let handle = handle.clone();
+        async move {
+            let sevens = Arc::new(Mutex::new(0));
+            let mut clients = handle.set();
+            while let Ok((stream, _)) = listener.accept().await {
+                let sevens = sevens.clone();
+                clients.spawn(async move {
+                    let mut lines = Reader::new(stream);
+                    let Ok(Some(line)) = lines.line(100).await else { return };
+                    let silent = line == "13" || line == "7" && {
+                        let mut count = sevens.lock();
+                        *count += 1;
+                        *count == 1
+                    };
+                    if silent {
+                        let _ = lines.line(100).await;
+                    } else {
+                        let _ = write_all(lines.get(), format!("re {line}\n").as_bytes()).await;
+                    }
+                });
+            }
+        }
+    });
+    let outcome = runtime.run(async move {
+        let mut set = handle.set();
+        for question in 0..50u32 {
+            let handle = handle.clone();
+            set.spawn(async move { (question, fetch(handle, address, question).await) });
+        }
+        let mut wrong = Vec::new();
+        while let Some(Ok((question, answer))) = set.next().await {
+            if answer != Some(format!("re {question}")) {
+                wrong.push(question);
+            }
+        }
+        wrong
+    });
+    server.cancel();
+    check("requests at once, with a limit and another try", outcome == Ok(vec![13]));
+}
+
+// ---- Jobs that repeat, and an end that lets work in hand finish
+
+#[partial]
+#[unconfined]
+pub fn shutdown() {
+    let runtime = start(2);
+    let handle = runtime.handle().clone();
+    let stop = Token::new();
+    let mut set = handle.set();
+    for index in 0..3u64 {
+        let (stop, handle) = (stop.clone(), handle.clone());
+        set.spawn(async move {
+            let mut interval = handle.interval(Duration::from_millis(10 * (index + 1)));
+            let (mut begun, mut done) = (0u32, 0u32);
+            loop {
+                if let Either::First(()) = select(stop.canceled(), interval.tick()).await {
+                    return begun == done && begun > 3;
+                }
+                begun += 1;
+                handle.sleep(Duration::from_millis(5)).await;
+                done += 1;
+            }
+        });
+    }
+    set.spawn({
+        let handle = handle.clone();
+        // It doesn't listen, so only the deadline ends it.
+        async move {
+            handle.sleep(Duration::from_secs(60)).await;
+            false
+        }
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let begin = Instant::now();
+    stop.cancel();
+    let ended = runtime.run(async move {
+        let mut fine = 0;
+        let in_time = timeout(&handle, Duration::from_millis(100), async {
+            while let Some(outcome) = set.next().await {
+                fine += (outcome == Ok(true)) as u32;
+            }
+        }).await;
+        set.cancel();
+        let last = set.next().await;
+        (fine, in_time.is_err(), matches!(last, Some(Err(_))), set.next().await.is_none())
+    });
+    check("jobs that repeat, and an end with a deadline",
+        ended == Ok((3, true, true, true)) && begin.elapsed() < Duration::from_millis(400));
+}
+
+// ---- A big file over a socket and into another file
+
+#[partial]
+#[unconfined]
+async fn send_file(threads: Threads, path: String, mut output: TcpStream) -> io::Result<u64> {
+    let mut file = threads.wrap(File::open(path)?);
+    let mut total = 0;
+    loop {
+        let piece = file.with(|file| {
+            let mut buffer = vec![0u8; 65536];
+            let count = file.read(&mut buffer)?;
+            buffer.truncate(count);
+            Ok::<Vec<u8>, io::Error>(buffer)
+        }).await.map_err(|_| io::Error::from(io::ErrorKind::Interrupted))??;
+        if piece.is_empty() {
+            output.shutdown(std::net::Shutdown::Write)?;
+            return Ok(total);
+        }
+        total += piece.len() as u64;
+        write_all(&mut output, &piece).await?;
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn save_file(threads: Threads, input: TcpStream, path: String) -> io::Result<u64> {
+    let mut file = threads.wrap(File::create(path)?);
+    let mut reader = Reader::new(input);
+    let mut total = 0;
+    while let Some(piece) = reader.some().await? {
+        total += piece.len() as u64;
+        file.with(move |file| file.write_all(&piece)).await.map_err(|_| io::Error::from(io::ErrorKind::Interrupted))??;
+    }
+    Ok(total)
+}
+
+#[partial]
+#[unconfined]
+pub fn copy() {
+    let runtime = start(4);
+    let handle = runtime.handle().clone();
+    let threads = Threads::new(4);
+    let from = format!("/tmp/rattle-async-{}-from", std::process::id());
+    let to = format!("/tmp/rattle-async-{}-to", std::process::id());
+    let mut bytes = Vec::new();
+    for index in 0..2_000_000u32 {
+        bytes.extend_from_slice(&index.wrapping_mul(2_654_435_761).to_le_bytes());
+    }
+    if fs::write(&from, &bytes).is_err() {
+        return check("a big file", false);
+    }
+    // Through a proxy in the middle, which only moves bytes.
+    let ((mut last, last_address), (mut middle, middle_address)) = (listen(&handle), listen(&handle));
+    let proxy = handle.spawn({
+        let handle = handle.clone();
+        async move {
+            let (input, _) = middle.accept().await?;
+            let mut output = handle.connect(last_address).await?;
+            let moved = pour(&mut Reader::new(input), &mut output).await?;
+            output.shutdown(std::net::Shutdown::Write)?;
+            Ok::<u64, io::Error>(moved)
+        }
+    });
+    let (reading, writing) = (from.clone(), to.clone());
+    let counts = runtime.run(async move {
+        let sending = async {
+            let output = handle.connect(middle_address).await?;
+            send_file(threads.clone(), reading, output).await
+        };
+        let saving = async {
+            let (input, _) = last.accept().await?;
+            save_file(threads.clone(), input, writing).await
+        };
+        join(sending, saving).await
+    });
+    let size = bytes.len() as u64;
+    let fine = matches!(counts, Ok((Ok(sent), Ok(saved))) if sent == size && saved == size)
+        && matches!(proxy.wait(), Ok(Ok(moved)) if moved == size) && matches!(fs::read(&to), Ok(copy) if copy == bytes);
+    let _ = (fs::remove_file(&from), fs::remove_file(&to));
+    check("a big file, through a proxy and into another", fine);
+}
+
+// ---- A process, whose end is something to read
+
+/// Whether the process is over.
+#[partial]
+#[unconfined]
+fn is_over(process: &OwnedFd) -> io::Result<()> {
+    // Linux's `pollfd`: the descriptor, and what we ask for, which is to read.
+    let mut asked = [0u8; 8];
+    asked[..4].copy_from_slice(&process.as_raw_fd().to_le_bytes());
+    asked[4] = 1;
+    if linux::poll(&mut asked, 1, 0) == 1 { Ok(()) } else { Err(io::Error::from(io::ErrorKind::WouldBlock)) }
+}
+
+#[partial]
+#[unconfined]
+pub fn process() {
+    let Some(id) = env::args().nth(1).and_then(|id| id.parse::<u32>().ok()) else {
+        return check("a process to wait for: give its number", false);
+    };
+    let runtime = start(1);
+    let handle = runtime.handle().clone();
+    let descriptor = linux::pidfd_open(id, 0);
+    if descriptor < 0 {
+        // It is over already, since the other checks took longer.
+        return check("the process was there", descriptor == -3);
+    }
+    let Ok(mut process) = handle.watch(unsafe { OwnedFd::from_raw_fd(descriptor as i32) }) else {
+        return check("the reactor takes a process", false);
+    };
+    let waited = runtime.run(async move { timeout(&handle, Duration::from_secs(10), process.read_with(is_over)).await });
+    check("the end of a process", matches!(waited, Ok(Ok(Ok(())))));
+}

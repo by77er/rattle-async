@@ -1,4 +1,4 @@
-//! The runtime's only lock.
+//! The only lock of the runtime and the kit.
 
 ghost { from RattleDescriptions.Calls use ThisCall, panic };
 ghost { from RattleOwnership.References use MutValue };
@@ -12,20 +12,20 @@ use std::sync::KeyedMutex;
 /// waker has no such proof. So a thread never holds two of these, and never keeps one for good.
 #[derive(Drop)]
 #[keyed_by(HasKey)]
-pub(crate) struct Lock<T: HasKey> {
-    pub(crate) value: KeyedMutex<T>,
+pub struct Lock<T: HasKey> {
+    pub value: KeyedMutex<T>,
 }
 
 impl<T: HasKey> Lock<T> {
     #[never_panics]
-    pub(crate) fn new(value: T) -> Lock<T>
+    pub fn new(value: T) -> Lock<T>
         ensures { result.value.first ≡ value }
     {
         Lock { value: KeyedMutex::new(value) }
     }
 
     #[partial]
-    pub(crate) fn with<R, F: FnOnce(&mut T) -> R>(&self, work: F) -> R
+    pub fn with<R, F: FnOnce(&mut T) -> R>(&self, work: F) -> R
         requires allowed {
             (value : MutValue T) → T-HasKey.key value.old ≡ T-HasKey.key self.now.value.first → F-FnOnce.pre work value
         }

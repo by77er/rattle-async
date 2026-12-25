@@ -40,20 +40,30 @@ This is a research project. It is not official, not affiliated with Anthropic, a
 | 5. A wake during or after a poll leads to another poll | **Proved** of the task | `NoWakeIsLost`, and `Woken` has no `Drop` | Promise 6 for the poll to happen |
 | 5. An event between a try and a wait isn't lost | **Proved** | `NoEventIsLost`, `core/src/direction.rt` | That `epoll` reports it (A) |
 | 5. A worker waits for events, or one is awake and will: again and again, for as long as the runtime goes on | **Proved** of every history of the real contracts of the seat, and such a history exists | `SomebodyWatches`, `EventsAreCollected`, `SomeRunExists`, and `Seat` has no `Drop` | Fair threads, and every poll returns (B). That calls under a lock are a history (D). One desk per runtime (D) |
+| 5. The same even if a task never lets its worker go, as long as one worker isn't held up | **Proved** of every history of the real contracts of the desk and the sentry, and such a history exists | `EventsAreCollectedAnyway`, `SomeHeldUpRunExists` in `core/specs/Sentry.antt` | Fair threads, but of the polls only those of one worker return. That calls under a lock are a history (D) |
+| 5. The sentry never rests while the seat lies on the desk, and calls a worker each time that it finds it there twice | **Proved** | `guarded` in `core/src/seat.rt`, and `Post`, `Resting` and `Round` have no `Drop` | – |
+| 5. A job behind a long poll goes to a worker that sleeps within about 10 ms | Tested | `doze` in `runtime/src/executor.rt`, `tests/fairness` | – |
 | 5. There is one seat: nobody has it while it is on the desk, and no two workers have it | **Proved** of every history of the real contracts | `OneSeat` | As above |
 | 5. A worker that polls task after task asks for the seat after 61 polls | **Proved** of the count | `Busy::done` in `core/src/shelf.rt`, and `Due` has no `Drop` | – |
-| 5. The worker with the seat then looks at `epoll` and the timers | Plain from the code, tested | `runtime/src/executor.rt`, `tests/stress` | – |
+| 5. A worker with the seat looks at `epoll` and the timers before it gives the seat back, and forgets no events that it got | **Proved** | `Events` and `Looked` in `runtime/src/reactor.rt` have no `Drop` | That `wait_for_events` and `handle` do what they say, which is plain from their code, and tested |
 | 5. The bell of a worker fits the place where it waits | **Proved** | `bell_for` in `core/specs/Shelves.antt` | That a byte ends `epoll_wait` (A) |
+| 6. A poll that never has to wait is refused after 128 operations on sockets and timers, and not before | **Proved** of every history of the real contract of the budget | `PollsAreBounded`, `NoneIsRefusedEarly` in `core/specs/Budgets.antt` | That a thread local keeps what its thread wrote (D) |
+| 6. The refused task is woken, so it gets another turn | **Proved** | `Refused` has no `Drop` | – |
+| 6. Every operation asks first | Plain from the code, tested | `net.rt`, `time.rt`, `signal.rt`, `tests/fairness` | – |
 | 6. No worker sleeps while its queue has a task | **Proved** | `none_waits` in `core/src/shelf.rt`, and `Owed` has no `Drop` | – |
 | 6. No worker sleeps without a last look, or ends early | **Proved** | `Turn`, `Tired`, `Ready` and `Asleep` have no `Drop` | – |
-| 6. Every ready task is polled in the end, whoever steals or sleeps | **Proved** of every history of the queues' real contracts | `EveryReadyTaskRuns` | Fair threads, and other polls return (B). That calls under locks are a history (D) |
+| 6. Every ready task is polled in the end, whoever steals or sleeps | **Proved** of every history of the queues' real contracts, and such a history exists | `EveryReadyTaskRuns`, `SomeRunExists` in `core/specs/Workers.antt` | Fair threads, and other polls return (B). That calls under locks are a history (D) |
 | 7. The runtime's own steps never panic | **Proved** | All of `core`; queueing, waking and canceling in `runtime` | – |
-| 7. No work under a lock waits, panics or runs your code | **Proved** | `runtime/src/lock.rt` | – |
+| 7. No work under a lock waits, panics or runs your code | **Proved** | `core/src/lock.rt` | – |
 | 7. So no deadlock among the runtime's locks | Follows from the line above, in words | `SPEC.md` | Fair threads (B) |
 | 7. After a shutdown begins, no task is added | **Proved** | `CloseIsFinal` | – |
 | 7. The workers are told to stop only after every list is closed and empty, and then each is | **Proved** of each step | `Finished`, `Emptied` and `Over` in `core/src/tasks.rt` have no `Drop` | – |
-| 7. A worker stops once its queue is closed and stays empty | **Proved** of every history of the queues' real contracts | `EveryWorkerStops` | As for `EveryReadyTaskRuns` |
+| 7. A worker stops once its queue is closed and stays empty | **Proved** of every history of the queues' real contracts, and such a history exists | `EveryWorkerStops`, `SomeRunExists` | As for `EveryReadyTaskRuns` |
 | 7. A shutdown as a whole ends | Argued from the lines above, tested | `SPEC.md`, `tests/stress` | Running polls and drops return (B, D) |
+| A channel's items come once and in order, and nobody waits while there is an item or room for one | **Proved** of each step | `core/src/line.rt`; `Owed` and `Givers` have no `Drop` | – |
+| No blocking work waits while a thread of the pool has nothing to do, and there are never more threads than asked for | **Proved** of each step | `nobody_idles` and `few` in `core/src/staff.rt` | That who has a `Call` rings the bell, which is plain from the code |
+| The result of `select` and `join` comes from the futures' own rules | **Proved** | `kit/specs/Pairs.antt` | – |
+| Permits, tokens, intervals, sets of tasks, broadcasts, `spawn_any` and the reader of lines each do what [SPEC.md](SPEC.md#what-each-part-of-the-kit-promises) says | **Proved** of each step | `core/src/{permits,flag,ticks,group,cast,reply,ahead}.rt` | That who has an `Owed` or a `Givers` calls the wakers in it, and that a few `Drop`s give back what they had, which is plain from the code, and tested |
 | `epoll` does what the reactor assumes | Tested against the kernel | `tests/kernel` | – |
 | No memory leak: after each round of the stress test, as many blocks are live as after the first | Tested, by a counting allocator in the test | `tests/stress` | – |
 
@@ -63,15 +73,15 @@ There are no axioms, no starred clauses and no skipped goals. The tests and the 
 
 ### Do the proofs say anything?
 
-`tests/mutations.py` breaks the code in 68 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
+`tests/mutations.py` breaks the code in 127 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
 
 ## Building
 
 It needs [Rattle](https://github.com/anthropics/rattle) at commit [3237c1496](https://github.com/anthropics/rattle/commit/3237c1496), with its compiler built at `build/rattle`, in `../ext/rattle/rattle`. For another place, add `--override_module=rattle=/path/to/rattle/rattle`.
 
 ```sh
-bazel build //core:async_core //runtime:rattle_async //examples/echo:echo   # with every proof
-bazel test //tests/...                                                      # the kernel, a stress test, and signals
+bazel build //core:async_core //kit:async_kit //runtime:rattle_async //examples/echo:echo   # with every proof
+bazel test //tests/...                                                      # the kernel, a stress test, fairness, edges, signals, the kit, and small whole programs
 tests/mutations.py                                                          # the broken versions
 ```
 
@@ -83,6 +93,36 @@ git_override(module_name = "rattle_async", remote = "https://github.com/by77er/r
 ```
 
 and `@rattle_async//runtime:rattle_async` in a target's `deps`.
+
+## The parts
+
+The library is in three parts, and none of them copies the types of `std`:
+
+| | What it has | What it needs |
+| --- | --- | --- |
+| `//core:async_core` | What the other two decide, and nearly all proofs | No system calls |
+| `//kit:async_kit` | `select`, `join`, `channel`, `broadcast`, `watch`, `Semaphore`, `cancel::Token`, a `Reader` of lines, and `Threads` for work that blocks, such as files and host names | Wakers and threads. It works with any executor |
+| `//runtime:rattle_async` | Tasks and sets of them, timers, intervals, signals, TCP, and `Handle::watch` for anything with a descriptor | Linux |
+
+`Handle::watch` takes the library's own type, so a UDP or Unix socket needs nothing new here:
+
+```rust
+let mut socket = handle.watch(UdpSocket::bind(address)?)?;
+let (count, from) = socket.read_with(|socket| socket.recv_from(&mut buffer)).await?;
+```
+
+It is one type, `Source<S>`. `TcpStream`, `TcpListener` and the stream of signals are names for it too, so a Unix socket reads and writes as TCP does. A `Source` can be split in two halves for two tasks. A file has no such type, since Linux can't say when it is ready. `Threads::wrap` does the same for it, with `with` in place of `read_with`:
+
+```rust
+let mut file = threads.wrap(File::open(path)?);
+let size = file.with(|file| file.metadata()).await?;
+```
+
+One job at a time has it there. To share a file between tasks, no wrapper is needed: put it in an `Arc`, and use the library's calls that name a place, as in `threads.run(move || file.read_exact_at(&mut buffer, offset))`.
+
+[tests/programs](tests/programs/src/whole.rt) has small versions of a chat server, a pool of connections, a pipeline, requests with time limits, jobs that repeat, a file sent through a proxy, and a wait for a process.
+
+There is no hidden runtime and no hidden pool of threads: a program makes each one, and hands it on.
 
 ## Speed against Tokio
 
@@ -127,17 +167,18 @@ Twenty threads:
 ## What Tokio has and this doesn't
 
 - **A slot for the task that was woken last**, which runs next. Messages between two tasks are faster with it.
-- **A limit on how much one task may do in one poll.** Here a future that is always ready keeps its worker. Other workers steal the tasks behind it. In both runtimes, a long poll can delay events, if the worker that waited for them runs it and the others sleep.
-- **More than 64 workers.** `Runtime::new` makes 64 at most.
-- **Threads for blocking work**, `spawn_local`, a runtime on the current thread, channels, `select!`, files, processes, UDP and Unix sockets. Of signals, it has only those a program subscribes to before it starts the runtime.
+- **`spawn_local`**, a runtime on the current thread, a paused clock for tests, and a list of what each task is doing.
+- **Processes.** Rattle's library can't start one. The end of one that is there can be waited for.
+- **`select!` with any number of branches.** Here it is a function of two, which can be nested.
+- **Signals that a program subscribes to late.** Here it has to do that before it starts the runtime.
 - **Other systems than Linux on x86-64.**
 
 ## Versioning
 
 Releases follow [semantic versioning](https://semver.org): the version is in `MODULE.bazel`, and each release has a tag
 `vX.Y.Z` and a GitHub release. While the version is 0.x, a minor release (0.1 → 0.2) may break what uses it, and a patch
-release (0.1.0 → 0.1.1) only fixes. The public API is the public items of `@rattle_async//runtime:rattle_async` and
-`@rattle_async//core:async_core`, the contracts on those items, and the labels of those targets. A contract that asks
+release (0.1.0 → 0.1.1) only fixes. The public API is the public items of `@rattle_async//runtime:rattle_async`,
+`@rattle_async//kit:async_kit` and `@rattle_async//core:async_core`, the contracts on those items, and the labels of those targets. A contract that asks
 more of its caller, or promises less, is a breaking change. Examples, tests and tools may change in any release. So may
 the benchmarks, and `SPEC.md`, which describes the runtime inside.
 

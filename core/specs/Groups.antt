@@ -1,0 +1,31 @@
+-- What the calls of a `Group` do.
+from Rattle.async_core.specs.Lines use called
+from Rattle.async_core.specs.Tables use HasNoKey, HasNone, Puts, held
+from Rattle.async_core.types use
+    Empty, Later, One, group-Group as Group, group-Outcome as Outcome, shelf-Owed as Owed, table-Table as Table
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.List use List, [], ◌++◌, ◌∷◌
+
+mod _ {H T W : Type 0} where
+  -- Who waits, waits only while there is no result, and while a task may still give one.
+  abbrev pub Waits : Table (Option H) → List T → Option W → Type 0
+  Waits live done waiter = (waiter ≡ None) ⊎ ((done ≡ []) × (HasNoKey live → ⊥))
+
+  abbrev pub Finishes : ℕ → T → Option (Option H) → Option (Owed W) → (old new : Group H T W) → Type 0
+  Finishes id outcome handle waiter old new =
+      (new.done ≡ old.done ++ (outcome ∷ [])) × Puts id None old.live new.live × (handle ≡ held id old.live)
+      × (called waiter ≡ old.waiter) × (new.waiter ≡ None)
+
+  -- The results come in the order in which the tasks ended, each once.
+  abbrev pub Nexts : W → Outcome T W → (old new : Group H T W) → Type 0
+  Nexts waker (One outcome same) old new =
+      (old.done ≡ outcome ∷ new.done) × (same ≡ waker) × (new.live ≡ old.live)
+  Nexts waker (Later older) old new =
+      (old.done ≡ []) × (new.done ≡ []) × (new.live ≡ old.live) × (new.waiter ≡ Some waker) × (older ≡ old.waiter)
+  Nexts waker (Empty same) old new = (old.done ≡ []) × HasNone old.live × (same ≡ waker) × (new.live ≡ old.live)
+
+-- Every handle that is there has its clone in the list.
+abbrev pub HasHandles : {H : Type 0} → (H → H → Type 0) → Table (Option H) → List (Option H) → Type 0
+HasHandles {H} is_clone live handles = (id : ℕ) (handle : H) → held id live ≡ Some (Some handle)
+    → (position : ℕ) × (clone : H) × (get_elem? handles position ≡ Some (Some clone)) × is_clone handle clone

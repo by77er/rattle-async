@@ -2,7 +2,7 @@
 """Breaks the code in many ways, and checks that the compiler or a proof refuses each one.
 
 Run it from the repository's root:  tests/mutations.py [word]
-With a word, it runs only the mutations whose names have it. It changes only a copy of the sources.
+With a word, it runs only the mutations whose names or files have it. It changes only a copy of the sources.
 
 One kind of mistake passes, so it isn't here: code that never goes on, such as `loop { thread::park() }` in a worker. The
 theorems assume that a worker that can do something does it in the end.
@@ -18,11 +18,63 @@ import tempfile
 
 STATE, SHELF, TASKS = "core/src/state.rt", "core/src/shelf.rt", "core/src/tasks.rt"
 SIDE, TIMERS, SOURCES = "core/src/direction.rt", "core/src/timers.rt", "core/src/sources.rt"
-SEAT = "core/src/seat.rt"
+SEAT, CREW = "core/src/seat.rt", "core/src/crew.rt"
+BUDGET, SENTRY = "core/src/budget.rt", "core/src/sentry.rt"
+PERMITS, FLAG, TICKS, GROUP, CAST, AHEAD, REPLY = (
+    f"core/src/{name}.rt" for name in ("permits", "flag", "ticks", "group", "cast", "ahead", "reply"))
+SELECT = "kit/src/select.rt"
+LINE, STAFF = "core/src/line.rt", "core/src/staff.rt"
 EXECUTOR, TASK, JOIN, NET, REACTOR = (f"runtime/src/{name}.rt" for name in ("executor", "task", "join", "net", "reactor"))
+TURNS, SOURCE = "runtime/src/turns.rt", "runtime/src/source.rt"
 
 # What it breaks, the file, the text to replace, and the new text.
 MUTATIONS = [
+    ("a permit that comes back is free while somebody waits", PERMITS,
+     "                let _ = self.granted.insert(id, ());\n                return Some(Owed(waker));",
+     "                self.free = self.free.saturating_add(1);\n                return Some(Owed(waker));"),
+    ("a permit is lost when nobody waits", PERMITS, "        self.free = self.free.saturating_add(1);\n        None", "        None"),
+    ("a permit passes those who wait", PERMITS,
+     "if let Some(id) = self.waiting.first_key() {", "if let Some(id) = None::<u128> {"),
+    ("a permit that was kept for somebody who left is lost", PERMITS,
+     "(self.waiting.remove(id as u128), slip)", "{ let _ = slip; (self.waiting.remove(id as u128), None) }"),
+    ("a permit out of nothing", PERMITS, "        self.free -= 1;\n", ""),
+    ("a waiter isn't stored", PERMITS, "None => Asked::Queued(self.waiting.insert(id as u128, waker)),",
+     "None => Asked::Queued(Some(waker)),"),
+    ("somebody waits for what has happened", FLAG, "        if self.is_set {\n            return Err(waker);\n        }\n", ""),
+    ("a flag forgets to tell", FLAG, "        self.is_set = true;\n        Givers(mem::replace(&mut self.waiting, Table::new()))",
+     "        self.is_set = true;\n        Givers(Table::new())"),
+    ("a tick comes twice", TICKS, "(missed as u128 + 1)", "(missed as u128)"),
+    ("late ticks all come", TICKS, "if now > last { (now - last) / period } else { 0 }", "0"),
+    ("a task's result comes out twice", GROUP, "self.done.pop_front()", "self.done.front().cloned()"),
+    ("a task that ended still counts", GROUP, "let handle = self.live.remove(id as u128);", "let handle: Option<Option<H>> = None;"),
+    ("a set doesn't tell who waits", GROUP, "            Some(waker) => Some(Owed(waker)),\n            None => None,\n        };\n        (handle, waiter)",
+     "            Some(waker) => { self.waiter = Some(waker); None }\n            None => None,\n        };\n        (handle, waiter)"),
+    ("the last result comes first", GROUP, "self.done.pop_front()", "self.done.pop_back()"),
+    ("two tasks with one number", GROUP, "self.next_id = id + 1;", "self.next_id = id;"),
+    ("a slow receiver isn't told what it missed", CAST,
+     "return Heard::Missed(self.first - number, self.first, waker);", "return Heard::Missed(0, self.first, waker);"),
+    ("a receiver gets the wrong item", CAST, "match self.items.get(place as usize) {", "match self.items.get(0) {"),
+    ("a line for all grows for ever", CAST, "if self.items.len() < self.room {", "if true {"),
+    ("an item's number is reused", CAST, "        self.first = self.first.saturating_add(1);\n", ""),
+    ("a receiver misses the end", CAST, "        if self.is_closed {\n            return Heard::Silence(waker);\n        }\n", ""),
+    ("receivers aren't told of an item", CAST,
+     "let givers = Givers(mem::replace(&mut self.waiting, Table::new()));", "let givers = Givers(Table::new());"),
+    ("the oldest item stands for the newest", CAST, "match self.items.back() {", "match self.items.front() {"),
+    ("bytes come out in another order", AHEAD, "Some(mem::replace(&mut self.bytes, rest))", "Some(rest)"),
+    ("a byte is lost after a line", AHEAD, "let rest = self.bytes.split_off(size + 1);\n                let mut line = mem::replace(&mut self.bytes, rest);",
+     "let mut rest = self.bytes.split_off(size + 1);\n                let _ = rest.pop();\n                let mut line = mem::replace(&mut self.bytes, rest);"),
+    ("a line keeps its line feed", AHEAD, "                let _ = line.pop();\n", ""),
+    ("a line may be too long", AHEAD, "        if size > most { Line::TooLong } else { Line::More }", "        Line::More"),
+    ("a line ends at the wrong byte", AHEAD, "== b'\\n'", "== b'\\r'"),
+    ("a second answer replaces the first", REPLY, "put(self, Reply::Full(first));\n                (Some(answer), None)",
+     "put(self, Reply::Full(answer));\n                (Some(first), None)"),
+    ("an answer doesn't tell who waits", REPLY, "Some(waker) => (None, Some(Owed(waker))),", "Some(_waker) => (None, None),"),
+    ("an answer is gone before it is taken", REPLY, "Reply::Empty(waiter) => {\n                put(self, Reply::Full(answer));",
+     "Reply::Empty(waiter) => {\n                let _lost = answer;"),
+    ("select loses an output", SELECT,
+     "return Poll::Ready(Either::First(output));", "let _lost = output;"),
+    ("join says that it is done when only one is", SELECT, "if !one || !other {", "if !one {"),
+    ("join forgets that one has given its output", SELECT, "        *stage = Stage::Done(Some(output));\n", "        let _lost = output;\n"),
     ("a wake during a poll is lost", STATE,
      "Phase::Running | Phase::Notified => (Phase::Notified, None),",
      "Phase::Running => (Phase::Running, None),\n            Phase::Notified => (Phase::Notified, None),"),
@@ -76,20 +128,41 @@ MUTATIONS = [
     ("a worker's thread ends while the runtime goes on", EXECUTOR,
      "                Done::Go(turn) => turn,", "                Done::Go(_turn) => return,"),
     ("a worker sleeps and leaves no bell", EXECUTOR,
-     "            thread::park();\n        }\n    }", "            thread::park();\n        }\n    }\n\n"
-     "    #[partial]\n    #[unconfined]\n    fn doze(&self, ready: Ready) -> Risen {\n        thread::park();\n"
+     "                Err(still) => asleep = still,\n            }\n            thread::park();\n        }\n    }",
+     "                Err(still) => asleep = still,\n            }\n            thread::park();\n        }\n    }\n\n"
+     "    #[partial]\n    #[unconfined]\n    fn nod(&self, ready: Ready) -> Risen {\n        thread::park();\n"
      "        Risen { seat: ready.seat }\n    }"),
     ("a worker sleeps and doesn't ask for the seat", EXECUTOR,
      "self.sleep(me, self.reactor.ask(tired))", "self.sleep(me, tired)"),
     ("a worker keeps the seat while it works", REACTOR,
-     "            Err(risen) => self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.leave(risen) }),",
-     "            Err(_risen) => self.desk.with(move |_desk| total_if { ⊤ } panics_only_if { ⊥ } { Turn::fresh() }),"),
+     "        let (turn, bell) = self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.leave(risen) });",
+     "        let _risen = risen;\n"
+     "        let (turn, bell) = self.desk.with(move |_desk| total_if { ⊤ } panics_only_if { ⊥ } { (Turn::fresh(), None) });"),
     ("a worker loses the seat", SEAT, "            self.has_seat = true;\n", ""),
     ("two workers get the seat", SEAT, "            self.has_seat = false;\n", ""),
     ("a worker that asks for the seat doesn't get it", SEAT,
      "Ready { seat: self.take() }", "let _ = self;\n        Ready { seat: None }"),
     ("a worker looks for events without the seat", EXECUTOR,
-     "            thread::park();\n        }", "            let _events = self.reactor.wait_for_events(asleep.seat(), true);\n        }"),
+     "                Err(still) => asleep = still,\n            }\n            thread::park();\n        }",
+     "                Err(still) => asleep = still,\n            }\n            let _events = self.reactor.wait_for_events(asleep.seat(), true);\n        }"),
+    ("a worker gives the seat back and hasn't looked for events", EXECUTOR,
+     "        let looked = self.reactor.handle(events);\n        self.reactor.leave(risen, looked)",
+     "        let _events = events;\n        self.reactor.leave(risen)"),
+    ("a worker forgets the events that it got", EXECUTOR,
+     "                let looked = self.reactor.handle(events);\n                return self.reactor.leave(risen, looked);",
+     "                return self.go_back(risen);"),
+    ("the sentry rests while the seat lies there", SEAT, "if !self.has_seat && may_rest {", "if may_rest {"),
+    ("the seat comes back and the sentry rests on", SEAT, "let bell = self.rouse();", "let bell = None;"),
+    ("the sentry sees the seat lie there and does nothing", SEAT, "if self.has_seat && self.is_stale {", "if false {"),
+    ("the sentry calls a worker although somebody was there", SEAT,
+     "        self.is_stale = false;\n        if self.has_seat {", "        if self.has_seat {"),
+    ("the sentry calls the same worker for ever", SENTRY,
+     "if worker + 1 < of { worker + 1 } else { 0 }", "{ let _of = of; worker }"),
+    ("the sentry takes a bell and doesn't ring it", EXECUTOR,
+     "                Called::Hit(post, bell) => {\n                    self.ring(Some(bell));", "                Called::Hit(post, _bell) => {"),
+    ("the sentry ends while the runtime goes on", EXECUTOR,
+     "                Check::Doze(same) => {\n                    self.doze();\n                    same\n                }",
+     "                Check::Doze(_same) => return,"),
     ("a busy worker never looks for events", SHELF, "if count < POLLS {", "if true {"),
     ("a busy worker forgets how often it polled", SHELF, "Turn { polls: Polls { count } }", "Turn { polls: Polls { count: 0 } }"),
     ("a thief forgets how often it polled", SHELF, "(Held(first, polls), bell, Spare", "(Held(first, Polls { count: 0 }), bell, Spare"),
@@ -129,6 +202,18 @@ MUTATIONS = [
     ("a runtime has no worker", EXECUTOR,
      "        workers.push(worker);\n        turns.push(turn);\n        while",
      "        let _worker = worker;\n        turns.push(turn);\n        while"),
+    ("a runtime has fewer workers than asked for", EXECUTOR,
+     "while workers.len() < count {", "while workers.len() < count && workers.len() < 64 {"),
+    ("not every worker has a bit", EXECUTOR,
+     "while sleepers.len() < crew::words(workers.len()) {", "while sleepers.len() < 1 {"),
+    ("a worker's bit is another's", CREW, "1 << (worker % WIDTH)", "1 << (worker / WIDTH % WIDTH)"),
+    ("the worker that is picked isn't the one with the bit", CREW,
+     "Some(word * WIDTH + place as usize)", "Some(place as usize)"),
+    ("a worker that sleeps isn't found", CREW, "if bits == 0 {", "if bits == 0 || word > 0 {"),
+    ("a poll is never refused an operation", BUDGET, "(Budget::full(), false)", "(Budget::full(), true)"),
+    ("an operation takes nothing from the budget", BUDGET, "left: self.left - 1", "left: self.left"),
+    ("an operation is refused too early", BUDGET, "if self.left == 0 {", "if self.left <= 1 {"),
+    ("a refused operation doesn't wake its task", TURNS, "            refused.wake(context.waker());\n", ""),
     ("an event is lost between a try and a wait", SIDE, "if self.is_ready {", "if false {"),
     ("an event isn't recorded", SIDE, "self.is_ready = true;", ""),
     ("a timer that is due is left out", TIMERS, "key_of(now, u64::MAX)", "key_of(now, 0)"),
@@ -165,7 +250,18 @@ MUTATIONS = [
      "let slot = Slot { of: Seen::of(future), content: Content::Empty(None) };",
      "let slot = Slot { of: Seen::of(future), content: Content::Empty(None) };\n"
      "    let _ = future;\n    let slot = Slot { of: slot.of, content: made_up() };"),
-    ("a write runs past the end", NET, "written += count;", "written += count + 1;"),
+    ("a write runs past the end", SOURCE, "written += count;", "written += count + 1;"),
+    ("an item is taken and those who wait for room aren't called", LINE,
+     "Taken::Item(item, waker, Givers(mem::replace(&mut self.givers, Table::new())))", "Taken::Item(item, waker, Givers(Table::new()))"),
+    ("an item passes the others", LINE, "        let taker = mem::replace(&mut self.taker, None);\n        self.items.push_back(item);",
+     "        let taker = mem::replace(&mut self.taker, None);\n        self.items.push_front(item);"),
+    ("the line takes an item too many", LINE, "self.items.len() >= self.room {\n            return Given", "self.items.len() > self.room {\n            return Given"),
+    ("who takes sleeps on after the end", LINE, "                if self.is_closed {\n                    return Taken::Ended(waker);\n                }\n", ""),
+    ("an item comes and who takes isn't called", LINE, "Given::There(waker, taker)", "let _taker = taker;\n        Given::There(waker, None)"),
+    ("blocking work waits while a thread sleeps", STAFF, "if self.idle > 0 && self.called < usize::MAX {", "if false {"),
+    ("one thread too many for blocking work", STAFF, "if self.threads < self.most {", "if self.threads <= self.most {"),
+    ("a free thread takes another's call", STAFF, "        let Free(()) = free;\n",
+     "        let Free(()) = free;\n        self.called = self.called.saturating_sub(1);\n"),
 ]
 
 MADE_UP = "\nfn made_up<T>() -> Content<T> {\n    loop {}\n}\n"
@@ -173,7 +269,7 @@ MADE_UP = "\nfn made_up<T>() -> Content<T> {\n    loop {}\n}\n"
 # How many threads each check has.
 THREADS = os.environ.get("THREADS", "6")
 
-CRATES = {"core": "async_core", "runtime": "rattle_async"}
+CRATES = {"core": "async_core", "runtime": "rattle_async", "kit": "async_kit"}
 
 
 def refusal(root, work, states, mutation):
@@ -212,7 +308,7 @@ def refusal(root, work, states, mutation):
 def main():
     root = pathlib.Path(__file__).resolve().parent.parent
     word = sys.argv[1] if len(sys.argv) > 1 else ""
-    chosen = [mutation for mutation in MUTATIONS if word in mutation[0]]
+    chosen = [mutation for mutation in MUTATIONS if word in mutation[0] or word in mutation[1]]
     missed = 0
     with (tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as states,
           concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", "4"))) as pool):

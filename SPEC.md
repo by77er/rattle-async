@@ -56,16 +56,21 @@ For sockets the same is `NoEventIsLost`, and the contracts of [Direction](core/s
 - `OneSeat`: while the seat is on the desk, no worker has it, and no two workers ever have it at once.
 - `SomeRunExists`: there is a history that meets every assumption, so the theorems aren't about nothing.
 - `EventsAreCollected`: from any time on, some worker has the seat again. That needs each worker that is awake to go to the desk in the end, so it needs what promise 6 needs of threads and polls. It is about a runtime that goes on, and says nothing about one that is over.
-- That a worker which has the seat calls `epoll_wait`, wakes whom that names, and then the timers that are due, is in the code of `executor.rt` and `reactor.rt`, and no theorem says it. Both ask for the seat, so a worker without it can't.
+- A worker which has the seat has to look before it gives it back: `leave` in [reactor.rt](runtime/src/reactor.rt) asks for a `Looked`. Only `handle` makes one, and it takes the `Events` that only `wait_for_events` gives, for which the worker has to have the seat. Neither has a `Drop`. That `wait_for_events` calls `epoll_wait`, and that `handle` wakes whom that names and then the timers that are due, is in the code of these two functions, and no theorem says it.
 - The worker with the seat leaves a bell that writes a byte to the socket it waits for, and any other one a bell for `park`: `rest` has this in its contract.
 
-An event can still wait for a long poll. The worker that had the seat may run one, while the others sleep.
+*A long poll doesn't hold up the events.* The worker that had the seat may run a task that computes for long, while the others sleep. So there is one more thread, the **sentry**, if there are two workers or more. It runs no task, so none can hold it up. While some worker is awake it looks at the desk every 10 ms. If the seat has lain there since its last look, it wakes a worker that sleeps, which comes for the seat. While all the workers sleep, it does too, and whoever gives the seat back wakes it.
+
+- `EventsAreCollectedAnyway` in [Sentry.antt](core/specs/Sentry.antt): from any time on, some worker has the seat again, if there is one worker that isn't held up, whatever the tasks on the others do. `SomeHeldUpRunExists` is a history in which one worker never comes back.
+- That needs the sentry never to rest while the seat lies there, which is the invariant `guarded` of [Desk](core/src/seat.rt), and to try each worker in turn, which is in the contract of `Round::call` in [sentry.rt](core/src/sentry.rt).
+- If every worker is held up, events wait, as nobody is left to run what they wake.
+- At each look, the sentry also calls a thief if a job waits in some queue, since nobody was called for a job that was alone behind a long poll. No theorem says that this helps, and `tests/fairness` tests it.
 
 **6. Every ready task gets its turn.** There are two parts.
 
 *No worker sleeps on a job.* `none_waits` is an invariant of `Shelf`: if the worker's bell is there, the queue is empty and the runtime isn't over. A push takes the bell out in the same step that puts the job in. The bell is then an `Owed`, which has no `Drop`, so the compiler refuses code that doesn't ring it.
 
-*Every job in a queue is run in the end, whatever the thieves do and whoever sleeps*: `EveryReadyTaskRuns` in [Workers.antt](core/specs/Workers.antt). It is about every endless history of all queues and workers. A step is one call of a method of `Shelf`, and what it does to the queue is that method's own contract, by the same definitions in [Shelves.antt](core/specs/Shelves.antt). What a worker may do next is a value that the method before gave it: `Turn`, `Held`, `Busy`, `Search`, `Stolen`, `Tired`, `Ready`, `Asleep` or `Risen`. None has a `Drop`, and no other file can make one, so the compiler refuses a worker that leaves the loop that the theorem is about.
+*Every job in a queue is run in the end, whatever the thieves do and whoever sleeps*: `EveryReadyTaskRuns` in [Workers.antt](core/specs/Workers.antt). It is about every endless history of all queues and workers. A step is one call of a method of `Shelf`, and what it does to the queue is that method's own contract, by the same definitions in [Shelves.antt](core/specs/Shelves.antt). What a worker may do next is a value that the method before gave it: `Turn`, `Held`, `Busy`, `Search`, `Stolen`, `Tired`, `Ready`, `Asleep` or `Risen`. None has a `Drop`, and no other file can make one, so the compiler refuses a worker that leaves the loop that the theorem is about. There is such a history, `SomeRunExists`, with a job, and a queue that is closed: so the theorems aren't about nothing.
 
 The history has to be a fair one: a worker that can do something does it in the end. One that sleeps can as soon as its bell is gone. That is so if
 
@@ -77,15 +82,42 @@ The theorem also takes it that nobody pushes to a queue after all is over. Promi
 
 It doesn't say who steals from whom, when, or how much, so no choice of those can starve a task. It needs stolen jobs to go in front of what came to the thief's queue meanwhile. If they went behind, a job could be stolen for ever and never run.
 
+*No poll goes on for ever only because its sockets are always ready.* Each operation on a socket, a timer or a signal asks for a part of the poll's budget first. After 128 of them, one is refused: the task is woken and says that it is pending, so it goes behind the others. `PollsAreBounded` and `NoneIsRefusedEarly` in [Budgets.antt](core/specs/Budgets.antt) hold of every history of [budget.rt](core/src/budget.rt)'s contract. Nothing has been read or written when an operation is refused, so a cancel there loses nothing. A future that isn't the runtime's own, or that computes, isn't counted, and can await `yield_now`. A `timeout` counts its future's operations and not its own timer, so it still ends one that is always ready.
+
 **7. No panic, no deadlock, and an end.**
 
 - The runtime's own steps never panic: `core` as a whole, and queueing, stealing, waking, canceling and closing in `executor.rt` and `task.rt`. Rattle's panics end the process, so a panic in *your* future ends the process too.
-- Every lock is a `Lock` from [lock.rt](runtime/src/lock.rt). It takes only work that is proved to end and never to panic, whatever call it is part of. Taking a lock, waking a task and dropping a future have no such proof, so none of them can happen while a thread holds a lock. So a thread never holds two locks, and no holder waits for anything.
+- Every lock is a `Lock` from [lock.rt](core/src/lock.rt). It takes only work that is proved to end and never to panic, whatever call it is part of. Taking a lock, waking a task and dropping a future have no such proof, so none of them can happen while a thread holds a lock. So a thread never holds two locks, and no holder waits for anything.
 - Each worker has a list of the tasks that were started there. Once a list is closing it takes no new task, and only shrinks: `CloseIsFinal` in [TasksHistory.antt](core/specs/TasksHistory.antt). `close` cancels all that are in it. Each of them is taken once more at most, and then leaves the list.
 - A task leaves its list only for a `Finished`, which only the end of a task gives. Then the token that is needed to queue it is gone. Each list gives an `Emptied` exactly once, when it is closed and empty, and as many of those as there are lists make one `Over`: [tasks.rt](core/src/tasks.rt). Only with that can a worker be told to stop. None of the three has a `Drop`, so none can be forgotten.
 - So when all is over, no job is left, and none can come. That is an argument over all of these types, and not one theorem.
 - `EveryWorkerStops` in [Workers.antt](core/specs/Workers.antt): once a worker's queue is closed and stays empty, the worker stops, whatever it is doing, and even if it sleeps.
 - So a shutdown ends, if the polls that run then return, and the drops of the tasks' futures do.
+
+## What each part of the kit promises
+
+Each part has its state in one type of `core`, behind one lock, and every call on it has a contract that says what it gives and what it leaves. The words here say the same as those contracts, which are in `core/specs`. The kit and `runtime` only take the lock, call one of these, and wake whom it names. They can't forget to: `Owed`, `Givers` and `Slip` have no `Drop`, so the compiler refuses code that loses one.
+
+| | What it does, exactly | Proved in |
+| --- | --- | --- |
+| `select` | While it is pending, both are. Its output is one that the future which it names gave, by that future's own rules. If both are ready, the one that is asked first in this poll wins, and they take turns in that | `Selects` in `kit/specs/Pairs.antt` |
+| `join` | It is ready once both are, and then gives both outputs, each one that its own future gave | `Joins` in the same file |
+| `Semaphore` | No permit is made or lost: one that comes back goes to who has waited longest, or is free, and then nobody waits. Nobody passes those who wait. A permit that was kept for somebody who left comes out of `forget` | `Asks`, `Returns`, `Forgets` and `NoneWaits` in `Permits.antt` |
+| `cancel::Token` | Once it is set it stays set, everybody who waited comes out in that same step, and nobody waits after it | `NoneWaits` in `Flags.antt`, and `flag.rt` |
+| `Interval` | It ticks at whole multiples of the period after its start. The next tick is the first of those that is still to come, so late ones are left out | `next_tick` in `ticks.rt` |
+| `TaskSet` | Each task comes out once, in the order in which they ended. `None` comes only when no task is left, and nobody waits while there is a result | `Nexts`, `Finishes` and `Waits` in `Groups.antt` |
+| `spawn_any` | The handle gives the first thing that the task put in, once | `Fills` and `Takes` in `Replies.antt` |
+| `broadcast`, `watch` | A receiver that asks for item n gets item n, or the exact number of those that it has missed, or waits because n hasn't been sent, or hears that there will be none. The line holds no more than its room | `Hears` in `Casts.antt`, and `cast.rt` |
+| `Reader` | Each byte comes out once and in order. `exact` gives that many bytes. A line ends at the first line feed, and has no more bytes than was asked for | `IsLine` in `Aheads.antt`, `ahead.rt`, and the contract of `exact` |
+| `channel`, `Threads` | As in the table of [README.md](README.md#what-is-proved) | `Lines.antt`, `Staffs.antt` |
+
+What no theorem says of them:
+
+- **That a task which waits is woken in the end.** Each contract names who has to be woken, and the compiler checks that somebody does it. That the task then runs is promise 6.
+- **That what is dropped gives back what it had**: a permit, a place in the line, a child token. A type with a `Drop` can't hold a value without one, so `Permit` holds a `Kept` that anybody could drop. This is plain from those few `Drop`s, and tested by thousands of waits that are canceled at any moment.
+- **That a thing in `Threads::wrap` is worked on by one job at a time.** There is no contract for it, and none is needed: there is one value, the job has it while it works, and the borrow checker lets nobody else touch it. The next call waits until it is back. A call that is dropped before its work began doesn't begin it.
+- **That the task's output is what `TaskSet` and `spawn_any` put in.** It is plain from one line of each. Only a `JoinHandle` proves it, since its type knows the future. A `dyn` in a field can't carry such a contract today, so there is no way to turn a `JoinHandle` into a handle without the future's type.
+- **What the resolver answers** to `Threads::look_up`. It is the library's.
 
 ## What this rests on
 
@@ -105,6 +137,8 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 | E8 | A wait ends when its time is up, and not before |
 | E9 | An event ends a wait that has already begun |
 | E10 | Events that don't fit in the buffer are reported by the next waits |
+| E11 | A new connection is news to its listener, whether or not older ones wait. To the socket that connects, so is success and refusal: it can write then |
+| E12 | A signal is news to a descriptor for signals. [tests/signals](tests/signals/run.sh) tests this one, through the runtime |
 
 **B. Linux's threads.** Its scheduler is fair in the sense of promise 6. `Thread::unpark` ends the thread's `park`, or its next one, and `Condvar` wakes whoever listened before the notice. Both are the library's, which proves that they are safe, and only tests that they wake.
 
@@ -116,8 +150,10 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 - that a history of calls under one lock is a sequence is what a lock means, and the logic has no statement of it here;
 - that each poll of a task returns, which the fairness of every history needs: a worker that polls for ever never comes to the desk;
 - that a seat goes back to the desk that gave it. Each runtime has one desk, but nothing in the types ties a seat to its desk;
-- that the worker with the seat calls `epoll_wait` and wakes whom it names, which is in the code and not in a theorem;
+- that `wait_for_events` calls `epoll_wait` and `handle` wakes whom it names, which is in their code and not in a theorem;
+- that the sentry asks the queue of the worker that `Round::next` names;
 - that shutdown, which rings the bell of the worker with the seat, ends: the theorems about the seat are about a runtime that goes on;
+- that a thread local keeps what its thread wrote last, which the budget needs, and that each operation asks for its part;
 - that the running threads are a history as `IsRun` in `Workers.antt` wants it: the steps are the real contracts, but that there is such a history, and that it is fair, is about threads and not about one call.
 
 **E. Memory and threads.** Running out of memory, or failing to start a thread in `Runtime::new`, ends the process.
@@ -127,4 +163,5 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 - After 2^64 - 1 tasks that were started by one worker, that worker refuses more, and `spawn` gives a handle that says `Canceled`.
 - After 2^64 - 1 timers, two timers with the same time may share an entry, and then one of them may not wake.
 - A `JoinHandle::wait` blocks its thread. Called from a task, it can deadlock the runtime, like any other call that blocks.
+- A `Runtime` that one of its own tasks drops cancels every task and doesn't wait for its threads, since one of them is its own.
 - Two tasks can deadlock each other if each awaits the other. The runtime doesn't look for that.

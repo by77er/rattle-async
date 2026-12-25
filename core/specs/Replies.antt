@@ -1,0 +1,18 @@
+-- What the calls of a `Reply` do.
+from Rattle.async_core.specs.Lines use called
+from Rattle.async_core.types use
+    Empty, Full, Gone, Later, One, Taken, reply-Reply as Reply, reply-Took as Took, shelf-Owed as Owed
+from RattleGenerated.Prelude use None, Option, Some, ◌≡◌
+
+mod _ {T W : Type 0} where
+  -- Who waited has to be called. Only the first answer goes in.
+  abbrev pub Fills : T → Option T → Option (Owed W) → (old new : Reply T W) → Type 0
+  Fills answer back owed (Empty waiter) new = (new ≡ Full answer) × (back ≡ None) × (called owed ≡ waiter)
+  Fills answer back owed (Full first) new = (new ≡ Full first) × (back ≡ Some answer) × (owed ≡ None)
+  Fills answer back owed Taken new = (new ≡ Taken) × (back ≡ Some answer) × (owed ≡ None)
+
+  -- The very answer that is there, and then it is gone. Somebody waits only while there is none.
+  abbrev pub Takes : W → Took T W → (old new : Reply T W) → Type 0
+  Takes waker (One answer same) old new = (old ≡ Full answer) × (same ≡ waker) × (new ≡ Taken)
+  Takes waker (Later older) old new = (old ≡ Empty older) × (new ≡ Empty (Some waker))
+  Takes waker (Gone same) old new = (old ≡ Taken) × (same ≡ waker) × (new ≡ Taken)

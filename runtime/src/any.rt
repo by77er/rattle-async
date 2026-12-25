@@ -1,0 +1,97 @@
+//! A handle that knows only the output's type, so that tasks of different futures go in one list or in one field.
+//!
+//! It gives what the task put in, and gives it once: that is proved in `async_core::reply`. A [`crate::JoinHandle`] says
+//! more, since it knows the future: that the result is one which that future gives.
+
+use crate::executor::Shared;
+use crate::join::Canceled;
+use crate::task::Task;
+use async_core::lock::Lock;
+use async_core::reply::{Reply, Took};
+use async_core::shelf::Owed;
+use std::boxed::Box;
+use std::future::Future;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+type Place<T> = Lock<Reply<Result<T, Canceled>, Waker>>;
+
+/// Made by [`crate::Handle::spawn_any`]. If it is dropped, the task goes on.
+#[derive(Drop)]
+pub struct AnyHandle<T: Send + Drop + 'static> {
+    place: Arc<Place<T>>,
+    task: Option<Arc<Task>>,
+    shared: Arc<Shared>,
+}
+
+/// Tells the handle how the task ended. If it is dropped before it has, the task was canceled.
+struct Teller<T: Send + Drop + 'static> {
+    place: Arc<Place<T>>,
+}
+
+impl<T: Send + Drop + 'static> Teller<T> {
+    #[partial]
+    #[unconfined]
+    fn tell(&self, outcome: Result<T, Canceled>) {
+        let (_second, waiter) =
+            self.place.with(move |place| total_if { ⊤ } panics_only_if { ⊥ } { place.fill(outcome) });
+        if let Some(Owed(waker)) = waiter {
+            waker.wake();
+        }
+    }
+}
+
+impl<T: Send + Drop + 'static> Drop for Teller<T> {
+    /// Only the first answer counts, so this changes nothing after the output.
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.tell(Err(Canceled));
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn telling<T: Send + Drop + 'static, F: Future<Output = T> + Drop>(future: F, teller: Teller<T>) {
+    let output = future.await;
+    teller.tell(Ok(output));
+}
+
+impl<T: Send + Drop + 'static> AnyHandle<T> {
+    #[partial]
+    #[unconfined]
+    pub(crate) fn start<F: Future<Output = T> + Send + Drop + 'static>(shared: Arc<Shared>, future: F) -> AnyHandle<T> {
+        let place = Arc::new(Lock::new(Reply::new()));
+        let teller = Teller { place: place.clone() };
+        let task = shared.spawn(Box::pin(telling(future, teller)));
+        AnyHandle { place, task, shared }
+    }
+
+    /// As [`crate::JoinHandle::cancel`].
+    #[partial]
+    #[unconfined]
+    pub fn cancel(&self) {
+        if let Some(task) = &self.task {
+            self.shared.cancel(task);
+        }
+    }
+}
+
+impl<T: Send + Drop + 'static> Future for AnyHandle<T> {
+    type Output = Result<T, Canceled>;
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Result<T, Canceled>> {
+        let waker = context.waker().clone();
+        match self.place.with(move |place| total_if { ⊤ } panics_only_if { ⊥ } { place.take(waker) }) {
+            Took::One(outcome, _waker) => Poll::Ready(outcome),
+            Took::Later(_older) => Poll::Pending,
+            Took::Gone(_waker) => panic!("a task's result was taken twice"),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}

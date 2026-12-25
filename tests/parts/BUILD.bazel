@@ -1,0 +1,23 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# The kit, with and without our runtime, and descriptors that the runtime has no type for.
+rattle_binary(
+    name = "parts",
+    o3 = True,
+    proved = False,
+    deps = [
+        "//kit:async_kit",
+        "//runtime:rattle_async",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "parts_test",
+    timeout = "short",
+    srcs = ["//tests:run.sh"],
+    args = ["$(rootpath :parts)"],
+    data = [":parts"],
+    tags = ["requires-network"],
+)

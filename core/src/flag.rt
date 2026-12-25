@@ -1,0 +1,79 @@
+//! Something that happens once, such as a request to stop, and who waits for it.
+//!
+//! `none_waits` says that nobody waits after it has happened. `set` gives everybody's waker back in the same step, as
+//! `Givers`, which has no `Drop`.
+
+ghost { from Rattle.async_core.specs.Flags use NoneWaits };
+ghost { from Rattle.async_core.specs.Tables use HasNone, Puts, held };
+
+use crate::line::Givers;
+use crate::table::Table;
+use std::cell::HasKey;
+use std::mem;
+
+#[derive(Drop)]
+pub struct Flag<W> {
+    is_set: bool,
+    waiting: Table<W>,
+    next_id: u64,
+    ghost none_waits: { NoneWaits is_set waiting },
+}
+
+impl<W> HasKey for Flag<W> {
+    ghost Key = { ⊤ };
+    ghost key = { λ _. tt };
+}
+
+impl<W> Flag<W> {
+    pub fn new() -> Flag<W>
+        ensures { (result.is_set ≡ false) × HasNone result.waiting }
+    {
+        Flag { is_set: false, waiting: Table::new(), next_id: 0 }
+    }
+
+    pub fn is_set(&self) -> bool
+        ensures { result ≡ self.now.is_set }
+    {
+        self.is_set
+    }
+
+    /// A number for somebody who is going to wait.
+    pub fn take_id(&mut self) -> u64
+        ensures { (result ≡ self.old.next_id) × (self.new.is_set ≡ self.old.is_set) × (self.new.waiting ≡ self.old.waiting) }
+        ensures next { self.old.next_id < 2 ^ 64 - 1 → self.new.next_id ≡ self.old.next_id + 1 }
+    {
+        let id = self.next_id;
+        self.next_id = id.saturating_add(1);
+        id
+    }
+
+    /// Stores the waker, and gives an older one back. If it has happened already, this waker comes back as an error.
+    pub fn wait(&mut self, id: u64, waker: W) -> Result<Option<W>, W>
+        ensures {
+            elim result [
+                | Ok older ↦ (self.old.is_set ≡ false) × (self.new.is_set ≡ false) × (older ≡ held id self.old.waiting)
+                    × Puts id (Some waker) self.old.waiting self.new.waiting
+                | Err same ↦ (same ≡ waker) × (self.old.is_set ≡ true) × (self.new ≡ self.old)
+            ]
+        }
+    {
+        if self.is_set {
+            return Err(waker);
+        }
+        Ok(self.waiting.insert(id as u128, waker))
+    }
+
+    /// It happens. All who waited have to be told.
+    pub fn set(&mut self) -> Givers<W>
+        ensures { (result.field-0 ≡ self.old.waiting) × (self.new.is_set ≡ true) × HasNone self.new.waiting }
+    {
+        self.is_set = true;
+        Givers(mem::replace(&mut self.waiting, Table::new()))
+    }
+
+    pub fn forget(&mut self, id: u64) -> Option<W>
+        ensures { (result ≡ held id self.old.waiting) × (self.new.is_set ≡ self.old.is_set) × Puts id None self.old.waiting self.new.waiting }
+    {
+        self.waiting.remove(id as u128)
+    }
+}

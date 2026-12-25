@@ -1,0 +1,394 @@
+//! Anything with a descriptor that can wait: a UDP or Unix socket, a timer of Linux, a process, a device.
+//!
+//! So the runtime needs no copy of the library's types. The library's own type does the work, and `Source` waits when it
+//! says that it would have to:
+//!
+//! ```rust
+//! let mut socket = handle.watch(UdpSocket::bind(address)?)?;
+//! let (count, from) = socket.read_with(|socket| socket.recv_from(&mut buffer)).await?;
+//! ```
+
+use crate::executor::Shared;
+use crate::net::{Watched, would_block};
+use crate::reactor::answer;
+use crate::turns::{Begin, may_begin};
+use async_core::sources::Side;
+use async_core::streams::{Input, Output};
+use std::future::Future;
+use std::io::{self, Read, Write};
+use std::marker::Unconditional;
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+/// `FIONBIO`, which makes a call that would wait fail instead.
+const FIONBIO: u32 = 0x5421;
+
+/// A descriptor that tasks wait for. Made by [`crate::Handle::watch`].
+#[derive(Drop)]
+pub struct Source<S: AsRawFd + Drop>(pub(crate) Watched<S>);
+
+#[partial]
+#[unconfined]
+fn poll_with<S: AsRawFd + Drop, R: Drop, F: FnMut(&S) -> io::Result<R> + Unconditional>(
+    watched: &Watched<S>, side: Side, call: &mut F, context: &mut Context<'_>,
+) -> Poll<io::Result<R>> {
+    loop {
+        if may_begin(context).is_pending() {
+            return Poll::Pending;
+        }
+        watched.clear(side);
+        let result = call(&watched.socket);
+        if !would_block(&result) {
+            return Poll::Ready(result);
+        }
+        if !watched.wait(side, context.waker().clone()) {
+            return Poll::Pending;
+        }
+    }
+}
+
+/// Waits for one side, and calls when it may be ready.
+struct Calling<'a, S: AsRawFd + Drop, F: Drop> {
+    watched: &'a Watched<S>,
+    side: Side,
+    call: F,
+}
+
+impl<S: AsRawFd + Drop, R: Drop, F: FnMut(&S) -> io::Result<R> + Unconditional + Drop> Future for Calling<'_, S, F> {
+    type Output = io::Result<R>;
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<io::Result<R>> {
+        poll_with(self.watched, self.side, &mut self.call, context)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+/// The reactor forgets the waker.
+impl<S: AsRawFd + Drop, F: Drop> Drop for Calling<'_, S, F> {
+    #[partial]
+    fn drop(&mut self) {
+        self.watched.forget(self.side);
+    }
+}
+
+impl<S: AsRawFd + Drop> Source<S> {
+    #[partial]
+    #[unconfined]
+    pub(crate) fn new(shared: Arc<Shared>, it: S) -> io::Result<Source<S>> {
+        let on: [u8; 4] = [1, 0, 0, 0];
+        let descriptor = it.as_raw_fd().cast_unsigned();
+        if descriptor > 0x7fff_ffff {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        answer(linux::ioctl_fionbio(descriptor, FIONBIO, Some(&on)))?;
+        Ok(Source(Watched::new(shared, it)?))
+    }
+
+    /// For calls that never wait, such as asking for an address.
+    pub fn get(&self) -> &S {
+        &self.0.socket
+    }
+
+    /// Calls this until it doesn't say `WouldBlock`, each time that there may be something to read. It takes nothing if
+    /// the future is dropped before it is ready, as long as the call takes nothing when it says `WouldBlock`.
+    #[partial]
+    #[unconfined]
+    pub async fn read_with<R: Drop, F: FnMut(&S) -> io::Result<R> + Unconditional + Drop>(&mut self, call: F) -> io::Result<R> {
+        Calling { watched: &self.0, side: Side::Read, call }.await
+    }
+
+    /// The same for calls that need room to write.
+    #[partial]
+    #[unconfined]
+    pub async fn write_with<R: Drop, F: FnMut(&S) -> io::Result<R> + Unconditional + Drop>(&mut self, call: F) -> io::Result<R> {
+        Calling { watched: &self.0, side: Side::Write, call }.await
+    }
+
+    /// Two halves for two tasks.
+    pub fn split(self) -> (ReadHalf<S>, WriteHalf<S>) {
+        let Source(watched) = self;
+        let both = Arc::new(watched);
+        (ReadHalf(both.clone()), WriteHalf(both))
+    }
+}
+
+/// Any type may have its own `Read` and `Write`, and nothing makes those tell the truth. So a count that can't be is an
+/// error here, and what this library promises of counts holds for each type.
+fn within(answer: io::Result<usize>, most: usize) -> io::Result<usize>
+    ensures { (count : ℕ) → result ≡ Ok count → count ≤ most }
+{
+    match answer {
+        Ok(count) if count > most => Err(io::Error::from(io::ErrorKind::InvalidData)),
+        other => other,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn poll_read<S: AsRawFd + Drop>(watched: &Watched<S>, context: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>>
+where
+    for<'a> &'a S: Read,
+    ensures { (count : ℕ) → result ≡ Ready (Ok count) → count ≤ length buffer.new }
+{
+    loop {
+        if may_begin(context).is_pending() {
+            return Poll::Pending;
+        }
+        watched.clear(Side::Read);
+        let result = (&watched.socket).read(buffer);
+        if !would_block(&result) {
+            return Poll::Ready(within(result, buffer.len()));
+        }
+        if !watched.wait(Side::Read, context.waker().clone()) {
+            return Poll::Pending;
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn poll_write<S: AsRawFd + Drop>(watched: &Watched<S>, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>>
+where
+    for<'a> &'a S: Write,
+    ensures { (count : ℕ) → result ≡ Ready (Ok count) → count ≤ length bytes.now }
+{
+    loop {
+        if may_begin(context).is_pending() {
+            return Poll::Pending;
+        }
+        watched.clear(Side::Write);
+        let result = (&watched.socket).write(bytes);
+        if !would_block(&result) {
+            return Poll::Ready(within(result, bytes.len()));
+        }
+        if !watched.wait(Side::Write, context.waker().clone()) {
+            return Poll::Pending;
+        }
+    }
+}
+
+/// Reads at least one byte, unless the peer has closed its side or the buffer is empty.
+#[partial]
+#[unconfined]
+async fn read<S: AsRawFd + Drop>(watched: &Watched<S>, buffer: &mut [u8]) -> io::Result<usize>
+where
+    for<'a> &'a S: Read,
+    ensures { (count : ℕ) → result ≡ Ok count → count ≤ length buffer.new }
+{
+    loop {
+        Begin.await;
+        watched.clear(Side::Read);
+        let result = (&watched.socket).read(buffer);
+        if !would_block(&result) {
+            return within(result, buffer.len());
+        }
+        watched.ready(Side::Read).await;
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn write<S: AsRawFd + Drop>(watched: &Watched<S>, bytes: &[u8]) -> io::Result<usize>
+where
+    for<'a> &'a S: Write,
+    ensures { (count : ℕ) → result ≡ Ok count → count ≤ length bytes.now }
+{
+    loop {
+        Begin.await;
+        watched.clear(Side::Write);
+        let result = (&watched.socket).write(bytes);
+        if !would_block(&result) {
+            return within(result, bytes.len());
+        }
+        watched.ready(Side::Write).await;
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn write_all<S: AsRawFd + Drop>(watched: &Watched<S>, bytes: &[u8]) -> io::Result<()>
+where
+    for<'a> &'a S: Write,
+{
+    let mut written = 0;
+    while written < bytes.len() {
+        let count = write(watched, &bytes[written..]).await?;
+        if count == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        written += count;
+    }
+    Ok(())
+}
+
+/// Bytes in, from anything that std reads through a shared reference: a TCP or Unix socket, or a pipe.
+impl<S: AsRawFd + Drop> Source<S>
+where
+    for<'a> &'a S: Read,
+{
+    /// The same as [`Source::read`], for code that polls by hand.
+    #[partial]
+    #[unconfined]
+    pub fn poll_read(&mut self, context: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>>
+        ensures { (count : ℕ) → result ≡ Ready (Ok count) → count ≤ length buffer.new }
+    {
+        poll_read(&self.0, context, buffer)
+    }
+
+    /// Reads at least one byte, unless the peer has closed its side or the buffer is empty.
+    #[partial]
+    #[unconfined]
+    pub async fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize>
+        ensures { (count : ℕ) → result ≡ Ok count → count ≤ length buffer.new }
+    {
+        read(&self.0, buffer).await
+    }
+}
+
+/// Bytes out, the same way.
+impl<S: AsRawFd + Drop> Source<S>
+where
+    for<'a> &'a S: Write,
+{
+    /// The same as [`Source::write`], for code that polls by hand.
+    #[partial]
+    #[unconfined]
+    pub fn poll_write(&mut self, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>>
+        ensures { (count : ℕ) → result ≡ Ready (Ok count) → count ≤ length bytes.now }
+    {
+        poll_write(&self.0, context, bytes)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub async fn write(&mut self, bytes: &[u8]) -> io::Result<usize>
+        ensures { (count : ℕ) → result ≡ Ok count → count ≤ length bytes.now }
+    {
+        write(&self.0, bytes).await
+    }
+
+    #[partial]
+    #[unconfined]
+    pub async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        write_all(&self.0, bytes).await
+    }
+}
+
+/// The descriptor closes once both halves are gone.
+#[derive(Drop)]
+pub struct ReadHalf<S: AsRawFd + Drop>(Arc<Watched<S>>);
+
+#[derive(Drop)]
+pub struct WriteHalf<S: AsRawFd + Drop>(Arc<Watched<S>>);
+
+impl<S: AsRawFd + Drop> ReadHalf<S> {
+    pub fn get(&self) -> &S {
+        &self.0.socket
+    }
+
+    /// As [`Source::read_with`].
+    #[partial]
+    #[unconfined]
+    pub async fn read_with<R: Drop, F: FnMut(&S) -> io::Result<R> + Unconditional + Drop>(&mut self, call: F) -> io::Result<R> {
+        Calling { watched: &self.0, side: Side::Read, call }.await
+    }
+}
+
+impl<S: AsRawFd + Drop> WriteHalf<S> {
+    pub fn get(&self) -> &S {
+        &self.0.socket
+    }
+
+    /// As [`Source::write_with`].
+    #[partial]
+    #[unconfined]
+    pub async fn write_with<R: Drop, F: FnMut(&S) -> io::Result<R> + Unconditional + Drop>(&mut self, call: F) -> io::Result<R> {
+        Calling { watched: &self.0, side: Side::Write, call }.await
+    }
+}
+
+impl<S: AsRawFd + Drop> ReadHalf<S>
+where
+    for<'a> &'a S: Read,
+{
+    /// As [`Source::read`].
+    #[partial]
+    #[unconfined]
+    pub async fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize>
+        ensures { (count : ℕ) → result ≡ Ok count → count ≤ length buffer.new }
+    {
+        read(&self.0, buffer).await
+    }
+}
+
+impl<S: AsRawFd + Drop> WriteHalf<S>
+where
+    for<'a> &'a S: Write,
+{
+    #[partial]
+    #[unconfined]
+    pub async fn write(&mut self, bytes: &[u8]) -> io::Result<usize>
+        ensures { (count : ℕ) → result ≡ Ok count → count ≤ length bytes.now }
+    {
+        write(&self.0, bytes).await
+    }
+
+    #[partial]
+    #[unconfined]
+    pub async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        write_all(&self.0, bytes).await
+    }
+}
+
+// Any runtime's sockets can be these, so that the kit reads and writes them all.
+
+impl<S: AsRawFd + Drop> Input for Source<S>
+where
+    for<'a> &'a S: Read,
+{
+    #[partial]
+    #[unconfined]
+    fn poll_input(&mut self, context: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
+        self.poll_read(context, buffer)
+    }
+}
+
+impl<S: AsRawFd + Drop> Output for Source<S>
+where
+    for<'a> &'a S: Write,
+{
+    #[partial]
+    #[unconfined]
+    fn poll_output(&mut self, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        self.poll_write(context, bytes)
+    }
+}
+
+impl<S: AsRawFd + Drop> Input for ReadHalf<S>
+where
+    for<'a> &'a S: Read,
+{
+    #[partial]
+    #[unconfined]
+    fn poll_input(&mut self, context: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
+        poll_read(&self.0, context, buffer)
+    }
+}
+
+impl<S: AsRawFd + Drop> Output for WriteHalf<S>
+where
+    for<'a> &'a S: Write,
+{
+    #[partial]
+    #[unconfined]
+    fn poll_output(&mut self, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        poll_write(&self.0, context, bytes)
+    }
+}

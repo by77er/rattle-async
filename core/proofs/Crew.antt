@@ -1,0 +1,60 @@
+-- The worker that `crew::pick` names has its bit in the word that was looked at.
+from RattleGenerated.Prelude use ThisTarget
+
+mod Crew ⦃this_target : ThisTarget⦄ where
+
+from Rattle.async_core.crate.needs use crew-bit_of-returns-goal, crew-pick-returns-goal
+from Rattle.core.specs.Numbers.Bits use TrailingZeros
+from native.Bits use test_bit, test_bit-bit_and, two-pow-lt-two-pow
+from RattleGenerated.Prelude use bit_and, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+lowest_is_set : (bits place : ℕ) → bits / 2 ^ place % 2 ≡ 1 → test_bit bits place ≡ true
+unfolding test_bit
+lowest_is_set bits place one = grind only one
+
+both_set : (a b place : ℕ) → test_bit (bit_and a b) place ≡ true → test_bit a place ≡ true
+both_set a b place set = grind only (test_bit-bit_and a b place, set)
+
+positive : (n : ℕ) → ¬ (n ≡ 0) → 0 < n
+positive n nonzero = omega
+
+pub crew-bit_of-returns {𝓁} : crew-bit_of-returns-goal {𝓁}
+crew-bit_of-returns known =
+    let small : known.args.worker % 64 < 64 = omega in
+    let fits : 2 ^ (known.args.worker % 64) < 2 ^ 64 = two-pow-lt-two-pow (known.args.worker % 64) 64 small in
+    grind only (fits)
+
+-- The number that is made of a word and a place in it.
+named : (bits word place : ℕ) → place < 64 → test_bit bits place ≡ true
+    → ((word * 64 + place) / 64 ≡ word) × (test_bit bits ((word * 64 + place) % 64) ≡ true)
+named bits word place small set =
+    let same : (word * 64 + place) % 64 ≡ place = omega in
+    (omega, ap (test_bit bits) same ∙ set)
+
+pub crew-pick-returns {𝓁} : crew-pick-returns-goal {𝓁}
+crew-pick-returns known =
+    let zeros = known.trailing_zeros-place.ensures.value in
+    let some : ¬ (known.args.bits ≡ 0) = known.if-bits-eq0.is in
+    elim known.if-others-ne0.branch [
+      | inl way ↦
+          let value : known.if-others-ne0.value ≡ known.if-word_of-word.others = way.value-is in
+          let one = zeros.below_one (positive _ (grind only (value, way.if-others-ne0.is))) in
+          let set = lowest_is_set _ _ one.1 in
+          elim known.if-word_of-word.branch [
+            | inl same ↦
+                let whole = value ∙ same.others-is ∙ same.others.is in
+                named known.args.bits known.args.word _ one.0
+                  (both_set known.args.bits _ _ (ap (λ n. test_bit n known.trailing_zeros-place.result) (sym whole) ∙ set))
+            | inr other ↦
+                let whole = value ∙ other.others-is in
+                named known.args.bits known.args.word _ one.0
+                  (ap (λ n. test_bit n known.trailing_zeros-place.result) (sym whole) ∙ set)
+          ]
+      | inr way ↦
+          let one = zeros.below_one (positive _ (grind only (way.value-is, some))) in
+          let set = lowest_is_set _ _ one.1 in
+          named known.args.bits known.args.word _ one.0
+            (ap (λ n. test_bit n known.trailing_zeros-place.result) (sym way.value-is) ∙ set)
+    ]

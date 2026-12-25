@@ -1,0 +1,16 @@
+//! Bytes that come and go, whatever carries them. Sockets of any runtime can be these, and so can types of yours.
+
+use std::io;
+use std::task::{Context, Poll};
+
+pub trait Input {
+    /// Reads at least one byte, unless it is at its end or the buffer is empty.
+    #[unconfined]
+    fn poll_input(&mut self, context: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>>;
+}
+
+pub trait Output {
+    /// Takes some of these bytes, and at least one unless there are none.
+    #[unconfined]
+    fn poll_output(&mut self, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>>;
+}

@@ -7,12 +7,16 @@ use crate::join::{self, Canceled, JoinHandle};
 use crate::net::{TcpListener, TcpStream};
 use crate::reactor::Reactor;
 use crate::signal::SignalStream;
-use crate::time::Sleep;
+use crate::any::AnyHandle;
+use crate::set::TaskSet;
+use crate::source::Source;
+use crate::time::{Interval, Sleep};
 use std::boxed::Box;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::signal::Signals;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -22,10 +26,13 @@ use std::vec::Vec;
 pub struct Runtime {
     handle: Handle,
     workers: Vec<thread::JoinHandle<()>>,
+    sentry: Option<thread::JoinHandle<()>>,
 }
 
 impl Runtime {
-    /// This many threads poll tasks: at least one, and at most 64. One that has nothing to do watches sockets and timers.
+    /// This many threads poll tasks, and always at least one. One that has nothing to do watches sockets and timers. With
+    /// two or more there is one other thread, which sees to it that a task that computes for long doesn't hold up the
+    /// rest. It sleeps while they all do.
     #[partial]
     #[unconfined]
     pub fn new(threads: usize) -> io::Result<Runtime> {
@@ -38,7 +45,14 @@ impl Runtime {
             workers.push(thread::spawn(move || working.work(me, turn)));
         }
         turns.destroy_empty();
-        Ok(Runtime { handle: Handle { shared }, workers })
+        let sentry = match shared.post() {
+            Some(post) => {
+                let guarded = shared.clone();
+                Some(thread::spawn(move || guarded.guard(post)))
+            }
+            None => None,
+        };
+        Ok(Runtime { handle: Handle { shared }, workers, sentry })
     }
 
     pub fn handle(&self) -> &Handle {
@@ -61,13 +75,24 @@ impl Runtime {
     #[unconfined]
     fn stop(&mut self) {
         let _tasks = self.handle.shared.close();
+        if self.handle.shared.me().is_some() {
+            // One of its own tasks drops it. This thread can't wait for its own end, so nobody waits, and each thread ends
+            // by itself: the workers once every task is done, this one too.
+            self.handle.shared.reactor.dismiss();
+            return;
+        }
         while let Some(worker) = self.workers.pop() {
             worker.join();
+        }
+        self.handle.shared.reactor.dismiss();
+        if let Some(sentry) = self.sentry.take() {
+            sentry.join();
         }
     }
 }
 
-/// Cancels every task, and waits until each future is dropped and each thread has ended.
+/// Cancels every task, and waits until each future is dropped and each thread has ended. If one of its own tasks drops
+/// it, it cancels them and doesn't wait.
 impl Drop for Runtime {
     #[partial]
     #[unconfined]
@@ -97,6 +122,29 @@ impl Handle {
         JoinHandle::new(cell, task, self.shared.clone())
     }
 
+    /// The same, for a handle whose type doesn't name the future.
+    #[partial]
+    #[unconfined]
+    pub fn spawn_any<F, T>(&self, future: F) -> AnyHandle<T>
+    where
+        F: Future<Output = T> + Send + Drop + 'static,
+        T: Send + Drop + 'static,
+    {
+        AnyHandle::start(self.shared.clone(), future)
+    }
+
+    /// A set for tasks that belong together.
+    pub fn set<T: Send + Drop + 'static>(&self) -> TaskSet<T> {
+        TaskSet::new(self.shared.clone())
+    }
+
+    /// Ticks each `period`, for the first time once that has passed.
+    #[partial]
+    #[unconfined]
+    pub fn interval(&self, period: Duration) -> Interval {
+        Interval::new(self.shared.clone(), period)
+    }
+
     /// Whether every task is done, and no socket or timer is left in the reactor.
     #[partial]
     #[never_panics]
@@ -123,11 +171,18 @@ impl Handle {
         TcpStream::connect(self.shared.clone(), address).await
     }
 
+    /// Lets a task wait for anything with a descriptor. It fails for a file on a disk, which is always ready.
+    #[partial]
+    #[unconfined]
+    pub fn watch<S: AsRawFd + Drop>(&self, it: S) -> io::Result<Source<S>> {
+        Source::new(self.shared.clone(), it)
+    }
+
     /// Lets tasks wait for signals. Subscribe before the runtime starts, with [`crate::signal::stop_requests`] or
     /// `std::signal::Signals::new`.
     #[partial]
     #[unconfined]
     pub fn signals(&self, signals: Signals) -> io::Result<SignalStream> {
-        SignalStream::new(self.shared.clone(), signals)
+        self.watch(signals)
     }
 }

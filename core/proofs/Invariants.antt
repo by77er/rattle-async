@@ -2,13 +2,16 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 use Rattle.async_core.crate.given as given
 from Rattle.async_core.crate.given use
-    direction-Direction-is_parametric-goal, sources-Sources-is_parametric-goal,
+    direction-Direction-is_parametric-goal, flag-Flag-is_parametric-goal,
+    permits-Permits-is_parametric-goal, seat-Desk-is_parametric-goal,
+    sources-Sources-is_parametric-goal,
     state-State-is_parametric-goal,
     table-Table-is_parametric-goal
 from Rattle.async_core.crate.proofs.Slots use same_filled
+from Rattle.async_core.specs.Aheads use NoneEnds
 from Rattle.async_core.specs.Tables use HasClonesOrLeft
 from Rattle.std.contracts use collections-btree_map-BTreeMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden
-from Prim.Native.Nat use ◌+◌, ◌-◌, ◌/◌
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌/◌, ◌≤◌
 from RattleGenerated.Prelude use ◌≡◌
 from native.List use length
 from std.List use ◌++◌
@@ -79,3 +82,23 @@ shelf-split_half _ = record {
       × (length now.taken + length now.queue.old ≡ length now.args.queue.old);
   loop-left-measure = λ now. now.left;
 }
+
+-- None of the bytes that it has passed is a line feed.
+abbrev pub ahead-impl-Ahead-line {𝓁} : given.ahead-impl-Ahead-line-given {𝓁, _}
+ahead-impl-Ahead-line = record {
+  loop-size = λ now.
+      (now.self ≡ now.args.self) × (now.size ≤ length now.args.self.old.bytes) × (now.size ≤ now.args.most + 1)
+      × NoneEnds now.args.self.old.bytes now.size;
+  loop-size-measure = λ now. length now.self.bytes - now.size;
+}
+
+pub seat-Desk-is_parametric {𝓁} : seat-Desk-is_parametric-goal {𝓁}
+seat-Desk-is_parametric = grind
+
+pub flag-Flag-is_parametric {𝓁} :
+    ⦃tree : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄ → flag-Flag-is_parametric-goal {𝓁}
+flag-Flag-is_parametric = grind
+
+pub permits-Permits-is_parametric {𝓁} :
+    ⦃tree : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄ → permits-Permits-is_parametric-goal {𝓁}
+permits-Permits-is_parametric = grind

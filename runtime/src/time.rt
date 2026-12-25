@@ -1,11 +1,23 @@
 //! Timers and timeouts.
 
+use std::error::Error;
+use std::fmt;
 use crate::executor::Shared;
 use crate::runtime::Handle;
+use crate::turns::may_begin;
+use async_core::ticks::next_tick;
 use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
+
+/// As nanoseconds, of which there are enough for 584 years.
+#[partial]
+#[unconfined]
+fn nanos_of(duration: Duration) -> u64 {
+    let nanos = duration.as_nanos();
+    if nanos < u64::MAX as u128 { nanos as u64 } else { u64::MAX }
+}
 
 /// Is ready once its time has come. Make one with `Handle::sleep`.
 pub struct Sleep {
@@ -19,11 +31,28 @@ impl Sleep {
     #[partial]
     #[unconfined]
     pub(crate) fn new(shared: Arc<Shared>, duration: Duration) -> Sleep {
-        let nanos = duration.as_nanos();
-        let nanos = if nanos < u64::MAX as u128 { nanos as u64 } else { u64::MAX };
-        let time = shared.reactor.now().saturating_add(nanos);
+        let time = shared.reactor.now().saturating_add(nanos_of(duration));
+        Sleep::until(shared, time)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn until(shared: Arc<Shared>, time: u64) -> Sleep {
         let id = shared.reactor.timer_id();
         Sleep { shared, time, id, is_set: false }
+    }
+
+    /// Whether the time has come. If not, the timer is set.
+    #[partial]
+    #[unconfined]
+    fn look(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
+        if self.time <= self.shared.reactor.now() {
+            return Poll::Ready(());
+        }
+        self.is_set = true;
+        let (time, id) = (self.time, self.id);
+        self.shared.reactor.set_timer(time, id, context.waker().clone());
+        Poll::Pending
     }
 }
 
@@ -33,13 +62,10 @@ impl Future for Sleep {
     #[partial]
     #[unconfined]
     fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
-        if self.time <= self.shared.reactor.now() {
-            return Poll::Ready(());
+        match self.look(context) {
+            Poll::Ready(()) => may_begin(context),
+            Poll::Pending => Poll::Pending,
         }
-        self.is_set = true;
-        let (time, id) = (self.time, self.id);
-        self.shared.reactor.set_timer(time, id, context.waker().clone());
-        Poll::Pending
     }
 
     #[partial]
@@ -58,9 +84,49 @@ impl Drop for Sleep {
     }
 }
 
+/// Ticks at regular times. Made by [`Handle::interval`].
+///
+/// A tick that nobody waited for in time is left out, and the next ones come when they would have: a program that was
+/// held up doesn't get a burst of late ticks, and the ticks don't drift. When they come is proved in
+/// `async_core::ticks`.
+#[derive(Drop)]
+pub struct Interval {
+    shared: Arc<Shared>,
+    next: u64,
+    period: u64,
+}
+
+impl Interval {
+    #[partial]
+    #[unconfined]
+    pub(crate) fn new(shared: Arc<Shared>, period: Duration) -> Interval {
+        let period = nanos_of(period).max(1);
+        let next = shared.reactor.now().saturating_add(period);
+        Interval { shared, next, period }
+    }
+
+    /// Waits for the next tick. If the future is dropped before it is ready, that tick is still to come.
+    #[partial]
+    #[unconfined]
+    pub async fn tick(&mut self) {
+        Sleep::until(self.shared.clone(), self.next).await;
+        self.next = next_tick(self.next, self.period.max(1), self.shared.reactor.now());
+    }
+}
+
 /// The time ran out first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Elapsed;
+
+impl fmt::Display for Elapsed {
+    #[partial]
+    #[unconfined]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the time ran out")
+    }
+}
+
+impl Error for Elapsed {}
 
 /// Gives the future's output, or cancels it when the time has passed.
 #[partial]
@@ -86,7 +152,8 @@ impl<'a, F: Future + Drop> Future for Race<'a, F> {
         if let Poll::Ready(output) = F::poll(&pin mut *self.future, context) {
             return Poll::Ready(Ok(output));
         }
-        match Sleep::poll(&pin mut *self.sleep, context) {
+        // It asks for no part of the budget, or a future that uses it all up would never run out of time.
+        match Sleep::look(&pin mut *self.sleep, context) {
             Poll::Ready(()) => Poll::Ready(Err(Elapsed)),
             Poll::Pending => Poll::Pending,
         }

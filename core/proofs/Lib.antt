@@ -1,9 +1,15 @@
+pub mod Aheads
+pub mod Budgets
 pub mod Clones
+pub mod Crew
+pub mod HeldUp
 pub mod Lists
 pub mod ReactorHistories
 pub mod Rules
+pub mod Sentry
 pub mod Slots
 pub mod Stealing
+pub mod SomeRun
 pub mod TableGoals
 pub mod TaskHistories
 pub mod TasksHistories
@@ -11,3 +17,4 @@ pub mod Watching
 pub mod Workers
 pub from Rattle.async_core.crate.proofs.Rules use default_tactic
 pub from Rattle.async_core.crate.proofs.TableGoals use *
+pub from Rattle.async_core.crate.proofs.Crew use *

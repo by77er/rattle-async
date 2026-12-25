@@ -38,6 +38,10 @@ mod _ {V : Type 0} where
   abbrev pub HasNone : Table V → Type 0
   HasNone table = (key : ℕ) → held key table ≡ None
 
+  -- The same, told by the keys alone. It says nothing of values, so it means the same however those are read.
+  abbrev pub HasNoKey : Table V → Type 0
+  HasNoKey table = (key : ℕ) → place_of key table.index ≡ None
+
   -- The new table has this under the key, or nothing, and is otherwise the same.
   abbrev pub Puts : ℕ → Option V → (old new : Table V) → Type 0
   Puts key value old new = (other : ℕ) → held other new ≡ cond (eqb other key) value (held other old)

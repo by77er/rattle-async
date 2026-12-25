@@ -1,0 +1,206 @@
+//! One message to many: each receiver gets every item, in order. `watch` is for a value of which only the newest counts,
+//! such as settings.
+//!
+//! The channel keeps the last so many items. A receiver that falls behind further is told how many it has missed, and
+//! goes on with the oldest that is there. So a slow one never holds up the rest, and memory stays bounded. Items are
+//! shared, so none is copied. What a receiver hears is proved in `async_core::cast`.
+
+use crate::wakes::call_all;
+use async_core::budget::Budget;
+use async_core::cast::{Cast, Heard};
+use async_core::lock::Lock;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
+
+#[derive(Drop)]
+struct Shared<T: Drop> {
+    line: Lock<Cast<Arc<T>, Waker>>,
+    senders: AtomicU64,
+}
+
+/// A channel that keeps this many items, and one at least.
+#[partial]
+#[unconfined]
+pub fn broadcast<T: Drop>(room: usize) -> Broadcast<T> {
+    Broadcast { shared: Arc::new(Shared { line: Lock::new(Cast::new(room)), senders: AtomicU64::new(1) }) }
+}
+
+/// The side that sends. Clones send to the same receivers.
+pub struct Broadcast<T: Drop> {
+    shared: Arc<Shared<T>>,
+}
+
+impl<T: Drop> Clone for Broadcast<T> {
+    #[partial]
+    fn clone(&self) -> Broadcast<T> {
+        self.shared.senders.fetch_add(1, Ordering::SeqCst);
+        Broadcast { shared: self.shared.clone() }
+    }
+}
+
+impl<T: Drop> Drop for Broadcast<T> {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        if self.shared.senders.fetch_sub(1, Ordering::SeqCst) == 1 {
+            call_all(self.shared.line.with(move |line| total_if { ⊤ } panics_only_if { ⊥ } { line.close() }));
+        }
+    }
+}
+
+impl<T: Drop> Broadcast<T> {
+    /// Sends to everybody who listens now. It never waits.
+    #[partial]
+    #[unconfined]
+    pub fn send(&self, item: T) {
+        let item = Arc::new(item);
+        let (_oldest, givers) = self.shared.line.with(move |line| total_if { ⊤ } panics_only_if { ⊥ } { line.send(item) });
+        call_all(givers);
+    }
+
+    /// A receiver of all that is sent from now on.
+    #[partial]
+    #[unconfined]
+    pub fn listen(&self) -> Listener<T> {
+        let (id, next) = self.shared.line.with(move |line| total_if { ⊤ } panics_only_if { ⊥ } { (line.take_id(), line.end()) });
+        Listener { shared: self.shared.clone(), id, next, left: Budget::full() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gap {
+    /// So many items came and went before this receiver asked for them.
+    Missed(u64),
+}
+
+pub struct Listener<T: Drop> {
+    shared: Arc<Shared<T>>,
+    id: u64,
+    /// The number of the item that it wants next.
+    next: u64,
+    left: Budget,
+}
+
+impl<T: Drop> Drop for Listener<T> {
+    #[partial]
+    fn drop(&mut self) {
+        let id = self.id;
+        let _older = self.shared.line.with(move |line| total_if { ⊤ } panics_only_if { ⊥ } { line.forget(id) });
+    }
+}
+
+impl<T: Drop> Listener<T> {
+    /// The next item. `None` says that every sender is gone. If the future is dropped before it is ready, nothing is
+    /// lost.
+    pub fn next(&mut self) -> Hear<'_, T> {
+        Hear { listener: self }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Option<Result<Arc<T>, Gap>>> {
+        let (rest, may) = self.left.ask();
+        self.left = rest;
+        if !may {
+            context.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let (id, next, waker) = (self.id, self.next, context.waker().clone());
+        match self.shared.line.with(move |line| total_if { ⊤ } panics_only_if { ⊥ } { line.hear(id, next, waker) }) {
+            Heard::Item(item, _waker) => {
+                self.next = next.saturating_add(1);
+                Poll::Ready(Some(Ok(item)))
+            }
+            Heard::Missed(count, first, _waker) => {
+                self.next = first;
+                Poll::Ready(Some(Err(Gap::Missed(count))))
+            }
+            Heard::Wait(_older) => Poll::Pending,
+            Heard::Silence(_waker) => Poll::Ready(None),
+        }
+    }
+}
+
+#[derive(Drop)]
+#[must_use]
+pub struct Hear<'a, T: Drop> {
+    listener: &'a mut Listener<T>,
+}
+
+impl<T: Drop> Future for Hear<'_, T> {
+    type Output = Option<Result<Arc<T>, Gap>>;
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Option<Result<Arc<T>, Gap>>> {
+        self.listener.poll_next(context)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+/// A value that changes, and who wants to know. It is a broadcast that keeps one item.
+#[partial]
+#[unconfined]
+pub fn watch<T: Drop>(value: T) -> (Setter<T>, Viewer<T>) {
+    let sender = broadcast(1);
+    let listener = sender.listen();
+    sender.send(value);
+    let viewer = Viewer { listener };
+    (Setter { sender }, viewer)
+}
+
+#[derive(Drop)]
+pub struct Setter<T: Drop> {
+    sender: Broadcast<T>,
+}
+
+impl<T: Drop> Setter<T> {
+    #[partial]
+    #[unconfined]
+    pub fn set(&self, value: T) {
+        self.sender.send(value);
+    }
+}
+
+#[derive(Drop)]
+pub struct Viewer<T: Drop> {
+    listener: Listener<T>,
+}
+
+impl<T: Drop> Clone for Viewer<T> {
+    /// The clone has seen what this one has.
+    #[partial]
+    fn clone(&self) -> Viewer<T> {
+        let shared = self.listener.shared.clone();
+        let id = shared.line.with(move |line| total_if { ⊤ } panics_only_if { ⊥ } { line.take_id() });
+        Viewer { listener: Listener { shared, id, next: self.listener.next, left: Budget::full() } }
+    }
+}
+
+impl<T: Drop> Viewer<T> {
+    /// The newest value that it hasn't seen yet. The first call gives the value that is there. `None` says that it will
+    /// not change any more.
+    #[partial]
+    #[unconfined]
+    pub async fn changed(&mut self) -> Option<Arc<T>> {
+        loop {
+            match self.listener.next().await? {
+                Ok(value) => return Some(value),
+                // It was set more than once meanwhile, and only the newest counts.
+                Err(Gap::Missed(_)) => {}
+            }
+        }
+    }
+
+    /// The value now, seen or not.
+    #[partial]
+    #[unconfined]
+    pub fn get(&self) -> Option<Arc<T>> {
+        self.listener.shared.line.with(move |line| total_if { ⊤ } panics_only_if { ⊥ } { line.newest() })
+    }
+}

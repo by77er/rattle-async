@@ -1,9 +1,10 @@
 //! Watches sockets and the clock, and wakes the tasks that wait for them. Whichever worker has the seat does it.
 
-use crate::lock::Lock;
+use async_core::lock::Lock;
 use async_core::direction::Wait;
-use async_core::seat::{Desk, Seat};
-use async_core::shelf::{Due, Ready, Risen, Tired, Turn};
+use async_core::seat::{Check, Desk, Seat};
+use async_core::sentry::{Post, Resting};
+use async_core::shelf::{Due, Owed, Ready, Risen, Tired, Turn};
 use async_core::sources::{Side, Sources};
 use async_core::timers::{self, Timers};
 use std::io::{self, Read, Write};
@@ -11,6 +12,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::linux;
 use std::os::unix::net::UnixStream;
 use std::task::Waker;
+use std::thread::{self, Thread};
 use std::time::Instant;
 
 const EPOLL_CLOEXEC: u32 = 0x8_0000;
@@ -31,17 +33,21 @@ const PARTS: u64 = 16;
 const EVENTS: usize = 64;
 const EVENT_SIZE: usize = 12;
 
-/// What Linux wrote.
-#[derive(Drop)]
+/// What Linux wrote. It has no `Drop`, so the compiler refuses code that asks for events and forgets them. Only
+/// `wait_for_events` makes one.
 pub(crate) struct Events {
     bytes: [u8; EVENTS * EVENT_SIZE],
     count: usize,
 }
 
+/// Somebody has looked at `epoll` and at the timers. Only `handle` makes one, and nobody can give the seat back without
+/// one.
+pub(crate) struct Looked(());
+
 #[derive(Drop)]
 pub(crate) struct Reactor {
     epoll: OwnedFd,
-    desk: Lock<Desk>,
+    desk: Lock<Desk<Thread>>,
     /// A byte on it ends the wait of the worker that has the seat.
     bell: UnixStream,
     heard: UnixStream,
@@ -232,12 +238,53 @@ impl Reactor {
         self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.visit(due) })
     }
 
+    /// Gives the seat back.
+    #[partial]
+    #[unconfined]
+    #[never_panics]
+    pub(crate) fn leave(&self, risen: Risen, looked: Looked) -> Turn {
+        let Looked(()) = looked;
+        let (turn, bell) = self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.leave(risen) });
+        if let Some(Owed(sentry)) = bell {
+            sentry.unpark();
+        }
+        turn
+    }
+
+    // ---- For the sentry, whose thread calls the first two
+
+    #[partial]
+    #[unconfined]
+    pub(crate) fn check(&self, post: Post, may_rest: bool) -> Check {
+        let thread = thread::current();
+        let (check, _old) =
+            self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.check(post, thread, may_rest) });
+        check
+    }
+
     #[partial]
     #[never_panics]
-    pub(crate) fn leave(&self, risen: Risen) -> Turn {
-        match risen.go() {
-            Ok(turn) => turn,
-            Err(risen) => self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.leave(risen) }),
+    pub(crate) fn is_up(&self, resting: Resting) -> Result<Post, Resting> {
+        self.desk.with(move |desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.is_up(resting) })
+    }
+
+    /// Ends the sentry's rest.
+    #[partial]
+    #[unconfined]
+    #[never_panics]
+    pub(crate) fn rouse(&self) {
+        if let Some(Owed(sentry)) = self.desk.with(|desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.rouse() }) {
+            sentry.unpark();
+        }
+    }
+
+    /// The runtime is over, so the sentry stops.
+    #[partial]
+    #[unconfined]
+    #[never_panics]
+    pub(crate) fn dismiss(&self) {
+        if let Some(Owed(sentry)) = self.desk.with(|desk| total_if { ⊤ } panics_only_if { ⊥ } { desk.dismiss() }) {
+            sentry.unpark();
         }
     }
 
@@ -255,16 +302,18 @@ impl Reactor {
     /// Wakes the tasks whose sockets or times are ready.
     #[partial]
     #[unconfined]
-    pub(crate) fn handle(&self, _seat: &Seat, events: &Events) {
+    pub(crate) fn handle(&self, events: Events) -> Looked {
+        let Events { bytes, count } = events;
         let mut index = 0;
-        while index < events.count && index < EVENTS {
-            self.handle_one(&events.bytes, index);
+        while index < count && index < EVENTS {
+            self.handle_one(&bytes, index);
             index += 1;
         }
         let now = self.now();
         while let Some(waker) = self.timers.with(|timers| total_if { ⊤ } panics_only_if { ⊥ } { timers.take_due(now) }) {
             waker.wake();
         }
+        Looked(())
     }
 
     #[partial]

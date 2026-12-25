@@ -1,0 +1,14 @@
+//! When an interval ticks next.
+
+/// The first tick after `now`, of those that come each `period` after `last`. So a tick that was missed is left out, and
+/// the ones after it still come at their old times. At the end of time it stays there.
+pub fn next_tick(last: u64, period: u64, now: u64) -> u64
+    requires { 0 < period }
+    ensures on_time { result < 2 ^ 64 - 1 → (count : ℕ) × (result ≡ last + (count + 1) * period) }
+    ensures later { result < 2 ^ 64 - 1 → now < result }
+    ensures first { last ≤ now → result ≤ now + period }
+{
+    let missed = if now > last { (now - last) / period } else { 0 };
+    let next = last as u128 + (missed as u128 + 1) * period as u128;
+    if next < u64::MAX as u128 { next as u64 } else { u64::MAX }
+}

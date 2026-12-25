@@ -1,0 +1,118 @@
+//! Tasks that belong together, and the results of those that are done, in the order in which they ended.
+//!
+//! Each task comes out once: `finish` moves it from those that run to those that are done, and `next` takes it from
+//! there. `waits` says that who waits for a result waits only while there is none, and while there are tasks that may
+//! give one.
+
+ghost { from Rattle.async_core.specs.Groups use Finishes, HasHandles, Nexts, Waits };
+ghost { from Rattle.async_core.specs.Pools use HoldsNoneFrom };
+ghost { from Rattle.async_core.specs.Tables use HasNone, Puts, held };
+
+use crate::shelf::Owed;
+use crate::table::Table;
+use std::cell::HasKey;
+use std::collections::VecDeque;
+use std::mem;
+use std::vec::Vec;
+
+/// `H` is a way to cancel a task, `T` its result, and `W` wakes who waits.
+#[derive(Drop)]
+pub struct Group<H, T, W> {
+    /// The handle comes a moment after the task starts, which may be over by then.
+    live: Table<Option<H>>,
+    done: VecDeque<T>,
+    waiter: Option<W>,
+    next_id: u64,
+    ghost fresh: { HoldsNoneFrom next_id live },
+    ghost waits: { Waits live done waiter },
+}
+
+impl<H, T, W> HasKey for Group<H, T, W> {
+    ghost Key = { ⊤ };
+    ghost key = { λ _. tt };
+}
+
+pub enum Outcome<T, W> {
+    /// The waker isn't needed.
+    One(T, W),
+    /// The waker is stored, and an older one comes back.
+    Later(Option<W>),
+    /// There is no task left.
+    Empty(W),
+}
+
+impl<H, T, W> Group<H, T, W> {
+    pub fn new() -> Group<H, T, W>
+        ensures { HasNone result.live × (result.done ≡ []) × (result.waiter ≡ None) }
+    {
+        Group { live: Table::new(), done: VecDeque::new(), waiter: None, next_id: 0 }
+    }
+
+    /// A number for a task that is about to start. From now on it counts as one that runs. If there have been
+    /// 2^64 - 1 of them, there is no other.
+    pub fn open(&mut self) -> Option<u64>
+        ensures {
+            elim result [
+                | Some id ↦ (id ≡ self.old.next_id) × (self.new.next_id ≡ id + 1) × (self.new.done ≡ self.old.done) × (self.new.waiter ≡ self.old.waiter)
+                    × Puts id (Some None) self.old.live self.new.live
+                | None ↦ (self.new ≡ self.old) × (self.old.next_id ≡ 2 ^ 64 - 1)
+            ]
+        }
+    {
+        if self.next_id == u64::MAX {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id = id + 1;
+        match self.live.insert(id as u128, None) {
+            None => Some(id),
+            Some(_handle) => unreachable!(),
+        }
+    }
+
+    /// The way to cancel a task that has started. If it is over already, it comes back.
+    pub fn attach(&mut self, id: u64, handle: H) -> Option<H>
+        ensures same { (self.new.done ≡ self.old.done) × (self.new.waiter ≡ self.old.waiter) × (self.new.next_id ≡ self.old.next_id) }
+        ensures over { held id self.old.live ≡ None → (result ≡ Some handle) × (self.new.live ≡ self.old.live) }
+        ensures puts { (it : Option H) → held id self.old.live ≡ Some it → (result ≡ it) × Puts id (Some (Some handle)) self.old.live self.new.live }
+    {
+        match self.live.get_mut(id as u128) {
+            Some(place) => mem::replace(place, Some(handle)),
+            None => Some(handle),
+        }
+    }
+
+    /// A task is over. Who waits has to be called.
+    pub fn finish(&mut self, id: u64, outcome: T) -> (Option<Option<H>>, Option<Owed<W>>)
+        ensures { Finishes id outcome result.0 result.1 self.old self.new }
+    {
+        let handle = self.live.remove(id as u128);
+        self.done.push_back(outcome);
+        let waiter = match mem::replace(&mut self.waiter, None) {
+            Some(waker) => Some(Owed(waker)),
+            None => None,
+        };
+        (handle, waiter)
+    }
+
+    pub fn next(&mut self, waker: W) -> Outcome<T, W>
+        ensures { Nexts waker result self.old self.new }
+    {
+        if let Some(result) = self.done.pop_front() {
+            return Outcome::One(result, waker);
+        }
+        if self.live.first_key().is_none() {
+            return Outcome::Empty(waker);
+        }
+        Outcome::Later(mem::replace(&mut self.waiter, Some(waker)))
+    }
+
+    /// A clone of every handle that is here, to cancel the tasks.
+    pub fn handles(&self) -> Vec<Option<H>>
+    where
+        H: Clone,
+        ensures { HasHandles H-Clone.is_clone self.now.live result }
+    {
+        self.live.clone_values()
+    }
+}

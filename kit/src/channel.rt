@@ -1,0 +1,216 @@
+//! Items from many tasks to one, in order, with room for so many.
+//!
+//! What the two sides do to the line is in `async_core::line`, with its proofs: no item is lost or passes another, and
+//! nobody waits while there is an item or room for one.
+
+use std::error::Error;
+use std::fmt;
+use crate::wakes::{call, call_all};
+use async_core::budget::Budget;
+use async_core::line::{Given, Line, Taken};
+use async_core::lock::Lock;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
+
+#[derive(Drop)]
+struct Shared<T: Drop> {
+    line: Lock<Line<T, Waker>>,
+    /// The number of the next sender.
+    next: AtomicU64,
+    /// How many there are.
+    senders: AtomicU64,
+}
+
+/// Whether one more item may go through now. If not, the task is woken, so that its next turn comes after the others'.
+#[partial]
+fn may_begin(left: &mut Budget, waker: &Waker) -> bool {
+    let (rest, may) = left.ask();
+    *left = rest;
+    if !may {
+        waker.wake_by_ref();
+    }
+    may
+}
+
+/// A channel with room for this many items, and for one at least.
+#[partial]
+#[unconfined]
+pub fn channel<T: Drop>(room: usize) -> (Sender<T>, Receiver<T>) {
+    let shared = Arc::new(Shared { line: Lock::new(Line::new(room)), next: AtomicU64::new(1), senders: AtomicU64::new(1) });
+    (Sender { shared: shared.clone(), id: 0, left: Budget::full() }, Receiver { shared, left: Budget::full() })
+}
+
+pub struct Sender<T: Drop> {
+    shared: Arc<Shared<T>>,
+    id: u64,
+    /// What may still go through before the other tasks get a turn.
+    left: Budget,
+}
+
+impl<T: Drop> Clone for Sender<T> {
+    #[partial]
+    fn clone(&self) -> Sender<T> {
+        self.shared.senders.fetch_add(1, Ordering::SeqCst);
+        Sender { shared: self.shared.clone(), id: self.shared.next.fetch_add(1, Ordering::SeqCst), left: Budget::full() }
+    }
+}
+
+impl<T: Drop> Drop for Sender<T> {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        if self.shared.senders.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let (taker, givers) = self.shared.line.with(move |line| total_if { ⊤ } panics_only_if { ⊥ } { line.close() });
+            call(taker);
+            call_all(givers);
+        }
+    }
+}
+
+impl<T: Drop> Sender<T> {
+    /// Waits for room. If the receiver is gone, the item comes back. If the future is dropped before it is ready, the
+    /// item is still in `item`, so a timeout loses nothing. Once it was sent, that is `None`.
+    pub fn send<'a>(&'a mut self, item: &'a mut Option<T>) -> Sending<'a, T> {
+        Sending { sender: self, item }
+    }
+
+    /// Sends the item if there is room now, and never waits. If not, it comes back.
+    #[partial]
+    #[unconfined]
+    pub fn try_send(&self, item: T) -> Result<(), T> {
+        call(self.shared.line.with(move |line| total_if { ⊤ } panics_only_if { ⊥ } { line.offer(item) })?);
+        Ok(())
+    }
+
+    #[partial]
+    #[unconfined]
+    fn poll_send(&mut self, place: &mut Option<T>, waker: Waker) -> Poll<Result<(), Closed>> {
+        if place.is_some() && !may_begin(&mut self.left, &waker) {
+            return Poll::Pending;
+        }
+        let Some(item) = place.take() else {
+            return Poll::Ready(Ok(()));
+        };
+        let id = self.id;
+        match self.shared.line.with(move |line| total_if { ⊤ } panics_only_if { ⊥ } { line.give(id, item, waker) }) {
+            Given::There(_waker, taker) => {
+                call(taker);
+                Poll::Ready(Ok(()))
+            }
+            Given::Full(item, _older) => {
+                *place = Some(item);
+                Poll::Pending
+            }
+            Given::Shut(item, _waker) => {
+                *place = Some(item);
+                Poll::Ready(Err(Closed))
+            }
+        }
+    }
+}
+
+/// The receiver is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Closed;
+
+impl fmt::Display for Closed {
+    #[partial]
+    #[unconfined]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the receiver is gone")
+    }
+}
+
+impl Error for Closed {}
+
+#[must_use]
+pub struct Sending<'a, T: Drop> {
+    sender: &'a mut Sender<T>,
+    item: &'a mut Option<T>,
+}
+
+impl<T: Drop> Future for Sending<'_, T> {
+    type Output = Result<(), Closed>;
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Result<(), Closed>> {
+        self.sender.poll_send(self.item, context.waker().clone())
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+/// The line forgets the waker.
+impl<T: Drop> Drop for Sending<'_, T> {
+    #[partial]
+    fn drop(&mut self) {
+        let id = self.sender.id;
+        let _older = self.sender.shared.line.with(move |line| total_if { ⊤ } panics_only_if { ⊥ } { line.forget(id) });
+    }
+}
+
+pub struct Receiver<T: Drop> {
+    shared: Arc<Shared<T>>,
+    left: Budget,
+}
+
+impl<T: Drop> Drop for Receiver<T> {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        let (_items, taker, givers) =
+            self.shared.line.with(move |line| total_if { ⊤ } panics_only_if { ⊥ } { line.abandon() });
+        call(taker);
+        call_all(givers);
+    }
+}
+
+impl<T: Drop> Receiver<T> {
+    /// The next item. `None` says that every sender is gone, and that every item was taken. If the future is dropped
+    /// before it is ready, it has taken nothing.
+    pub fn next<'a>(&'a mut self) -> Next<'a, T> {
+        Next { receiver: self }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Option<T>> {
+        if !may_begin(&mut self.left, context.waker()) {
+            return Poll::Pending;
+        }
+        let waker = context.waker().clone();
+        match self.shared.line.with(move |line| total_if { ⊤ } panics_only_if { ⊥ } { line.take(waker) }) {
+            Taken::Item(item, _waker, givers) => {
+                call_all(givers);
+                Poll::Ready(Some(item))
+            }
+            Taken::Dry(_older) => Poll::Pending,
+            Taken::Ended(_waker) => Poll::Ready(None),
+        }
+    }
+}
+
+#[derive(Drop)]
+#[must_use]
+pub struct Next<'a, T: Drop> {
+    receiver: &'a mut Receiver<T>,
+}
+
+impl<T: Drop> Future for Next<'_, T> {
+    type Output = Option<T>;
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Option<T>> {
+        self.receiver.poll_next(context)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}

@@ -1,0 +1,152 @@
+//! Items on their way from tasks that give to one that takes, with room for so many.
+//!
+//! The one who takes leaves its waker only while there is nothing, and those who give leave theirs only while there is no
+//! room: `waits_to_take` and `waits_to_give`. Whatever changes that gives the wakers back in the same step, as `Owed` or
+//! `Givers`. They have no `Drop`, so the compiler refuses code that forgets a wake-up.
+//!
+//! All who give are called when there is room again, and not just one. The one that was chosen could be canceled just
+//! then, and with it the wake-up that the next one needed.
+
+ghost { from Rattle.async_core.specs.Lines use Calls, Gives, Takes, WaitsToGive, WaitsToTake, called };
+ghost { from Rattle.async_core.specs.Tables use Puts, held };
+ghost { from native.List use length };
+
+use crate::shelf::Owed;
+use crate::table::Table;
+use std::cell::HasKey;
+use std::collections::VecDeque;
+use std::mem;
+
+/// `W` wakes a task.
+#[derive(Drop)]
+pub struct Line<T, W> {
+    items: VecDeque<T>,
+    room: usize,
+    is_closed: bool,
+    taker: Option<W>,
+    /// By the number of who gives, so each has one waker here at most.
+    givers: Table<W>,
+    ghost has_room: { 0 < room },
+    ghost fits: { length items ≤ room },
+    ghost waits_to_take: { WaitsToTake items is_closed taker },
+    ghost waits_to_give: { WaitsToGive items room is_closed givers },
+}
+
+impl<T, W> HasKey for Line<T, W> {
+    ghost Key = { ⊤ };
+    ghost key = { λ _. tt };
+}
+
+/// Tasks that waited for room, and have to be called.
+pub struct Givers<W>(pub Table<W>);
+
+pub enum Given<T, W> {
+    /// The item is in the line, and the one who takes may wait for it. The waker isn't needed.
+    There(W, Option<Owed<W>>),
+    /// There is no room. The waker is in the line, and an older one of the same task comes back.
+    Full(T, Option<W>),
+    /// The line is closed.
+    Shut(T, W),
+}
+
+pub enum Taken<T, W> {
+    /// There is room now, for these. The waker isn't needed.
+    Item(T, W, Givers<W>),
+    /// The waker is in the line, and an older one comes back.
+    Dry(Option<W>),
+    /// Nothing is there, and nothing will come.
+    Ended(W),
+}
+
+impl<T, W> Line<T, W> {
+    /// It has room for one item at least.
+    pub fn new(room: usize) -> Line<T, W>
+        ensures { (result.items ≡ []) × (result.is_closed ≡ false) × (result.room ≡ max 1 room) }
+    {
+        let room = if room == 0 { 1 } else { room };
+        Line { items: VecDeque::new(), room, is_closed: false, taker: None, givers: Table::new() }
+    }
+
+    /// `id` is the number of who gives.
+    pub fn give(&mut self, id: u64, item: T, waker: W) -> Given<T, W>
+        ensures { Gives id item waker result self.old self.new }
+    {
+        if self.is_closed {
+            return Given::Shut(item, waker);
+        }
+        if self.items.len() >= self.room {
+            return Given::Full(item, self.givers.insert(id as u128, waker));
+        }
+        let taker = mem::replace(&mut self.taker, None);
+        self.items.push_back(item);
+        let taker = match taker {
+            Some(taker) => Some(Owed(taker)),
+            None => None,
+        };
+        Given::There(waker, taker)
+    }
+
+    /// Gives the item if there is room now. If not, or if the line is closed, it comes back.
+    pub fn offer(&mut self, item: T) -> Result<Option<Owed<W>>, T>
+        ensures {
+            elim result [
+                | Ok owed ↦ (self.new.items ≡ self.old.items ++ (item ∷ [])) × (called owed ≡ self.old.taker) × (self.new.taker ≡ None)
+                | Err same ↦ (same ≡ item) × (self.new ≡ self.old) × ((self.old.is_closed ≡ true) ⊎ (length self.old.items ≡ self.old.room))
+            ]
+        }
+    {
+        if self.is_closed || self.items.len() >= self.room {
+            return Err(item);
+        }
+        self.items.push_back(item);
+        Ok(match mem::replace(&mut self.taker, None) {
+            Some(taker) => Some(Owed(taker)),
+            None => None,
+        })
+    }
+
+    pub fn take(&mut self, waker: W) -> Taken<T, W>
+        ensures { Takes waker result self.old self.new }
+    {
+        match self.items.pop_front() {
+            Some(item) => Taken::Item(item, waker, Givers(mem::replace(&mut self.givers, Table::new()))),
+            None => {
+                if self.is_closed {
+                    return Taken::Ended(waker);
+                }
+                Taken::Dry(mem::replace(&mut self.taker, Some(waker)))
+            }
+        }
+    }
+
+    /// Who gives has given up, or is gone. Its waker comes back, if it is there.
+    pub fn forget(&mut self, id: u64) -> Option<W>
+        ensures gives { result ≡ held id self.old.givers }
+        ensures same { (self.new.items ≡ self.old.items) × (self.new.is_closed ≡ self.old.is_closed) × (self.new.taker ≡ self.old.taker) }
+        ensures puts { Puts id None self.old.givers self.new.givers }
+    {
+        self.givers.remove(id as u128)
+    }
+
+    /// Nothing more will come. What is there can still be taken.
+    pub fn close(&mut self) -> (Option<Owed<W>>, Givers<W>)
+        ensures { (self.new.items ≡ self.old.items) × (self.new.is_closed ≡ true) }
+        ensures wakes { Calls result.0 result.1 self.old self.new }
+    {
+        self.is_closed = true;
+        let taker = match mem::replace(&mut self.taker, None) {
+            Some(waker) => Some(Owed(waker)),
+            None => None,
+        };
+        (taker, Givers(mem::replace(&mut self.givers, Table::new())))
+    }
+
+    /// Who takes is gone, so what is there comes back.
+    pub fn abandon(&mut self) -> (VecDeque<T>, Option<Owed<W>>, Givers<W>)
+        ensures { (result.0 ≡ self.old.items) × (self.new.items ≡ []) × (self.new.is_closed ≡ true) }
+        ensures wakes { Calls result.1 result.2 self.old self.new }
+    {
+        let (taker, givers) = self.close();
+        (mem::replace(&mut self.items, VecDeque::new()), taker, givers)
+    }
+}

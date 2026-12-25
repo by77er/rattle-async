@@ -1,0 +1,142 @@
+//! Two futures at once, in one task.
+
+ghost { from Rattle.async_kit.specs.Pairs use HasDone, Joins, Selects, Steps };
+
+use std::future::Future;
+use std::task::{Context, Poll};
+
+/// What `select` gives.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub enum Either<A, B> {
+    First(A),
+    Second(B),
+}
+
+/// Gives the output of the one that is ready first, and drops the other. To keep the other, pass `&mut` to it. The two
+/// take turns in being asked first, so one that is always ready can't hide the other.
+///
+/// Dropping a future is safe with everything in this library: a `next` has taken nothing, a `send` leaves the item with
+/// its caller, and a permit goes back. For more than two, pass a `select` to it.
+pub fn select<A: Future + Drop, B: Future + Drop>(first: A, second: B) -> Select<A, B> {
+    Select { first, second, starts_with_second: false }
+}
+
+#[derive(Drop)]
+#[must_use]
+pub struct Select<A, B> {
+    pin first: A,
+    pin second: B,
+    starts_with_second: bool,
+}
+
+impl<A: Future + Drop, B: Future + Drop> Future for Select<A, B> {
+    type Output = Either<A::Output, B::Output>;
+
+    /// Its output is one that the first or the second gave, by that future's own rules.
+    ghost reaches = {
+        λ start now result. Selects A-Future.reaches B-Future.reaches start.first now.first start.second now.second result
+    };
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Either<A::Output, B::Output>> {
+        let second_first = self.starts_with_second;
+        self.starts_with_second = !second_first;
+        if second_first {
+            if let Poll::Ready(output) = B::poll(&pin mut self.second, context) {
+                return Poll::Ready(Either::Second(output));
+            }
+        }
+        if let Poll::Ready(output) = A::poll(&pin mut self.first, context) {
+            return Poll::Ready(Either::First(output));
+        }
+        if !second_first {
+            if let Poll::Ready(output) = B::poll(&pin mut self.second, context) {
+                return Poll::Ready(Either::Second(output));
+            }
+        }
+        Poll::Pending
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+/// Runs both, and gives both outputs. A poll after that panics, as it does with an `async fn`. For more than two, pass a `join` to it, or use a set of tasks.
+pub fn join<A, B>(first: A, second: B) -> Join<A, A::Output, B, B::Output>
+where
+    A: Future + Drop,
+    B: Future + Drop,
+{
+    Join { first: Stage::Runs(first), second: Stage::Runs(second) }
+}
+
+#[derive(Drop)]
+enum Stage<F, T> {
+    Runs(pin F),
+    /// Its output, until it is taken.
+    Done(Option<T>),
+}
+
+#[derive(Drop)]
+#[must_use]
+pub struct Join<A, X, B, Y> {
+    pin first: Stage<A, X>,
+    pin second: Stage<B, Y>,
+}
+
+/// Whether it is done now.
+#[partial]
+#[unconfined]
+fn advance<F: Future<Output = T> + Drop, T: Drop>(stage: &pin mut Stage<F, T>, context: &mut Context<'_>) -> bool
+    ensures { Steps F-Future.reaches result stage.old stage.new }
+{
+    if let Stage::Runs(future) = stage {
+        let Poll::Ready(output) = F::poll(future, context) else {
+            return false;
+        };
+        *stage = Stage::Done(Some(output));
+    }
+    true
+}
+
+fn take<F, T>(stage: &pin mut Stage<F, T>) -> Option<T>
+    ensures { HasDone stage.old result }
+{
+    match stage {
+        Stage::Done(output) => output.take(),
+        Stage::Runs(_) => None,
+    }
+}
+
+impl<A, X, B, Y> Future for Join<A, X, B, Y>
+where
+    A: Future<Output = X> + Drop,
+    B: Future<Output = Y> + Drop,
+    X: Drop,
+    Y: Drop,
+{
+    type Output = (X, Y);
+
+    /// Each output is one that its own future gave.
+    ghost reaches = { λ start now result. Joins A-Future.reaches B-Future.reaches start.first now.first start.second now.second result };
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<(X, Y)> {
+        let one = advance(&pin mut self.first, context);
+        let other = advance(&pin mut self.second, context);
+        if !one || !other {
+            return Poll::Pending;
+        }
+        match (take(&pin mut self.first), take(&pin mut self.second)) {
+            (Some(first), Some(second)) => Poll::Ready((first, second)),
+            _ => panic!("a join was polled after it had given its outputs"),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}

@@ -3,7 +3,8 @@
 ghost { from Rattle.async_core.specs.Stages use IsToken, running, scheduled };
 
 use crate::executor::Shared;
-use crate::lock::Lock;
+use async_core::lock::Lock;
+use crate::turns;
 use async_core::state::State;
 use std::algebra::Half;
 use std::future::Future;
@@ -102,6 +103,7 @@ impl Job {
         let turn = task.state.with(move |state| requires { IsToken scheduled state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.begin(token) });
         let finished = match turn {
             Ok(token) => {
+                turns::begin_poll();
                 let mut context = Context::from_waker(&work.waker);
                 if let Poll::Pending = poll(&task, &token, &mut work.future, &mut context) {
                     let (work, token) = task.state.with(move |state| requires { IsToken running state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.settle(work, token) })?;

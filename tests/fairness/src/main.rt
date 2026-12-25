@@ -1,0 +1,195 @@
+//! One task that takes long, or never has to wait, must not hold up the others. Each check names what it tests, and a
+//! failed one ends the program with 1. The numbers are how late the worst tick of a 10 ms timer was.
+
+#![targets("x86_64-linux")]
+
+use rattle_async::net::TcpStream;
+use rattle_async::{Handle, Runtime};
+use std::env;
+use std::hint;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::println;
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::vec;
+use std::vec::Vec;
+
+const TICK: Duration = Duration::from_millis(10);
+
+#[partial]
+#[unconfined]
+fn millis(it: Duration) -> u64 {
+    it.as_millis() as u64
+}
+
+#[partial]
+#[unconfined]
+fn compute(time: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < time {
+        hint::spin_loop();
+    }
+}
+
+/// Sleeps a tick at a time, and gives how late the worst one was, in ms.
+#[partial]
+#[unconfined]
+async fn tick(handle: Handle, count: u32, worst: Arc<AtomicU64>) {
+    for _ in 0..count {
+        let start = Instant::now();
+        handle.sleep(TICK).await;
+        let late = millis(start.elapsed().saturating_sub(TICK));
+        worst.fetch_max(late, Ordering::SeqCst);
+    }
+}
+
+/// Waits for a timer, so that the worker that hears of it runs this, and then doesn't return for a second.
+#[partial]
+#[unconfined]
+async fn compute_later(handle: Handle) {
+    handle.sleep(Duration::from_millis(55)).await;
+    compute(Duration::from_secs(1));
+}
+
+/// One task computes for a second, while the other workers have nothing to do.
+#[partial]
+#[unconfined]
+fn behind_a_long_poll(threads: usize) -> u64 {
+    let Ok(runtime) = Runtime::new(threads) else {
+        return u64::MAX;
+    };
+    let handle = runtime.handle().clone();
+    let worst = Arc::new(AtomicU64::new(0));
+    let ticker = handle.spawn(tick(handle.clone(), 100, worst.clone()));
+    let computing = handle.spawn(compute_later(handle.clone()));
+    let _ = ticker.wait();
+    let _ = computing.wait();
+    worst.load(Ordering::SeqCst)
+}
+
+#[partial]
+#[unconfined]
+async fn note(start: Instant, place: Arc<AtomicU64>) {
+    place.store(millis(start.elapsed()), Ordering::SeqCst);
+}
+
+#[partial]
+#[unconfined]
+async fn start_and_compute(handle: Handle, place: Arc<AtomicU64>) {
+    let _task = handle.spawn(note(Instant::now(), place));
+    compute(Duration::from_millis(500));
+}
+
+/// How long a new task waits, if the task that started it goes on computing.
+#[partial]
+#[unconfined]
+fn started_by_a_long_poll(threads: usize) -> u64 {
+    let Ok(runtime) = Runtime::new(threads) else {
+        return u64::MAX;
+    };
+    thread::sleep(Duration::from_millis(20));
+    let place = Arc::new(AtomicU64::new(u64::MAX));
+    let _ = runtime.run(start_and_compute(runtime.handle().clone(), place.clone()));
+    thread::sleep(Duration::from_millis(20));
+    place.load(Ordering::SeqCst)
+}
+
+/// Reads until the time is up. A fast peer always has more, so this never has to wait.
+#[partial]
+#[unconfined]
+async fn drink(mut stream: TcpStream, start: Instant, time: Duration) {
+    let mut buffer = [0u8; 16];
+    while start.elapsed() < time {
+        match stream.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn take_all(handle: Handle, address: Arc<Mutex<Option<SocketAddr>>>, count: usize, start: Instant, time: Duration) {
+    let Ok(mut listener) = handle.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))) else {
+        return;
+    };
+    {
+        *address.lock() = listener.local_addr().ok();
+    }
+    let mut streams = Vec::new();
+    while streams.len() < count {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        streams.push(stream);
+    }
+    while let Some(stream) = streams.pop() {
+        let _task = handle.spawn(drink(stream, start, time));
+    }
+}
+
+/// As many fast clients as workers send all the time.
+#[partial]
+#[unconfined]
+fn under_a_flood(threads: usize) -> u64 {
+    let Ok(runtime) = Runtime::new(threads) else {
+        return u64::MAX;
+    };
+    let handle = runtime.handle().clone();
+    let address = Arc::new(Mutex::new(None));
+    let start = Instant::now();
+    let time = Duration::from_millis(1200);
+    let _server = handle.spawn(take_all(handle.clone(), address.clone(), threads, start, time));
+    let place = loop {
+        if let Some(place) = *address.lock() {
+            break place;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    let mut clients = Vec::new();
+    for _ in 0..threads {
+        clients.push(thread::spawn(move || {
+            let Ok(mut stream) = std::net::TcpStream::connect(place) else {
+                return;
+            };
+            let chunk = vec![1u8; 65_536];
+            while stream.write_all(&chunk).is_ok() {}
+        }));
+    }
+    let worst = Arc::new(AtomicU64::new(0));
+    let ticker = handle.spawn(tick(handle.clone(), 80, worst.clone()));
+    let _ = ticker.wait();
+    drop(runtime);
+    for client in clients {
+        client.join();
+    }
+    worst.load(Ordering::SeqCst)
+}
+
+/// Its arguments are the number of threads, and `measure` to only print the numbers.
+#[partial]
+#[unconfined]
+fn main() {
+    let threads = match env::args().nth(1) {
+        Some(text) => text.parse::<usize>().unwrap_or(4),
+        None => 4,
+    };
+    let measures = env::args().nth(2).is_some();
+    let mut failed = false;
+    let mut say = |name: &str, late: u64| {
+        println!("{} {name}: {late} ms", if late <= 100 { "ok:    " } else { "FAILED:" });
+        failed = failed || late > 100;
+    };
+    if threads > 1 {
+        say("a timer behind a long poll, with idle workers", behind_a_long_poll(threads));
+        say("a task started by a long poll, with idle workers", started_by_a_long_poll(threads));
+    }
+    say("a timer under a flood on every worker", under_a_flood(threads));
+    if failed && !measures {
+        process::exit(1);
+    }
+}

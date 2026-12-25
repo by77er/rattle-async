@@ -1,0 +1,42 @@
+-- What goes out with what is left is what was there.
+from RattleGenerated.Prelude use ThisTarget
+mod Aheads ⦃this_target : ThisTarget⦄ where
+from Rattle.async_core.crate.needs use
+    ahead-impl-Ahead-line-returns-then-deref-eq10-goal, ahead-impl-Ahead-take-returns-goal
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌-◌, ◌<◌
+from RattleGenerated.Prelude use None, Some, ℕ, ◌≡◌
+from native.List use drop, get_elem?, length, length-take_of_le, take, take-append-drop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl
+
+pub ahead-impl-Ahead-take-returns {𝓁} : ahead-impl-Ahead-take-returns-goal {𝓁}
+ahead-impl-Ahead-take-returns known = grind (take-append-drop)
+
+split_at : (list : List ℕ) (place item : ℕ)
+    → get_elem? list place ≡ Some item
+    → list ≡ take place (take (suc place) list) ++ (item ∷ drop (suc place) list)
+split_at [] place item found = absurd (grind only found)
+split_at (_ ∷ _) zero item found = grind
+split_at (_ ∷ list) (suc place) item found = grind (split_at list place item (grind only found))
+
+inside : (list : List ℕ) (place item : ℕ) → get_elem? list place ≡ Some item → place < length list
+inside [] place item found = absurd (grind only found)
+inside (_ ∷ _) zero item found = grind
+inside (_ ∷ list) (suc place) item found = grind (inside list place item (grind only found))
+
+-- The bytes up to the line feed, with it and then without it.
+line_is : (list front line : List ℕ) (place : ℕ)
+    → get_elem? list place ≡ Some 10
+    → front ≡ take (place + 1) list
+    → line ≡ take (length front - 1) front
+    → (list ≡ line ++ (10 ∷ drop (place + 1) list)) × (length line ≡ place)
+line_is list front line place found whole rest =
+    let there : place < length list = inside list place 10 found in
+    let size : length front - 1 ≡ place = grind only (whole, there, length-take_of_le) in
+    let same : line ≡ take place (take (suc place) list) = grind only (whole, rest, size) in
+    (grind only (split_at list place 10 found, same), grind only (same, there, length-take_of_le))
+
+pub ahead-impl-Ahead-line-returns-then-deref-eq10 {𝓁} : ahead-impl-Ahead-line-returns-then-deref-eq10-goal {𝓁}
+ahead-impl-Ahead-line-returns-then-deref-eq10 known =
+    let there : get_elem? known.args.self.old.bytes known.loop-size.size ≡ Some 10 = grind in
+    grind (line_is known.args.self.old.bytes known.replace-line.result known.borrow-pop.new known.loop-size.size there)

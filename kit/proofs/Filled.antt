@@ -1,0 +1,25 @@
+-- The same lemma as in core, whose proofs are private.
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ◌≡◌
+from native.List use get_elem?
+from Prim.Native.Nat use suc, zero
+from Rattle.async_core.specs.Tables use is_filled
+from Rattle.std.specs.Collections.BTree use is_some
+from std.List use List, [], map, ◌∷◌
+from std.Path use refl
+
+-- Two ways to read the same list that agree on which items are there.
+pub same_filled : {M A B : Type 0} (f : M → Option A) (g : M → Option B)
+    → ((it : M) → is_some (f it) ≡ is_some (g it))
+    → (list : List M) (place : ℕ)
+    → is_filled (get_elem? (map f list) place) ≡ is_filled (get_elem? (map g list) place)
+same_filled f g same [] place = refl
+same_filled f g same (first ∷ _) zero = by_first (f first) (g first) (same first)
+  where
+    by_first : {A B : Type 0} (left : Option A) (right : Option B)
+        → is_some left ≡ is_some right
+        → is_filled (Some left) ≡ is_filled (Some right)
+    by_first (Some _) (Some _) _ = refl
+    by_first None None _ = refl
+    by_first (Some _) None same = absurd (grind only same)
+    by_first None (Some _) same = absurd (grind only same)
+same_filled f g same (_ ∷ list) (suc place) = same_filled f g same list place

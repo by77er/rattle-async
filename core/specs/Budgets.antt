@@ -1,0 +1,36 @@
+-- No poll does more than 128 operations in a row without being refused one.
+from RattleGenerated.Prelude use ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+from Prim.Native.Nat use suc
+from std.Bool use Bool, false, true
+
+-- What one question does to the budget. A refusal fills it again.
+abbrev pub Asked : (may : Bool) → (old new : ℕ) → Type 0
+Asked true old new = old ≡ new + 1
+Asked false old new = (old ≡ 0) × (new ≡ 128)
+
+pub data Step : Type 0 where
+  -- A poll begins.
+  begins : Step
+  -- An operation asks, and is told whether it may begin.
+  asks : (may : Bool) → Step
+
+abbrev pub Moves : Step → (old new : ℕ) → Type 0
+Moves begins old new = new ≡ 128
+Moves (asks may) old new = Asked may old new
+
+-- What one thread does to its budget, step by step.
+pub record IsRun (left : ℕ → ℕ) (steps : ℕ → Step) : Type 0 where
+  pub starts : left 0 ≤ 128
+  pub moves : (n : ℕ) → Moves (steps n) (left n) (left (suc n))
+
+-- Of any 129 questions in a row in one poll, one is refused, whatever was done before them.
+abbrev pub PollsAreBounded : Type 0
+PollsAreBounded = (left : ℕ → ℕ) (steps : ℕ → Step) → IsRun left steps
+    → (n : ℕ) → ((k : ℕ) → k ≤ 128 → steps (n + k) ≡ asks true) → ⊥
+
+-- An operation is refused only after 128 others in the same poll, or since the last refusal.
+abbrev pub NoneIsRefusedEarly : Type 0
+NoneIsRefusedEarly = (left : ℕ → ℕ) (steps : ℕ → Step) → IsRun left steps
+    → (n k : ℕ) → steps n ≡ begins → k < 128
+    → ((i : ℕ) → i < k → steps (suc (n + i)) ≡ asks true)
+    → steps (suc (n + k)) ≡ asks false → ⊥

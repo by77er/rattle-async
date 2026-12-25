@@ -1,7 +1,17 @@
+pub mod Aheads
+pub mod Budgets
+pub mod Casts
+pub mod Flags
+pub mod Groups
+pub mod Lines
+pub mod Permits
 pub mod Pools
 pub mod ReactorHistory
+pub mod Replies
+pub mod Sentry
 pub mod Shelves
 pub mod Sources
+pub mod Staffs
 pub mod Stages
 pub mod Stealing
 pub mod Tables

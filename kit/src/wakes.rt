@@ -1,0 +1,21 @@
+//! Calls those who wait. This is never done under a lock, since a waker may do anything.
+
+use async_core::line::Givers;
+use async_core::shelf::Owed;
+use std::task::Waker;
+
+#[partial]
+pub(crate) fn call(waiter: Option<Owed<Waker>>) {
+    if let Some(Owed(waker)) = waiter {
+        waker.wake();
+    }
+}
+
+#[partial]
+#[unconfined]
+pub(crate) fn call_all(givers: Givers<Waker>) {
+    let Givers(mut givers) = givers;
+    while let Some(waker) = givers.take_up_to(u128::MAX) {
+        waker.wake();
+    }
+}

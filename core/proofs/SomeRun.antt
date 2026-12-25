@@ -1,0 +1,347 @@
+-- The witness: worker 0 gets a job and runs it. Then each worker in turn takes six steps: it finds nothing, gives up,
+-- sleeps, is told that all is over, wakes, and stops.
+from Rattle.async_core.specs.Shelves use NoneWaits
+from Rattle.async_core.specs.Stealing use set
+from Rattle.async_core.specs.Workers use
+    Act, Can, IsRun, Moves, Phase, SomeRunExists, Step, World, acts, asleep, closes, ends, finds, finds_none, gives_up,
+    holding, looking, pushes, runs, searching, sleeps, stopped, tired, wakes
+from Rattle.async_core.types use shelf-Shelf as Shelf
+from RattleGenerated.Prelude use None, Option, Some, ⊤, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Prim.Native.Nat use suc, zero
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
+
+abbrev queue : List ⊤ → Option ⊤ → Bool → Shelf ⊤ ⊤
+queue jobs sleeper is_over = record { jobs = jobs; sleeper = sleeper; is_over = is_over }
+
+-- Those before worker i have this, worker i has its own, and the later ones have that.
+at : {A : Type 0} → (before own after : A) → (i : ℕ) → ℕ → A
+at before own after i = λ w. cond (ltb w i) before (cond (eqb w i) own after)
+
+at_set : {A : Type 0} (before old new after : A) (i w : ℕ) → at before new after i w ≡ set (at before old after i) i new w
+unfolding at
+at_set before old new after i w = grind
+
+at_next : {A : Type 0} (before old after : A) (i w : ℕ)
+    → at before after after (suc i) w ≡ set (at before old after i) i before w
+unfolding at
+at_next before old after i w = grind
+
+at_own : {A : Type 0} (before own after : A) (i : ℕ) → at before own after i i ≡ own
+unfolding at
+at_own before own after i = grind
+
+world : Shelf ⊤ ⊤ → Phase ⊤ → ℕ → World ⊤ ⊤
+world shelf phase i = record {
+  shelf = at (queue [] None true) shelf (queue [] None false) i;
+  phase = at stopped phase looking i;
+}
+
+worlds_from : (i m : ℕ) → World ⊤ ⊤
+worlds_from i zero = world (queue [] None false) looking i
+worlds_from i (suc zero) = world (queue [] None false) (searching 0) i
+worlds_from i (suc (suc zero)) = world (queue [] None false) tired i
+worlds_from i (suc (suc (suc zero))) = world (queue [] (Some tt) false) asleep i
+worlds_from i (suc (suc (suc (suc zero)))) = world (queue [] None true) asleep i
+worlds_from i (suc (suc (suc (suc (suc zero))))) = world (queue [] None true) looking i
+worlds_from i (suc (suc (suc (suc (suc (suc m)))))) = worlds_from (suc i) m
+
+steps_from : (i m : ℕ) → Step ⊤
+steps_from i zero = acts i (finds_none 0)
+steps_from i (suc zero) = acts i (gives_up 0)
+steps_from i (suc (suc zero)) = acts i sleeps
+steps_from i (suc (suc (suc zero))) = closes i
+steps_from i (suc (suc (suc (suc zero)))) = acts i wakes
+steps_from i (suc (suc (suc (suc (suc zero))))) = acts i ends
+steps_from i (suc (suc (suc (suc (suc (suc m)))))) = steps_from (suc i) m
+
+-- The last step of a worker leaves the queues as they are.
+at_same : {A : Type 0} (before after : A) (i w : ℕ) → at before after after (suc i) w ≡ at before before after i w
+unfolding at
+at_same before after i w = grind
+
+phases : (old new : Phase ⊤) (i : ℕ) → at stopped new looking i ≡ set (at stopped old looking i) i new
+phases old new i = fun_ext (at_set stopped old new looking i)
+
+shelves : (old new : Shelf ⊤ ⊤) (i : ℕ)
+    → at (queue [] None true) new (queue [] None false) i ≡ set (at (queue [] None true) old (queue [] None false) i) i new
+shelves old new i = fun_ext (at_set (queue [] None true) old new (queue [] None false) i)
+
+jobs_own : (it : Shelf ⊤ ⊤) (i : ℕ) → at (queue [] None true) it (queue [] None false) i i ≡ it
+jobs_own it i = at_own (queue [] None true) it (queue [] None false) i
+
+moves_from : (i m : ℕ) → Moves (steps_from i m) (worlds_from i m) (worlds_from i (suc m))
+unfolding steps_from worlds_from world
+moves_from i zero =
+    ((at_own stopped looking looking i, phases looking (searching 0) i), refl,
+      ap (λ s. s.jobs) (jobs_own (queue [] None false) i), ap (λ s. s.is_over) (jobs_own (queue [] None false) i))
+moves_from i (suc zero) = ((at_own stopped (searching 0) looking i, phases (searching 0) tired i), refl)
+moves_from i (suc (suc zero)) =
+    ((at_own stopped tired looking i, phases tired asleep i), (tt, (queue [] (Some tt) false,
+      (ap (λ s. s.jobs) (jobs_own (queue [] None false) i), refl,
+        sym (ap (λ s. s.is_over) (jobs_own (queue [] None false) i)), refl),
+      shelves (queue [] None false) (queue [] (Some tt) false) i)))
+moves_from i (suc (suc (suc zero))) =
+    ((queue [] None true, (sym (ap (λ s. s.jobs) (jobs_own (queue [] (Some tt) false) i)), refl, refl),
+      shelves (queue [] (Some tt) false) (queue [] None true) i), refl)
+moves_from i (suc (suc (suc (suc zero)))) =
+    ((at_own stopped asleep looking i, phases asleep looking i), refl,
+      ap (λ s. s.sleeper) (jobs_own (queue [] None true) i))
+moves_from i (suc (suc (suc (suc (suc zero))))) =
+    ((at_own stopped looking looking i, fun_ext (at_next stopped looking looking i)),
+      fun_ext (at_same (queue [] None true) (queue [] None false) i),
+      ap (λ s. s.jobs) (jobs_own (queue [] None true) i), ap (λ s. s.is_over) (jobs_own (queue [] None true) i))
+moves_from i (suc (suc (suc (suc (suc (suc m)))))) = moves_from (suc i) m
+
+-- What is true of the three is true of each worker's.
+choose : {A : Type 0} (P : A → Type 0) (a b : A) (c : Bool) → P a → P b → P (cond c a b)
+choose P a b true first _ = first
+choose P a b false _ second = second
+
+all_at : {A : Type 0} (P : A → Type 0) (before own after : A) → P before → P own → P after
+    → (i w : ℕ) → P (at before own after i w)
+unfolding at
+all_at P before own after b o a i w =
+    choose P before (cond (eqb w i) own after) (ltb w i) b (choose P own after (eqb w i) o a)
+
+Fine : Shelf ⊤ ⊤ → Type 0
+Fine it = NoneWaits it.jobs it.sleeper it.is_over
+
+fine_at : (own : Shelf ⊤ ⊤) → Fine own → (i w : ℕ) → Fine (at (queue [] None true) own (queue [] None false) i w)
+unfolding Fine
+fine_at own fine = all_at Fine (queue [] None true) own (queue [] None false) (inl refl) fine (inl refl)
+
+open_fine : Fine (queue [] None false)
+unfolding Fine
+open_fine = inl refl
+
+sleeps_fine : Fine (queue [] (Some tt) false)
+unfolding Fine
+sleeps_fine = inr (refl, refl)
+
+over_fine : Fine (queue [] None true)
+unfolding Fine
+over_fine = inl refl
+
+waits_from : (i m w : ℕ) → Fine ((worlds_from i m).shelf w)
+unfolding worlds_from world
+waits_from i zero = fine_at (queue [] None false) open_fine i
+waits_from i (suc zero) = waits_from i zero
+waits_from i (suc (suc zero)) = waits_from i zero
+waits_from i (suc (suc (suc zero))) = fine_at (queue [] (Some tt) false) sleeps_fine i
+waits_from i (suc (suc (suc (suc zero)))) = fine_at (queue [] None true) over_fine i
+waits_from i (suc (suc (suc (suc (suc zero))))) = fine_at (queue [] None true) over_fine i
+waits_from i (suc (suc (suc (suc (suc (suc m)))))) = waits_from (suc i) m
+
+-- The turn of worker i + d comes six steps later for each worker before it.
+turns : ℕ → ℕ
+turns zero = zero
+turns (suc d) = suc (suc (suc (suc (suc (suc (turns d))))))
+
+turn_comes : (i d : ℕ) → steps_from i (turns d) ≡ acts (i + d) (finds_none 0)
+unfolding turns steps_from
+turn_comes i zero = ap (λ w. acts w (finds_none 0)) (let e : i ≡ i + 0 = omega in e)
+turn_comes i (suc d) = turn_comes (suc i) d ∙ ap (λ w. acts w (finds_none 0)) (let e : suc i + d ≡ i + suc d = omega in e)
+
+Acts_soon : ℕ → ℕ → ℕ → Type 0
+Acts_soon i m w = (k : ℕ) × (act : Act ⊤) × (steps_from i (m + k) ≡ acts w act)
+
+turns_from_six : (d : ℕ) → (k : ℕ) × (turns (suc d) ≡ 6 + k)
+unfolding turns
+turns_from_six d = (turns d, omega)
+
+three : (w i : ℕ) → (w < i) ⊎ ((w ≡ i) ⊎ (i < w))
+three w i = elim (dec_lt w i) [
+    | yes before ↦ inl before
+    | no late ↦ elim (dec_lt i w) [
+        | yes after ↦ inr (inr after)
+        | no early ↦ inr (inl omega)
+      ]
+  ]
+
+at_before : {A : Type 0} (before own after : A) (i w : ℕ) → w < i → at before own after i w ≡ before
+unfolding at
+at_before before own after i w is = grind
+
+-- A later worker looks in the end, if step m is one of the six of worker i.
+later : (i m w : ℕ) → m < 6 → i < w → Acts_soon i m w
+unfolding Acts_soon
+later i m w is_near is_later =
+    let far : (k : ℕ) × (turns (suc (w - suc i)) ≡ 6 + k) = turns_from_six (w - suc i) in
+    let there : turns (suc (w - suc i)) ≡ m + (turns (suc (w - suc i)) - m) = (let e = far.1 in omega) in
+    (turns (suc (w - suc i)) - m, finds_none 0,
+      subst (λ n. steps_from i n ≡ acts w (finds_none 0)) there
+        (turn_comes i (suc (w - suc i)) ∙ ap (λ v. acts v (finds_none 0)) (let e : i + suc (w - suc i) ≡ w = omega in e)))
+
+now : (i m j k : ℕ) (act : Act ⊤) → j ≡ m + k → steps_from i j ≡ acts i act → (w : ℕ) → w ≡ i → Acts_soon i m w
+unfolding Acts_soon
+now i m j k act is comes w same =
+    (k, act, subst (λ n. steps_from i n ≡ acts w act) is (comes ∙ ap (λ v. acts v act) (sym same)))
+
+-- Those before worker i have stopped, and one after it gets its turn. So just worker i is left to look at.
+others : (i m w : ℕ) (own : Phase ⊤) (shelf : Shelf ⊤ ⊤) → m < 6 → Can (at stopped own looking i w) shelf
+    → (w ≡ i → Acts_soon i m w) → Acts_soon i m w
+others i m w own shelf is_near can mine = elim (three w i) [
+    | inl before ↦ absurd (subst (λ p. Can p shelf) (at_before stopped own looking i w before) can)
+    | inr (inl same) ↦ mine same
+    | inr (inr after) ↦ later i m w is_near after
+  ]
+
+none_some : {A : Type 0} (a : A) → Some a ≡ None → ⊥
+none_some a e = cc only e
+
+six_more : (i m w : ℕ) → Acts_soon (suc i) m w → Acts_soon i (suc (suc (suc (suc (suc (suc m)))))) w
+unfolding Acts_soon steps_from
+six_more i m w (k, act, comes) =
+    (k, act, subst (λ n. steps_from i n ≡ acts w act)
+      (let e : suc (suc (suc (suc (suc (suc (m + k)))))) ≡ suc (suc (suc (suc (suc (suc m))))) + k = omega in e) comes)
+
+-- With its bell there, worker i sleeps until all is over.
+sleeps_on : (i w : ℕ) → w ≡ i
+    → Can (at stopped asleep looking i w) (at (queue [] None true) (queue [] (Some tt) false) (queue [] None false) i w) → ⊥
+sleeps_on i w same can =
+    let own : Can asleep (at (queue [] None true) (queue [] (Some tt) false) (queue [] None false) i i) =
+        subst (λ p. Can p (at (queue [] None true) (queue [] (Some tt) false) (queue [] None false) i i))
+          (at_own stopped asleep looking i)
+          (subst (λ v. Can (at stopped asleep looking i v)
+              (at (queue [] None true) (queue [] (Some tt) false) (queue [] None false) i v)) same can) in
+    none_some tt (sym (ap (λ s. s.sleeper) (at_own (queue [] None true) (queue [] (Some tt) false) (queue [] None false) i)) ∙ own)
+
+fair_from : (i m w : ℕ) → Can ((worlds_from i m).phase w) ((worlds_from i m).shelf w) → Acts_soon i m w
+unfolding worlds_from world steps_from
+fair_from i zero w can = others i 0 w looking _ omega can (now i 0 zero 0 (finds_none 0) omega refl w)
+fair_from i (suc zero) w can = others i 1 w (searching 0) _ omega can (now i 1 (suc zero) 0 (gives_up 0) omega refl w)
+fair_from i (suc (suc zero)) w can = others i 2 w tired _ omega can (now i 2 (suc (suc zero)) 0 sleeps omega refl w)
+fair_from i (suc (suc (suc zero))) w can =
+    others i 3 w asleep _ omega can (λ same. absurd (sleeps_on i w same can))
+fair_from i (suc (suc (suc (suc zero)))) w can =
+    others i 4 w asleep _ omega can (now i 4 (suc (suc (suc (suc zero)))) 0 wakes omega refl w)
+fair_from i (suc (suc (suc (suc (suc zero))))) w can =
+    others i 5 w looking _ omega can (now i 5 (suc (suc (suc (suc (suc zero))))) 0 ends omega refl w)
+fair_from i (suc (suc (suc (suc (suc (suc m)))))) w can = six_more i m w (fair_from (suc i) m w can)
+
+-- Before all that, worker 0 gets a job and runs it.
+given : Shelf ⊤ ⊤ → Phase ⊤ → World ⊤ ⊤
+given shelf phase = world shelf phase 0
+
+worlds_of : ℕ → World ⊤ ⊤
+worlds_of zero = given (queue [] None false) looking
+worlds_of (suc zero) = given (queue (tt ∷ []) None false) looking
+worlds_of (suc (suc zero)) = given (queue [] None false) (holding tt)
+worlds_of (suc (suc (suc n))) = worlds_from 0 n
+
+steps_of : ℕ → Step ⊤
+steps_of zero = pushes 0 tt
+steps_of (suc zero) = acts 0 (finds tt)
+steps_of (suc (suc zero)) = acts 0 (runs tt)
+steps_of (suc (suc (suc n))) = steps_from 0 n
+
+moves_of : (n : ℕ) → Moves (steps_of n) (worlds_of n) (worlds_of (suc n))
+unfolding steps_of worlds_of given world worlds_from
+moves_of zero =
+    (ap (λ s. s.is_over) (jobs_own (queue [] None false) 0),
+      (queue (tt ∷ []) None false, (ap (λ jobs. jobs ++ (tt ∷ [])) (sym (ap (λ s. s.jobs) (jobs_own (queue [] None false) 0))),
+          sym (ap (λ s. s.is_over) (jobs_own (queue [] None false) 0)), refl),
+        shelves (queue [] None false) (queue (tt ∷ []) None false) 0), refl)
+moves_of (suc zero) =
+    ((at_own stopped looking looking 0, phases looking (holding tt) 0),
+      (queue [] None false, (ap (λ s. s.jobs) (jobs_own (queue (tt ∷ []) None false) 0),
+        sym (ap (λ s. s.is_over) (jobs_own (queue (tt ∷ []) None false) 0)),
+        sym (ap (λ s. s.sleeper) (jobs_own (queue (tt ∷ []) None false) 0))),
+      shelves (queue (tt ∷ []) None false) (queue [] None false) 0))
+moves_of (suc (suc zero)) = ((at_own stopped (holding tt) looking 0, phases (holding tt) looking 0), refl)
+moves_of (suc (suc (suc n))) = moves_from 0 n
+
+given_fine : Fine (queue (tt ∷ []) None false)
+unfolding Fine
+given_fine = inl refl
+
+waits_of : (n w : ℕ) → Fine ((worlds_of n).shelf w)
+unfolding worlds_of given world
+waits_of zero = fine_at (queue [] None false) open_fine 0
+waits_of (suc zero) = fine_at (queue (tt ∷ []) None false) given_fine 0
+waits_of (suc (suc zero)) = fine_at (queue [] None false) open_fine 0
+waits_of (suc (suc (suc n))) = waits_from 0 n
+
+Acts_later : ℕ → ℕ → Type 0
+Acts_later n w = (k : ℕ) × (act : Act ⊤) × (steps_of (n + k) ≡ acts w act)
+
+later_or_now : (w : ℕ) → Acts_soon 0 0 w
+unfolding steps_from
+later_or_now zero = now 0 0 zero 0 (finds_none 0) omega refl 0 refl
+later_or_now (suc w) = later 0 0 (suc w) omega omega
+
+-- It acts after the first three steps, as each worker does.
+after_three : (n w : ℕ) → n < 3 → Acts_later n w
+unfolding Acts_later Acts_soon steps_of worlds_from world
+after_three n w is_early =
+    let soon : Acts_soon 0 0 w = later_or_now w in
+    let (k, act, comes) = soon in
+    (3 - n + k, act, subst (λ m. steps_of m ≡ acts w act)
+      (let e : suc (suc (suc (0 + k))) ≡ n + (3 - n + k) = omega in e) comes)
+
+three_more : (n w : ℕ) → Acts_soon 0 n w → Acts_later (suc (suc (suc n))) w
+unfolding Acts_later Acts_soon steps_of
+three_more n w (k, act, comes) =
+    (k, act, subst (λ m. steps_of m ≡ acts w act) (let e : suc (suc (suc (n + k))) ≡ suc (suc (suc n)) + k = omega in e) comes)
+
+all_look : (w : ℕ) → at stopped (let l : Phase ⊤ = looking in l) looking 0 w ≡ looking
+unfolding at
+all_look w = grind
+
+starts_of : (w : ℕ) → (worlds_of 0).phase w ≡ looking
+unfolding worlds_of given world
+starts_of w = all_look w
+
+
+fair_of : (n w : ℕ) → Can ((worlds_of n).phase w) ((worlds_of n).shelf w) → Acts_later n w
+unfolding worlds_of
+fair_of zero w _ = after_three 0 w omega
+fair_of (suc zero) w _ = after_three 1 w omega
+fair_of (suc (suc zero)) w _ = after_three 2 w omega
+fair_of (suc (suc (suc n))) w can = three_more n w (fair_from 0 n w can)
+
+-- Once worker 0 is told that all is over, its queue is closed and empty for good.
+Shut : Shelf ⊤ ⊤ → Type 0
+Shut it = (it.jobs ≡ []) × (it.is_over ≡ true)
+
+shut_before : (own : Shelf ⊤ ⊤) (i : ℕ) → 0 < i → Shut (at (queue [] None true) own (queue [] None false) i 0)
+unfolding Shut
+shut_before own i is = subst (λ s. (s.jobs ≡ []) × (s.is_over ≡ true)) (sym (at_before _ own _ i 0 is)) (refl, refl)
+
+shut_from : (i m : ℕ) → 0 < i → Shut ((worlds_from i m).shelf 0)
+unfolding worlds_from world
+shut_from i zero is = shut_before _ i is
+shut_from i (suc zero) is = shut_before _ i is
+shut_from i (suc (suc zero)) is = shut_before _ i is
+shut_from i (suc (suc (suc zero))) is = shut_before _ i is
+shut_from i (suc (suc (suc (suc zero)))) is = shut_before _ i is
+shut_from i (suc (suc (suc (suc (suc zero))))) is = shut_before _ i is
+shut_from i (suc (suc (suc (suc (suc (suc m)))))) _ = shut_from (suc i) m omega
+
+shut_own : Shut (at (queue [] None true) (queue [] None true) (queue [] None false) 0 0)
+unfolding Shut
+shut_own = subst (λ s. (s.jobs ≡ []) × (s.is_over ≡ true)) (sym (at_own _ (queue [] None true) _ 0)) (refl, refl)
+
+shut_of : (k : ℕ) → Shut ((worlds_of (suc (suc (suc (suc (suc (suc (suc k)))))))).shelf 0)
+unfolding worlds_of worlds_from world
+shut_of zero = shut_own
+shut_of (suc zero) = shut_own
+shut_of (suc (suc k)) = shut_from 1 k omega
+
+shut_at : (k : ℕ) → Shut ((worlds_of (7 + k)).shelf 0)
+shut_at k = subst (λ n. Shut ((worlds_of n).shelf 0))
+    (let e : suc (suc (suc (suc (suc (suc (suc k)))))) ≡ 7 + k = omega in e) (shut_of k)
+
+pub some_run_exists : SomeRunExists
+unfolding worlds_of steps_of given world Fine Acts_later Shut
+some_run_exists = (worlds_of, steps_of, record {
+    starts = starts_of;
+    moves = moves_of;
+    none_waits = waits_of;
+    is_fair = fair_of;
+  }, (0, 0, refl), (7, 0, (shut_of 0).1, λ k. (shut_at k).0))

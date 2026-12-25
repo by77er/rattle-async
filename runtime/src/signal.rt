@@ -10,19 +10,10 @@
 //! });
 //! ```
 
-use crate::executor::Shared;
-use crate::net::{Watched, would_block};
-use crate::reactor::answer;
-use async_core::sources::Side;
+use crate::source::Source;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::linux;
-use std::sync::Arc;
 
 pub use std::signal::{Signal, Signals};
-
-/// `FIONBIO`, which makes a read that would wait fail instead.
-const FIONBIO: u32 = 0x5421;
 
 /// Subscribes to `SIGTERM` and `SIGINT`, the usual requests to stop. Until it is read, a signal stays pending and
 /// does nothing else, so the program no longer ends by itself on Ctrl-C.
@@ -35,36 +26,15 @@ pub fn stop_requests() -> io::Result<Signals> {
     Signals::new(&[Signal::Terminate, Signal::Interrupt])
 }
 
-/// Signals that tasks wait for. Made by [`crate::Handle::signals`].
-#[derive(Drop)]
-pub struct SignalStream(Watched<Signals>);
+/// Signals that tasks wait for: a [`Source`] like any other. Made by [`crate::Handle::signals`].
+pub type SignalStream = Source<Signals>;
 
-impl SignalStream {
-    #[partial]
-    #[unconfined]
-    pub(crate) fn new(shared: Arc<Shared>, signals: Signals) -> io::Result<SignalStream> {
-        // The reactor reports only changes, so a read has to be able to find nothing without waiting.
-        let on: [u8; 4] = [1, 0, 0, 0];
-        let descriptor = signals.as_raw_fd().cast_unsigned();
-        if descriptor > 0x7fff_ffff {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        }
-        answer(linux::ioctl_fionbio(descriptor, FIONBIO, Some(&on)))?;
-        Ok(SignalStream(Watched::new(shared, signals)?))
-    }
-
+impl Source<Signals> {
     /// Waits for the next signal, and takes it. One that was sent before is taken at once. One that is sent again while
     /// it is pending comes only once. Of several that are pending, Linux gives the lowest number first.
     #[partial]
     #[unconfined]
     pub async fn next(&mut self) -> io::Result<Signal> {
-        loop {
-            self.0.clear(Side::Read);
-            let result = self.0.socket.wait();
-            if !would_block(&result) {
-                return result;
-            }
-            self.0.ready(Side::Read).await;
-        }
+        self.read_with(|signals| signals.wait()).await
     }
 }

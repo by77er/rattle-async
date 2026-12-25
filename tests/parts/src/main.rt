@@ -1,0 +1,389 @@
+//! The kit, with our runtime and with an executor of ten lines, and descriptors that the runtime has no type for. Each
+//! check names what it tests, and a failed one ends the program with 1.
+
+#![targets("x86_64-linux")]
+
+use async_kit::channel::{Closed, Receiver, Sender, channel};
+use async_kit::threads::Threads;
+use rattle_async::source::{ReadHalf, WriteHalf};
+use rattle_async::time::timeout;
+use rattle_async::{Handle, Runtime};
+use std::fs::File;
+use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::os::unix::net::UnixStream;
+use std::pin::pin;
+use std::println;
+use std::process;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::vec;
+use std::vec::Vec;
+
+#[partial]
+#[unconfined]
+fn check(name: &str, holds: bool) {
+    if !holds {
+        println!("FAILED: {name}");
+        process::exit(1);
+    }
+    println!("ok: {name}");
+}
+
+#[partial]
+#[unconfined]
+fn start(threads: usize) -> Runtime {
+    match Runtime::new(threads) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            println!("can't start the runtime: {error}");
+            process::exit(1)
+        }
+    }
+}
+
+// ---- Descriptors
+
+#[partial]
+#[unconfined]
+async fn echo_udp(handle: Handle, socket: UdpSocket, count: u32) -> bool {
+    let Ok(mut socket) = handle.watch(socket) else {
+        return false;
+    };
+    for _ in 0..count {
+        let mut buffer = [0u8; 16];
+        let Ok((size, from)) = socket.read_with(|socket| socket.recv_from(&mut buffer)).await else {
+            return false;
+        };
+        if socket.write_with(|socket| socket.send_to(&buffer[..size], from)).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+#[partial]
+#[unconfined]
+async fn ask_udp(handle: Handle, socket: UdpSocket, address: SocketAddr, count: u32) -> bool {
+    let Ok(mut socket) = handle.watch(socket) else {
+        return false;
+    };
+    for index in 0..count {
+        let question = index.to_le_bytes();
+        let mut answer = [0u8; 16];
+        if socket.write_with(|socket| socket.send_to(&question, address)).await.is_err() {
+            return false;
+        }
+        match socket.read_with(|socket| socket.recv_from(&mut answer)).await {
+            Ok((4, from)) if from == address && answer[..4] == question => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[partial]
+#[unconfined]
+fn udp() {
+    let runtime = start(2);
+    let handle = runtime.handle().clone();
+    let here = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let (Ok(one), Ok(two)) = (UdpSocket::bind(here), UdpSocket::bind(here)) else {
+        return check("two UDP sockets", false);
+    };
+    let Ok(address) = one.local_addr() else {
+        return check("a UDP socket has an address", false);
+    };
+    let echo = handle.spawn(echo_udp(handle.clone(), one, 2000));
+    let ask = handle.spawn(ask_udp(handle.clone(), two, address, 2000));
+    check("UDP, with the library's own socket", ask.wait() == Ok(true) && echo.wait() == Ok(true));
+}
+
+#[partial]
+#[unconfined]
+async fn pour(mut half: WriteHalf<UnixStream>, total: usize) -> bool {
+    let bytes = vec![7u8; 10_000];
+    let mut written = 0;
+    while written < total {
+        let size = (total - written).min(bytes.len());
+        match half.write(&bytes[..size]).await {
+            Ok(count) => written += count,
+            Err(_) => return false,
+        }
+    }
+    half.get().shutdown(std::net::Shutdown::Write).is_ok()
+}
+
+#[partial]
+#[unconfined]
+async fn drink(mut half: ReadHalf<UnixStream>) -> usize {
+    let mut buffer = vec![0u8; 10_000];
+    let mut total = 0;
+    loop {
+        match half.read(&mut buffer).await {
+            Ok(0) | Err(_) => return total,
+            Ok(count) => total += count,
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn unix() {
+    let runtime = start(4);
+    let handle = runtime.handle().clone();
+    let Ok((left, right)) = UnixStream::pair() else {
+        return check("a pair of Unix sockets", false);
+    };
+    let (Ok(left), Ok(right)) = (handle.watch(left), handle.watch(right)) else {
+        return check("the reactor takes Unix sockets", false);
+    };
+    let (left_in, left_out) = left.split();
+    let (right_in, right_out) = right.split();
+    let total = 5_000_000;
+    let pours = (handle.spawn(pour(left_out, total)), handle.spawn(pour(right_out, total)));
+    let drinks = (handle.spawn(drink(left_in)), handle.spawn(drink(right_in)));
+    check("Unix sockets, both ways at once, a task for each half",
+        drinks.0.wait() == Ok(total) && drinks.1.wait() == Ok(total) && pours.0.wait() == Ok(true) && pours.1.wait() == Ok(true));
+    let refused = match File::open("/proc/self/exe") {
+        Ok(file) => handle.watch(file).is_err(),
+        Err(_) => false,
+    };
+    check("a file on a disk is refused", refused);
+    // A task gives its result a moment before it is off the list.
+    let mut tries = 0;
+    while !handle.is_idle() && tries < 1000 {
+        thread::sleep(Duration::from_millis(1));
+        tries += 1;
+    }
+    check("nothing is left in the reactor", handle.is_idle());
+}
+
+// ---- The channel
+
+#[partial]
+#[unconfined]
+async fn send_all(mut sender: Sender<(u32, u32)>, who: u32, count: u32) -> bool {
+    for index in 0..count {
+        let mut item = Some((who, index));
+        if sender.send(&mut item).await.is_err() || item.is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether each sender's items came in order, and how many there were.
+#[partial]
+#[unconfined]
+async fn take_all(mut receiver: Receiver<(u32, u32)>, senders: usize) -> (bool, u32) {
+    let mut next = vec![0u32; senders];
+    let mut total = 0;
+    while let Some((who, index)) = receiver.next().await {
+        if next[who as usize] != index {
+            return (false, total);
+        }
+        next[who as usize] += 1;
+        total += 1;
+    }
+    (true, total)
+}
+
+#[partial]
+#[unconfined]
+async fn send_late(handle: Handle, mut sender: Sender<u32>, item: u32) -> Option<u32> {
+    let mut item = Some(item);
+    let _ = timeout(&handle, Duration::from_millis(20), sender.send(&mut item)).await;
+    item
+}
+
+#[partial]
+#[unconfined]
+fn channels() {
+    let runtime = start(4);
+    let handle = runtime.handle().clone();
+    for room in [0, 1, 8, 1000] {
+        let (sender, receiver) = channel(room);
+        let mut tasks = Vec::new();
+        for who in 0..8 {
+            tasks.push(handle.spawn(send_all(sender.clone(), who, 5000)));
+        }
+        drop(sender);
+        let taker = handle.spawn(take_all(receiver, 8));
+        check("every item comes once, in order", taker.wait() == Ok((true, 40_000)));
+        while let Some(task) = tasks.pop() {
+            check_quietly("a sender ends well", task.wait() == Ok(true));
+        }
+    }
+    let (sender, mut receiver) = channel(1);
+    check("there is room for one", sender.try_send(1).is_ok() && sender.try_send(2) == Err(2));
+    let late = handle.spawn(send_late(handle.clone(), sender.clone(), 3));
+    check("a send that gives up keeps its item", late.wait() == Ok(Some(3)));
+
+    // Twenty wait for room, and half of them are canceled at the moment when there is some.
+    let mut waiting = Vec::new();
+    for _ in 0..20 {
+        waiting.push(handle.spawn(send_all_to(sender.clone())));
+    }
+    drop(sender);
+    thread::sleep(Duration::from_millis(20));
+    let taking = handle.spawn(async move {
+        let mut count = 0;
+        while receiver.next().await.is_some() {
+            count += 1;
+        }
+        count
+    });
+    for task in waiting.iter().step_by(2) {
+        task.cancel();
+    }
+    let count = taking.wait().unwrap_or(0);
+    check("a canceled sender takes no wake-up with it", count >= 11 && count <= 21);
+
+    // One worker, and a task that never has to wait for its channel.
+    let single = start(1);
+    let handle = single.handle().clone();
+    let busy = handle.spawn(async {
+        let (sender, mut receiver) = channel(1);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            let _ = sender.try_send(1);
+            let _ = receiver.next().await;
+        }
+    });
+    let start_of_sleep = Instant::now();
+    let _ = handle.spawn(handle.sleep(Duration::from_millis(20))).wait();
+    check("a channel that always has an item lets the other tasks run", start_of_sleep.elapsed() < Duration::from_millis(200));
+    let _ = busy.wait();
+
+    let (mut sender, receiver) = channel::<u32>(1);
+    drop(receiver);
+    check("a sender hears that the receiver is gone", runtime.run(async move {
+        let mut item = Some(5);
+        sender.send(&mut item).await == Err(Closed) && item == Some(5)
+    }) == Ok(true));
+}
+
+#[partial]
+#[unconfined]
+fn check_quietly(name: &str, holds: bool) {
+    if !holds {
+        check(name, false);
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn send_all_to(mut sender: Sender<u32>) {
+    let mut item = Some(9);
+    let _ = sender.send(&mut item).await;
+}
+
+// ---- Threads
+
+#[partial]
+#[unconfined]
+fn threads() {
+    let runtime = start(1);
+    let handle = runtime.handle().clone();
+    let pool = Threads::new(4);
+    let (now, most) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let mut answers = Vec::new();
+    let begin = Instant::now();
+    for index in 0..40u64 {
+        let (now, most) = (now.clone(), most.clone());
+        answers.push(pool.run(move || {
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(10));
+            now.fetch_sub(1, Ordering::SeqCst);
+            index
+        }));
+    }
+    let timer = handle.spawn({
+        let handle = handle.clone();
+        async move {
+            let start = Instant::now();
+            handle.sleep(Duration::from_millis(20)).await;
+            start.elapsed() < Duration::from_millis(60)
+        }
+    });
+    let sum = runtime.run(async move {
+        let mut sum = 0;
+        while let Some(answer) = answers.pop() {
+            sum += answer.await.unwrap_or(1000);
+        }
+        sum
+    });
+    check("work that blocks gives its answers", sum == Ok(780));
+    check("in four threads at once, and never more", most.load(Ordering::SeqCst) == 4);
+    check("so none was idle while work waited", begin.elapsed() < Duration::from_millis(250));
+    check("the runtime's only worker went on meanwhile", timer.wait() == Ok(true));
+    let mut rounds = 0;
+    for round in 0..3000u64 {
+        rounds += runtime.run(pool.run(move || round)).ok().and_then(|it| it.ok()).unwrap_or(0) - round + 1;
+    }
+    check("a thread that sleeps is called each time", rounds == 3000);
+    let text = runtime.run(pool.run(|| std::fs::read_to_string("/proc/self/stat").is_ok()));
+    check("a file is read", text == Ok(Ok(true)));
+
+    let slow = Threads::new(1);
+    let (first, second) = (slow.run(|| thread::sleep(Duration::from_millis(300))), slow.run(|| ()));
+    thread::sleep(Duration::from_millis(20));
+    let begin = Instant::now();
+    drop(slow);
+    check("work that hasn't begun is dropped at the end", matches!(runtime.run(second), Ok(Err(_))));
+    check("and nobody waits for the rest", begin.elapsed() < Duration::from_millis(200));
+    check("which still gives its answer", runtime.run(first) == Ok(Ok(())));
+}
+
+// ---- Another executor
+
+#[derive(Drop)]
+struct Unpark(thread::Thread);
+
+impl Wake for Unpark {
+    #[partial]
+    #[unconfined]
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Polls the future in this thread until it is ready.
+#[partial]
+#[unconfined]
+fn block_on<F: Future + Drop>(future: F) -> F::Output {
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        thread::park();
+    }
+}
+
+#[partial]
+#[unconfined]
+fn alone() {
+    let (sender, receiver) = channel(3);
+    let sending = thread::spawn(move || block_on(send_all(sender, 0, 20_000)));
+    check("the channel works with no runtime at all", block_on(take_all(receiver, 1)) == (true, 20_000) && sending.join());
+    let pool = Threads::new(2);
+    check("and so do the threads", block_on(pool.run(|| 7)) == Ok(7));
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    udp();
+    unix();
+    channels();
+    threads();
+    alone();
+    println!("all is well");
+}

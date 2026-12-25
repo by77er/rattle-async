@@ -1,0 +1,36 @@
+-- What two futures in one task give.
+from Rattle.async_kit.types use Done, First, Runs, Second, select-Either as Either, select-Stage as Stage
+from RattleGenerated.Prelude use Lift, None, Option, Pending, Poll, Ready, Some, ◌≡◌
+from std.Bool use Bool, true
+
+-- While it is pending, both are. Its output is one that the future it names gave, by that future's own rules.
+abbrev pub Selects {𝓁} : {A B X Y : Type 0} → (A → A → Poll X → Type 𝓁) → (B → B → Poll Y → Type 𝓁)
+    → (first first' : A) → (second second' : B) → Poll (Either X Y) → Type 𝓁
+Selects one other first first' second second' Pending = one first first' Pending × other second second' Pending
+Selects one other first first' second second' (Ready (First output)) = one first first' (Ready output)
+Selects one other first first' second second' (Ready (Second output)) = other second second' (Ready output)
+
+-- One of the two in a `join`: it has gone on from there to here. It is done at an output that it gave, which then stays.
+abbrev pub Goes {𝓁} : {A X : Type 0} → (A → A → Poll X → Type 𝓁) → (start now : Stage A X) → Type 𝓁
+Goes one (Runs first) (Runs last) = one first last Pending
+Goes {A} one (Runs first) (Done (Some output)) = (last : A) × one first last (Ready output)
+Goes one (Runs first) (Done None) = Lift {0, 𝓁} ⊥
+Goes one (Done before) (Done output) = Lift {0, 𝓁} (output ≡ before)
+Goes one (Done before) (Runs last) = Lift {0, 𝓁} ⊥
+
+-- It gives both outputs, each that of its own future.
+abbrev pub Joins {𝓁} : {A B X Y : Type 0} → (A → A → Poll X → Type 𝓁) → (B → B → Poll Y → Type 𝓁)
+    → (first first' : Stage A X) → (second second' : Stage B Y) → Poll (X × Y) → Type 𝓁
+Joins one other first first' second second' Pending = Goes one first first' × Goes other second second'
+Joins one other first first' second second' (Ready (x, y)) =
+    Goes one first (Done (Some x)) × Goes other second (Done (Some y))
+
+-- A step of one of them leaves it further on. When the step says that it is done, it is.
+abbrev pub Steps {𝓁} : {A X : Type 0} → (A → A → Poll X → Type 𝓁) → Bool → (old new : Stage A X) → Type 𝓁
+Steps {A} {X} one is_done old new =
+    ((start : Stage A X) → Goes one start old → Goes one start new)
+    × (is_done ≡ true → ((start : Stage A X) × Goes one start new) × ((output : Option X) × (new ≡ Done output)))
+
+abbrev pub HasDone : {A X : Type 0} → Stage A X → Option X → Type 0
+HasDone (Done output) result = result ≡ output
+HasDone (Runs _) result = result ≡ None

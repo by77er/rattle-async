@@ -1,0 +1,271 @@
+-- The witness: worker 0 never comes back. The sentry sees the seat lie there, finds worker 0 awake, and calls worker 1,
+-- which from then on takes the seat and gives it back, for ever.
+from Rattle.async_core.specs.Sentry use
+    BySentry, CanGoOn, Duty, Guarded, IsFree, IsRun, Moves, Next, SomeHeldUpRunExists, Step, World, asks, calling, dozes,
+    gets_up, hits, leaves, lies_down, misses, posted, resting, sees, visits, wakes
+from Rattle.async_core.specs.Stealing use set
+from Rattle.async_core.specs.Watching use Role, rests, up, watches
+from Rattle.async_core.types use Dozes, Rests, Up, seat-Desk as Desk, seat-Nap as Nap
+from RattleGenerated.Prelude use None, Some, ⊤, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌⊎◌
+from Prim.Native.Nat use suc, zero
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
+
+desk_of : (has_seat is_stale : Bool) → Nap ⊤ → Desk ⊤
+desk_of has_seat is_stale sentry =
+    record { has_seat = has_seat; is_stale = is_stale; sentry = sentry; is_over = false }
+
+one_asleep : ℕ → Role ⊤
+one_asleep zero = up
+one_asleep (suc _) = rests
+
+one_awake : ℕ → Role ⊤
+one_awake = set one_asleep 1 up
+
+one_watches : ℕ → Role ⊤
+one_watches = set one_awake 1 (watches tt)
+
+all_there : ℕ → Bool
+all_there zero = false
+all_there (suc _) = true
+
+one_called : ℕ → Bool
+one_called = set all_there 1 false
+
+world : Bool → Bool → Nap ⊤ → (ℕ → Role ⊤) → (ℕ → Bool) → Duty → World ⊤ ⊤
+world has_seat is_stale sentry role bell duty =
+    record { desk = desk_of has_seat is_stale sentry; role = role; bell = bell; duty = duty }
+
+-- Four worlds and four steps that go round.
+round_worlds : ℕ → World ⊤ ⊤
+round_worlds zero = world true false Up one_awake one_called (posted 0)
+round_worlds (suc zero) = world false false Up one_watches one_called (posted 0)
+round_worlds (suc (suc zero)) = world false false (Rests tt) one_watches one_called (resting 0)
+round_worlds (suc (suc (suc zero))) = world true false Up one_awake one_called (resting 0)
+round_worlds (suc (suc (suc (suc n)))) = round_worlds n
+
+round_steps : ℕ → Step
+round_steps zero = visits 1
+round_steps (suc zero) = lies_down
+round_steps (suc (suc zero)) = leaves 1
+round_steps (suc (suc (suc zero))) = gets_up
+round_steps (suc (suc (suc (suc n)))) = round_steps n
+
+worlds_of : ℕ → World ⊤ ⊤
+worlds_of zero = world true false Up one_asleep all_there (posted 0)
+worlds_of (suc zero) = world true true (Dozes tt) one_asleep all_there (posted 0)
+worlds_of (suc (suc zero)) = world true false (Dozes tt) one_asleep all_there (calling 0 2)
+worlds_of (suc (suc (suc zero))) = world true false (Dozes tt) one_asleep all_there (calling 1 1)
+worlds_of (suc (suc (suc (suc zero)))) = world true false (Dozes tt) one_asleep one_called (posted 0)
+worlds_of (suc (suc (suc (suc (suc zero))))) = world true false (Dozes tt) one_awake one_called (posted 0)
+worlds_of (suc (suc (suc (suc (suc (suc zero)))))) = world false false (Dozes tt) one_watches one_called (posted 0)
+worlds_of (suc (suc (suc (suc (suc (suc (suc n))))))) = round_worlds (suc (suc n))
+
+steps_of : ℕ → Step
+steps_of zero = dozes
+steps_of (suc zero) = sees
+steps_of (suc (suc zero)) = misses
+steps_of (suc (suc (suc zero))) = hits
+steps_of (suc (suc (suc (suc zero)))) = wakes 1
+steps_of (suc (suc (suc (suc (suc zero))))) = visits 1
+steps_of (suc (suc (suc (suc (suc (suc zero)))))) = lies_down
+steps_of (suc (suc (suc (suc (suc (suc (suc n))))))) = round_steps (suc (suc n))
+
+back : (k : ℕ) → one_awake k ≡ set one_watches 1 up k
+unfolding one_asleep one_awake one_watches
+back k = grind
+
+round_moves : (n : ℕ) → Moves 2 (round_steps n) (round_worlds n) (round_worlds (suc n))
+unfolding round_steps round_worlds world desk_of one_asleep one_awake one_watches
+round_moves zero = (refl, refl, refl, (Some tt, ((refl, refl), refl, refl, refl), refl))
+round_moves (suc zero) =
+    (record { next = 0; of = 2 }, record { next = 0; of = 2 }, refl, refl, (refl, refl), (refl, refl, refl, refl, refl))
+round_moves (suc (suc zero)) = (refl, refl, (tt, refl, (refl, (λ never. never), refl), fun_ext back))
+round_moves (suc (suc (suc zero))) = (0, refl, refl, (refl, refl), refl, (λ never. never))
+round_moves (suc (suc (suc (suc n)))) = round_moves n
+
+moves_of : (n : ℕ) → Moves 2 (steps_of n) (worlds_of n) (worlds_of (suc n))
+unfolding steps_of worlds_of round_worlds world desk_of all_there one_called one_asleep one_awake one_watches
+moves_of zero =
+    (record { next = 0; of = 2 }, record { next = 0; of = 2 }, refl, refl, (refl, refl),
+      (refl, refl, refl, (λ _. refl), (λ never. never), refl))
+moves_of (suc zero) =
+    (record { next = 0; of = 2 }, record { next = 0; of = 2; left = 2 }, refl, refl, refl, (refl, refl),
+      (refl, refl, refl, refl, refl, refl, refl, (λ never. never), refl))
+moves_of (suc (suc zero)) = (0, 2, refl, inr (1, refl), refl, (refl, refl), refl)
+moves_of (suc (suc (suc zero))) = (1, 1, refl, refl, refl, refl, refl, refl)
+moves_of (suc (suc (suc (suc zero)))) = (refl, refl, refl, refl, refl, refl)
+moves_of (suc (suc (suc (suc (suc zero))))) = (refl, refl, refl, (Some tt, ((refl, refl), refl, refl, refl), refl))
+moves_of (suc (suc (suc (suc (suc (suc zero)))))) =
+    (record { next = 0; of = 2 }, record { next = 0; of = 2 }, refl, refl, (refl, refl), (refl, refl, refl, refl, refl))
+moves_of (suc (suc (suc (suc (suc (suc (suc n))))))) = round_moves (suc (suc n))
+
+round_guarded : (n : ℕ) → Guarded (round_worlds n).desk.has_seat (round_worlds n).desk.sentry
+unfolding round_worlds world desk_of
+round_guarded zero = λ never. absurd never
+round_guarded (suc zero) = λ never. absurd never
+round_guarded (suc (suc zero)) = λ _. refl
+round_guarded (suc (suc (suc zero))) = λ never. absurd never
+round_guarded (suc (suc (suc (suc n)))) = round_guarded n
+
+guarded_of : (n : ℕ) → Guarded (worlds_of n).desk.has_seat (worlds_of n).desk.sentry
+unfolding worlds_of world desk_of
+guarded_of zero = λ never. absurd never
+guarded_of (suc zero) = λ never. absurd never
+guarded_of (suc (suc zero)) = λ never. absurd never
+guarded_of (suc (suc (suc zero))) = λ never. absurd never
+guarded_of (suc (suc (suc (suc zero)))) = λ never. absurd never
+guarded_of (suc (suc (suc (suc (suc zero))))) = λ never. absurd never
+guarded_of (suc (suc (suc (suc (suc (suc zero)))))) = λ never. absurd never
+guarded_of (suc (suc (suc (suc (suc (suc (suc n))))))) = round_guarded (suc (suc n))
+
+round_range : (n : ℕ) → Next (round_worlds n).duty < 2
+unfolding round_worlds world
+round_range zero = omega
+round_range (suc zero) = omega
+round_range (suc (suc zero)) = omega
+round_range (suc (suc (suc zero))) = omega
+round_range (suc (suc (suc (suc n)))) = round_range n
+
+range_of : (n : ℕ) → Next (worlds_of n).duty < 2
+unfolding worlds_of world
+range_of zero = omega
+range_of (suc zero) = omega
+range_of (suc (suc zero)) = omega
+range_of (suc (suc (suc zero))) = omega
+range_of (suc (suc (suc (suc zero)))) = omega
+range_of (suc (suc (suc (suc (suc zero))))) = omega
+range_of (suc (suc (suc (suc (suc (suc zero)))))) = omega
+range_of (suc (suc (suc (suc (suc (suc (suc n))))))) = round_range (suc (suc n))
+
+-- No worker sleeps without its bell, but for worker 1 in the moment after it was called.
+all_belled : (w : ℕ) → one_asleep w ≡ rests → all_there w ≡ false → ⊥
+unfolding one_asleep all_there
+all_belled zero sleeps _ = cc only sleeps
+all_belled (suc w) _ bell = cc only bell
+
+awake_belled : (w : ℕ) → one_awake w ≡ rests → one_called w ≡ false → ⊥
+unfolding one_awake one_called one_asleep all_there
+awake_belled zero sleeps _ = cc only sleeps
+awake_belled (suc zero) sleeps _ = cc only sleeps
+awake_belled (suc (suc w)) _ bell = grind only bell
+
+watches_belled : (w : ℕ) → one_watches w ≡ rests → one_called w ≡ false → ⊥
+unfolding one_watches one_awake one_called one_asleep all_there
+watches_belled zero sleeps _ = cc only sleeps
+watches_belled (suc zero) sleeps _ = cc only sleeps
+watches_belled (suc (suc w)) _ bell = grind only bell
+
+round_belled : (n w : ℕ) → (round_worlds n).role w ≡ rests → (round_worlds n).bell w ≡ false → ⊥
+unfolding round_worlds world
+round_belled zero = awake_belled
+round_belled (suc zero) = watches_belled
+round_belled (suc (suc zero)) = watches_belled
+round_belled (suc (suc (suc zero))) = awake_belled
+round_belled (suc (suc (suc (suc n)))) = round_belled n
+
+called_one : (w : ℕ) → one_asleep w ≡ rests → one_called w ≡ false → w ≡ 1
+unfolding one_asleep one_called all_there
+called_one zero sleeps _ = absurd (cc only sleeps)
+called_one (suc zero) _ _ = refl
+called_one (suc (suc w)) _ bell = absurd (grind only bell)
+
+wakes_of : (n w : ℕ) → (worlds_of n).role w ≡ rests → (worlds_of n).bell w ≡ false → (k : ℕ) × (steps_of (n + k) ≡ wakes w)
+unfolding worlds_of steps_of world
+wakes_of zero w sleeps bell = absurd (all_belled w sleeps bell)
+wakes_of (suc zero) w sleeps bell = absurd (all_belled w sleeps bell)
+wakes_of (suc (suc zero)) w sleeps bell = absurd (all_belled w sleeps bell)
+wakes_of (suc (suc (suc zero))) w sleeps bell = absurd (all_belled w sleeps bell)
+wakes_of (suc (suc (suc (suc zero)))) w sleeps bell =
+    (0, subst (λ m. steps_of m ≡ wakes w) (let e : suc (suc (suc (suc zero))) ≡ 4 + 0 = omega in e)
+      (ap wakes (sym (called_one w sleeps bell))))
+wakes_of (suc (suc (suc (suc (suc zero))))) w sleeps bell = absurd (awake_belled w sleeps bell)
+wakes_of (suc (suc (suc (suc (suc (suc zero)))))) w sleeps bell = absurd (watches_belled w sleeps bell)
+wakes_of (suc (suc (suc (suc (suc (suc (suc n))))))) w sleeps bell = absurd (round_belled (suc (suc n)) w sleeps bell)
+
+-- A step that comes one or two later, or now.
+sentry_soon : (n j k : ℕ) → j ≡ n + k → BySentry (steps_of j) → (i : ℕ) × BySentry (steps_of (n + i))
+sentry_soon n j k is comes = (k, subst (λ m. BySentry (steps_of m)) is comes)
+
+round_sentry : (n : ℕ) → BySentry (round_steps n) ⊎ BySentry (round_steps (suc n))
+unfolding round_steps
+round_sentry zero = inr tt
+round_sentry (suc zero) = inl tt
+round_sentry (suc (suc zero)) = inr tt
+round_sentry (suc (suc (suc zero))) = inl tt
+round_sentry (suc (suc (suc (suc n)))) = round_sentry n
+
+goes_of : (n : ℕ) → (k : ℕ) × BySentry (steps_of (n + k))
+unfolding steps_of
+goes_of zero = sentry_soon 0 zero 0 omega tt
+goes_of (suc zero) = sentry_soon 1 (suc zero) 0 omega tt
+goes_of (suc (suc zero)) = sentry_soon 2 (suc (suc zero)) 0 omega tt
+goes_of (suc (suc (suc zero))) = sentry_soon 3 (suc (suc (suc zero))) 0 omega tt
+goes_of (suc (suc (suc (suc zero)))) = sentry_soon 4 (suc (suc (suc (suc (suc (suc zero)))))) 2 omega tt
+goes_of (suc (suc (suc (suc (suc zero))))) = sentry_soon 5 (suc (suc (suc (suc (suc (suc zero)))))) 1 omega tt
+goes_of (suc (suc (suc (suc (suc (suc zero)))))) = sentry_soon 6 (suc (suc (suc (suc (suc (suc zero)))))) 0 omega tt
+goes_of (suc (suc (suc (suc (suc (suc (suc n))))))) = elim (round_sentry (suc (suc n))) [
+    | inl here ↦ sentry_soon _ (suc (suc (suc (suc (suc (suc (suc n))))))) 0 omega here
+    | inr soon ↦ sentry_soon _ (suc (suc (suc (suc (suc (suc (suc (suc n)))))))) 1 omega soon
+  ]
+
+round_free : (n : ℕ) → (round_worlds n).role 1 ≡ up → (round_steps n ≡ visits 1) ⊎ (round_steps (suc n) ≡ visits 1)
+unfolding round_worlds round_steps world one_watches
+round_free zero _ = inl refl
+round_free (suc zero) awake = absurd (cc only awake)
+round_free (suc (suc zero)) awake = absurd (cc only awake)
+round_free (suc (suc (suc zero))) _ = inr refl
+round_free (suc (suc (suc (suc n)))) awake = round_free n awake
+
+visit_soon : (n j k : ℕ) → j ≡ n + k → steps_of j ≡ visits 1
+    → (i : ℕ) × ((steps_of (n + i) ≡ visits 1) ⊎ ((sleeps : Bool) × (steps_of (n + i) ≡ asks 1 sleeps)))
+visit_soon n j k is comes = (k, inl (subst (λ m. steps_of m ≡ visits 1) is comes))
+
+free_of : IsFree 2 worlds_of steps_of 1
+unfolding worlds_of steps_of world one_asleep one_watches
+free_of zero awake = absurd (cc only awake)
+free_of (suc zero) awake = absurd (cc only awake)
+free_of (suc (suc zero)) awake = absurd (cc only awake)
+free_of (suc (suc (suc zero))) awake = absurd (cc only awake)
+free_of (suc (suc (suc (suc zero)))) awake = absurd (cc only awake)
+free_of (suc (suc (suc (suc (suc zero))))) _ = visit_soon 5 (suc (suc (suc (suc (suc zero))))) 0 omega refl
+free_of (suc (suc (suc (suc (suc (suc zero)))))) awake = absurd (cc only awake)
+free_of (suc (suc (suc (suc (suc (suc (suc n))))))) awake = elim (round_free (suc (suc n)) awake) [
+    | inl here ↦ visit_soon _ (suc (suc (suc (suc (suc (suc (suc n))))))) 0 omega here
+    | inr soon ↦ visit_soon _ (suc (suc (suc (suc (suc (suc (suc (suc n)))))))) 1 omega soon
+  ]
+
+-- Worker 0 never comes to the desk again.
+Away : Step → Type 0
+Away step = (step ≡ visits 0 → ⊥) × ((sleeps : Bool) → step ≡ asks 0 sleeps → ⊥)
+
+round_away : (n : ℕ) → Away (round_steps n)
+unfolding round_steps Away
+round_away zero = ((λ e. grind only e), (λ _ e. cc only e))
+round_away (suc zero) = ((λ e. cc only e), (λ _ e. cc only e))
+round_away (suc (suc zero)) = ((λ e. cc only e), (λ _ e. cc only e))
+round_away (suc (suc (suc zero))) = ((λ e. cc only e), (λ _ e. cc only e))
+round_away (suc (suc (suc (suc n)))) = round_away n
+
+away_of : (n : ℕ) → Away (steps_of n)
+unfolding steps_of Away
+away_of zero = ((λ e. cc only e), (λ _ e. cc only e))
+away_of (suc zero) = ((λ e. cc only e), (λ _ e. cc only e))
+away_of (suc (suc zero)) = ((λ e. cc only e), (λ _ e. cc only e))
+away_of (suc (suc (suc zero))) = ((λ e. cc only e), (λ _ e. cc only e))
+away_of (suc (suc (suc (suc zero)))) = ((λ e. cc only e), (λ _ e. cc only e))
+away_of (suc (suc (suc (suc (suc zero))))) = ((λ e. grind only e), (λ _ e. cc only e))
+away_of (suc (suc (suc (suc (suc (suc zero)))))) = ((λ e. cc only e), (λ _ e. cc only e))
+away_of (suc (suc (suc (suc (suc (suc (suc n))))))) = round_away (suc (suc n))
+
+pub some_held_up_run_exists : SomeHeldUpRunExists
+unfolding worlds_of world desk_of one_asleep all_there Away
+some_held_up_run_exists = (worlds_of, steps_of, record {
+    starts = refl;
+    moves = moves_of;
+    guarded = guarded_of;
+    in_range = range_of;
+    wakes_up = wakes_of;
+    goes_on = λ n _. goes_of n;
+  }, free_of, (refl, refl, refl), away_of)

@@ -1,0 +1,99 @@
+//! What the sentry may do next.
+//!
+//! A worker that waits for events wakes the tasks that they are for, gives the seat back, and runs them. If one of them
+//! computes for long and the other workers sleep, nobody looks for events. The sentry is a thread that runs no task, so
+//! none can hold it up. Now and then it goes to the desk. If it finds the seat there twice in a row, and nobody has taken
+//! it in between, it wakes a worker that sleeps, which will then come for the seat: `EventsAreCollectedAnyway` in
+//! `specs/Sentry.antt`.
+//!
+//! None of these values has a `Drop`, and no other crate can make one but the first `Post`. So the compiler refuses a
+//! sentry that forgets where it was, or that sees the seat lie there and calls nobody.
+
+ghost { from Rattle.async_core.types use Hit, Miss, Over };
+ghost { from Rattle.async_core.specs.Sentry use after };
+ghost { from Rattle.async_core.specs.Shelves use Called as TookBell };
+
+use crate::shelf::{Owed, Shelf};
+
+/// The sentry has to go to the desk. It remembers which worker's turn it is to be called.
+pub struct Post {
+    pub(crate) next: usize,
+    pub(crate) of: usize,
+    ghost is_one: { next < of },
+}
+
+/// The sentry sleeps until the seat comes back.
+pub struct Resting {
+    pub(crate) next: usize,
+    pub(crate) of: usize,
+    ghost is_one: { next < of },
+}
+
+/// The sentry has to call a worker that sleeps. It tries each once at most, beginning with this one.
+pub struct Round {
+    pub(crate) next: usize,
+    pub(crate) of: usize,
+    pub(crate) left: usize,
+    ghost is_one: { next < of },
+    ghost some_left: { 0 < left },
+}
+
+/// What came of the call of one worker.
+pub enum Called<B> {
+    /// It slept, and the caller has to ring its bell.
+    Hit(Post, Owed<B>),
+    Miss(Round),
+    /// None of them sleeps.
+    Over(Post),
+}
+
+fn next_after(worker: usize, of: usize) -> usize
+    requires { worker < of }
+    ensures { (result ≡ after of worker) × (result < of) }
+{
+    if worker + 1 < of { worker + 1 } else { 0 }
+}
+
+impl Post {
+    /// The sentry of this many workers, of which there has to be one.
+    pub fn new(workers: usize) -> Post
+        requires { 0 < workers }
+        ensures { (result.next ≡ 0) × (result.of ≡ workers) }
+    {
+        Post { next: 0, of: workers }
+    }
+}
+
+impl Round {
+    /// Whose bell to take now.
+    pub fn next(&self) -> usize
+        ensures { (result ≡ self.now.next) × (result < self.now.of) }
+    {
+        self.next
+    }
+
+    /// Takes the bell of the worker whose turn it is, from its queue. If it was awake, the next one's turn comes at once,
+    /// until each has had one. If it slept, the next one's turn comes another time.
+    pub fn call<J, B>(self, shelf: &mut Shelf<J, B>) -> Called<B>
+        ensures step { TookBell shelf.old shelf.new }
+        ensures turn {
+            elim result [
+                | Hit post owed ↦
+                    (shelf.old.sleeper ≡ Some owed.field-0) × (post.next ≡ after self.of self.next) × (post.of ≡ self.of)
+                | Miss round ↦
+                    (shelf.old.sleeper ≡ None) × (round.next ≡ after self.of self.next) × (round.of ≡ self.of)
+                    × (round.left + 1 ≡ self.left)
+                | Over post ↦
+                    (shelf.old.sleeper ≡ None) × (post.next ≡ after self.of self.next) × (post.of ≡ self.of) × (self.left ≡ 1)
+            ]
+        }
+    {
+        let Round { next, of, left } = self;
+        let next = next_after(next, of);
+        match shelf.take_bell() {
+            Some(bell) => Called::Hit(Post { next, of }, bell),
+            None if left > 1 => Called::Miss(Round { next, of, left: left - 1 }),
+            None => Called::Over(Post { next, of }),
+        }
+    }
+}

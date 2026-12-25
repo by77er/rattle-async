@@ -3,6 +3,7 @@
 #![targets("x86_64-linux")]
 
 use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::os::fd::AsRawFd;
 use std::os::linux;
 use std::os::unix::net::UnixStream;
@@ -50,10 +51,16 @@ fn epoll() -> u32 {
 #[partial]
 #[unconfined]
 fn add(epoll: u32, socket: &UnixStream, flags: u32, id: u64) -> isize {
+    add_number(epoll, socket.as_raw_fd() as u32, flags, id)
+}
+
+#[partial]
+#[unconfined]
+fn add_number(epoll: u32, descriptor: u32, flags: u32, id: u64) -> isize {
     let mut entry = [0u8; 12];
     entry[..4].copy_from_slice(&flags.to_le_bytes());
     entry[4..].copy_from_slice(&id.to_le_bytes());
-    linux::epoll_ctl_add(epoll, 1, socket.as_raw_fd() as u32, Some(&entry))
+    linux::epoll_ctl_add(epoll, 1, descriptor, Some(&entry))
 }
 
 /// The flags and the number of each event.
@@ -105,6 +112,46 @@ fn fill(mut socket: &UnixStream) -> usize {
         total += count;
     }
     total
+}
+
+/// A socket that begins to connect to this address, and doesn't wait.
+#[partial]
+#[unconfined]
+fn begin(address: SocketAddrV4) -> u32 {
+    let socket = linux::socket(2, 1 | 0x800 | 0x8_0000, 0) as u32;
+    let mut bytes = [0u8; 16];
+    bytes[..2].copy_from_slice(&2u16.to_le_bytes());
+    bytes[2..4].copy_from_slice(&address.port().to_be_bytes());
+    bytes[4..8].copy_from_slice(&address.ip().octets());
+    let _ = linux::connect(socket, Some(&bytes), 16);
+    socket
+}
+
+#[partial]
+#[unconfined]
+fn connections() {
+    let poll = epoll();
+    let Ok(listener) = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))) else {
+        println!("no listener");
+        process::exit(1)
+    };
+    let _ = listener.set_nonblocking(true);
+    let Ok(SocketAddr::V4(address)) = listener.local_addr() else {
+        process::exit(1)
+    };
+    let _ = add_number(poll, listener.as_raw_fd() as u32, ALL, 1);
+    check("E11 a listener with no visitor is silent", wait(poll, 0).is_empty());
+    for round in 0..2u64 {
+        let _ = add_number(poll, begin(address), ALL, 10 + round);
+        let mut events = wait(poll, 1000);
+        events.append(&mut wait(poll, 20));
+        check("E11 a connection is news to its listener, even if older ones wait", has(&events, IN, 1));
+        check("E11 and to who connects: it can write", has(&events, OUT, 10 + round));
+    }
+    drop(listener);
+    let _ = wait(poll, 20);
+    let _ = add_number(poll, begin(address), ALL, 20);
+    check("E11 so is a refusal", has(&wait(poll, 1000), OUT, 20));
 }
 
 #[partial]
@@ -182,5 +229,7 @@ fn main() {
         }
     }
     check("E10 events beyond the buffer wait for the next call", seen.iter().all(|count| *count == 1));
+
+    connections();
     println!("the kernel does all that the reactor assumes");
 }
