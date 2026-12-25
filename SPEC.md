@@ -30,10 +30,16 @@ keeps that snapshot unchanged. Every step advances the inner future according to
 a ready result comes from that future. The constructor `scope` preserves the supplied future. `scope_call` takes
 the precondition of the function that makes the future and promises its postcondition for the wrapped future.
 
-[`Work`](runtime/src/task.rt) owns a reference to the snapshot taken when the task is spawned. The worker gives its
-thread a weak reference only while it runs the job. A nested scope does the same while making or polling a
-future. Each guard keeps the previous view on the stack and restores it before the enclosing call returns. A
-thread's slot never owns a user's value. The value travels with the job when it is queued again or stolen.
+[`Shared::spawn`](runtime/src/executor.rt) captures the active value before it queues the future. With a value,
+[`pin_for_task`](runtime/src/context.rt) pins the reporting future and its snapshot together in one box.
+Without one, it pins the reporting future directly. The worker loop starts on a fresh thread and runs one
+job at a time. Every scoped poll restores the previous view before the next job runs. This lets an unscoped
+task skip context installation. An explicit `detached` scope still has to mask its caller's value.
+
+The snapshot travels with the pinned future when a worker steals its job. It contains a strong owner and a
+weak view. A poll lends the view to the worker and takes it back when the guard restores the previous view.
+This avoids changing the reference count on every poll. The proof preserves the strong owner. As with any
+thread-local access, taking back the correct weak view depends on the behavior of the thread's slot.
 
 The library gives no contract connecting one access to a thread local with the next. As with the budget, the
 argument that a child sees its parent's value relies on the thread keeping what it wrote. Type lookup, the

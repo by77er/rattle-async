@@ -7,7 +7,7 @@
 
 use async_core::lock::Lock;
 use crate::reactor::Reactor;
-use crate::task::{Boxed, Job, Queue, Task, Woken};
+use crate::task::{Job, Queue, Task, Woken};
 use async_core::crew;
 use async_core::place;
 use async_core::seat::Check;
@@ -15,6 +15,7 @@ use async_core::sentry::{Called, Post, Resting, Round};
 use async_core::shelf::{Asleep, Bell, Done, Haul, Held, Next, Owed, Ready, Rest, Risen, Search, Shelf, Spare, Tired, Turn};
 use async_core::state::Finished;
 use async_core::tasks::{Emptied, Open, Tasks};
+use std::future::Future;
 use std::hint;
 use std::mem;
 use std::sync::Arc;
@@ -266,7 +267,11 @@ impl Shared {
     /// If the runtime is shutting down, this drops the future at once.
     #[partial]
     #[unconfined]
-    pub(crate) fn spawn(self: &Arc<Self>, future: Boxed) -> Option<Arc<Task>> {
+    pub(crate) fn spawn<F>(self: &Arc<Self>, future: F) -> Option<Arc<Task>>
+    where
+        F: Future<Output = ()> + Send + Drop + 'static,
+    {
+        let future = crate::context::pin_for_task(future);
         let home = self.lists.fetch_add(1, Ordering::Relaxed) % self.workers.len();
         let job = Job::new(home, future, self);
         let task = job.task.clone();

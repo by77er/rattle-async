@@ -170,8 +170,15 @@ async fn interleaved(handle: Handle) {
             });
         }).await;
         check("the set's owner stays outside", current::<u64>().is_none());
+        // This member has no wrapper. It relies on the preceding poll restoring the worker.
+        tasks.spawn(async {
+            for _ in 0..32 {
+                check("a plain task sees no neighbor's value", current::<u64>().is_none());
+                yield_now().await;
+            }
+        });
     }
-    for _ in 0..128 {
+    for _ in 0..256 {
         check("a set member finished", tasks.next().await == Some(Ok(())));
     }
     check("the set is empty", tasks.next().await.is_none());

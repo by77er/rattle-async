@@ -2,7 +2,6 @@
 
 ghost { from Rattle.async_core.specs.Stages use IsToken, running, scheduled };
 
-use crate::context;
 use crate::executor::Shared;
 use async_core::lock::Lock;
 use crate::turns;
@@ -21,7 +20,6 @@ pub(crate) type Boxed = PinBox<dyn Future<Output = ()> + Send + Drop>;
 pub(crate) struct Work {
     pub(crate) future: Boxed,
     waker: Waker,
-    inherited: context::Snapshot,
 }
 
 /// A task. Its work is in the state while it waits, and otherwise in the task's one `Job`. It is its own waker, so
@@ -94,8 +92,7 @@ impl Job {
         let queue: Arc<dyn Queue> = shared.clone();
         let task = Arc::new(Task { state: Lock::new(state), home, id: AtomicU64::new(0), queue });
         let waker = Waker::from(task.clone());
-        let inherited = context::capture();
-        Job { task, work: Work { future, waker, inherited }, token }
+        Job { task, work: Work { future, waker }, token }
     }
 
     /// Polls the task once, or drops its future if it is canceled. The job comes back if the task is still ready.
@@ -103,7 +100,6 @@ impl Job {
     #[unconfined]
     pub(crate) fn run(self, shared: &Shared) -> Option<Woken> {
         let Job { task, mut work, token } = self;
-        let _restore = context::enter(&work.inherited);
         let turn = task.state.with(move |state| requires { IsToken scheduled state.old.mine token } total_if { ⊤ } panics_only_if { ⊥ } { state.begin(token) });
         let finished = match turn {
             Ok(token) => {

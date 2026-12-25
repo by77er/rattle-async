@@ -10,7 +10,6 @@ use crate::turns::may_begin;
 use async_core::group::{Group, Outcome};
 use async_core::lock::Lock;
 use async_core::shelf::Owed;
-use std::boxed::Box;
 use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -73,7 +72,7 @@ impl<T: Send + Drop + 'static> TaskSet<T> {
             return;
         };
         let member = Member { tasks: self.tasks.clone(), id: Some(id) };
-        if let Some(task) = self.shared.spawn(Box::pin(belong(future, member))) {
+        if let Some(task) = self.shared.spawn(belong(future, member)) {
             let _over = self.tasks.with(move |tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.attach(id, task) });
         }
     }

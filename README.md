@@ -41,7 +41,8 @@ let answer = reply.await; // Ok(Some(41)) if the task ran to completion
 worker or outlives its parent. There is one value at a time. A nested scope hides the previous value and restores it
 after each poll. `current::<T>()` gives `None` outside a scope or for the wrong type. Use a small struct for several
 fields. The value has to be `Any + Copy + Send + Sync`. Each scope with a value allocates one `Arc`. A task
-inherits a reference to it. Polling installs a weak reference without allocating.
+inherits a reference to it in the same box as its future. A scoped poll lends the worker a weak reference.
+A task spawned outside a scope checks for a value once at spawn. Its polls do no context work.
 
 Use `context::detached(future)` to poll with no value. To start independent work without retaining the parent's
 snapshot, call `spawn` **inside** that scope. A future's destructor can run outside its scope. Keep any value needed

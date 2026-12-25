@@ -55,7 +55,7 @@ context-impl-Future-for-Scoped-F-poll-returns generics known =
               (known.poll.ensures.advances start.future before.1));
       can_finish = λ output is.
           let found = known.poll.ensures.can_finish output is in
-          (record { value = known.args.self.new.value; future = found.0 },
+          (record { value = known.args.self.new.value; view = known.args.self.new.view; future = found.0 },
             (refl, subst (λ now. reaches found.0 now known.poll.result) same found.1));
       waits = λ _ _. refl;
     }
