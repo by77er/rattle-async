@@ -4,7 +4,7 @@ A small async runtime for [Rattle](https://github.com/anthropics/rattle), a lang
 
 It is built around its proofs, and it steals work: each worker has a queue of its own, and one that runs out takes half of another's. There is no lock-free code. What the proofs need and what is only for speed are kept apart, so a bad guess about whom to wake or where to steal can cost time, but can't lose or starve a task.
 
-**Documentation:** [`rattle_async`](https://by77er.github.io/rattle-doc/rattle_async/0.1.0/rattle_async/) · [`async_core`](https://by77er.github.io/rattle-doc/rattle_async/0.1.0/async_core/), made by [rattle-doc](https://github.com/by77er/rattle-doc): each item's contract and whether it is proved.
+**Published 0.1.0 documentation** [`rattle_async`](https://by77er.github.io/rattle-doc/rattle_async/0.1.0/rattle_async/) · [`async_core`](https://by77er.github.io/rattle-doc/rattle_async/0.1.0/async_core/), made by [rattle-doc](https://github.com/by77er/rattle-doc): each item's contract and whether it is proved.
 
 ```rust
 #[partial]
@@ -21,6 +21,37 @@ async fn serve(handle: Handle) -> io::Result<()> {
 [examples/echo](examples/echo/src/main.rt) is the whole program.
 
 This is a research project. It is not official, not affiliated with Anthropic, and not meant for production.
+
+## A value for a job
+
+A service can give a request a value that its tasks can read. `scope_call` makes the future under that value, then
+installs it for each poll. Use `scope(value, future)` if the future is already made.
+
+```rust
+use rattle_async::context::{current, scope_call};
+
+let reply = scope_call(41u64, move || {
+    let worker = handle.spawn(async { current::<u64>() });
+    async move { worker.await }
+});
+let answer = reply.await; // Ok(Some(41)) if the task ran to completion
+```
+
+`spawn`, `spawn_any` and a task set's `spawn` inherit what is active when called, even if the task runs on a different
+worker or outlives its parent. There is one value at a time. A nested scope hides the previous value and restores it
+after each poll. `current::<T>()` gives `None` outside a scope or for the wrong type. Use a small struct for several
+fields. The value has to be `Any + Copy + Send + Sync`. Each scope with a value allocates one `Arc`. A task
+inherits a reference to it in the same box as its future. A scoped poll lends the worker a weak reference.
+A task spawned outside a scope checks for a value once at spawn. Its polls do no context work.
+
+Use `context::detached(future)` to poll with no value. To start independent work without retaining the parent's
+snapshot, call `spawn` **inside** that scope. A future's destructor can run outside its scope. Keep any value needed
+for cleanup in the future itself.
+
+The [example](examples/context/src/main.rt) starts a child while the service builds its response. Run it with
+`bazel run //examples/context`. The [tests](tests/context/src/main.rt) move a suspended future across threads, interleave tasks on the same worker and
+cancel work before and after its first poll. [SPEC.md](SPEC.md#job-context) distinguishes the poll proof from the
+runtime checks.
 
 ## What is proved
 
@@ -76,23 +107,23 @@ There are no axioms, no starred clauses and no skipped goals. The tests and the 
 
 ### Do the proofs say anything?
 
-`tests/mutations.py` breaks the code in 146 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
+`tests/mutations.py` breaks the code in 147 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
 
 ## Building
 
 It needs [Rattle](https://github.com/anthropics/rattle) at commit [3237c1496](https://github.com/anthropics/rattle/commit/3237c1496), with its compiler built at `build/rattle`, in `../ext/rattle/rattle`. For another place, add `--override_module=rattle=/path/to/rattle/rattle`.
 
 ```sh
-bazel build //core:async_core //kit:async_kit //runtime:rattle_async //examples/echo:echo   # with every proof
-bazel test //tests/...                                                      # the kernel, a stress test, fairness, edges, signals, the kit, and small whole programs
+bazel build //core:async_core //kit:async_kit //runtime:rattle_async //examples/echo //examples/context   # with every proof
+bazel test //tests/...                                                      # the kernel, stress, job contexts, fairness, edges, signals, the kit, and small whole programs
 tests/mutations.py                                                          # the broken versions
 ```
 
 To use it from another Bazel module:
 
 ```starlark
-bazel_dep(name = "rattle_async", version = "0.1.0")
-git_override(module_name = "rattle_async", remote = "https://github.com/by77er/rattle-async.git", tag = "v0.1.0")  # or a newer release
+bazel_dep(name = "rattle_async", version = "0.2.0")
+git_override(module_name = "rattle_async", remote = "https://github.com/by77er/rattle-async.git", tag = "v0.2.0")  # or a newer release
 ```
 
 and `@rattle_async//runtime:rattle_async` in a target's `deps`.

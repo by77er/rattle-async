@@ -10,7 +10,6 @@ use crate::turns::may_begin;
 use async_core::lock::Lock;
 use async_core::reply::{Reply, Took};
 use async_core::shelf::Owed;
-use std::boxed::Box;
 use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -64,7 +63,7 @@ impl<T: Send + Drop + 'static> AnyHandle<T> {
     pub(crate) fn start<F: Future<Output = T> + Send + Drop + 'static>(shared: Arc<Shared>, future: F) -> AnyHandle<T> {
         let place = Arc::new(Lock::new(Reply::new()));
         let teller = Teller { place: place.clone() };
-        let task = shared.spawn(Box::pin(telling(future, teller)));
+        let task = shared.spawn(telling(future, teller));
         AnyHandle { place, task, shared }
     }
 

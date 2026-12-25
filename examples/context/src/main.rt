@@ -1,0 +1,41 @@
+//! A service starts work before handing its caller the response future.
+
+#![targets("x86_64-linux")]
+
+use rattle_async::context::{current, scope_call};
+use rattle_async::{Handle, Runtime, yield_now};
+use std::println;
+
+#[derive(Clone, Copy)]
+struct Request {
+    id: u64,
+}
+
+#[partial]
+#[unconfined]
+async fn respond(handle: Handle) {
+    let reply = scope_call(Request { id: 41 }, move || {
+        let child = handle.spawn(async {
+            yield_now().await;
+            current::<Request>()
+        });
+        async move {
+            let Ok(Some(request)) = child.await else {
+                return;
+            };
+            println!("request {}", request.id);
+        }
+    });
+    reply.await;
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let Ok(runtime) = Runtime::new(2) else {
+        println!("could not start the runtime");
+        return;
+    };
+    let handle = runtime.handle().clone();
+    let _ = runtime.run(respond(handle));
+}

@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_binary(
+    name = "context",
+    o3 = True,
+    proved = False,
+    deps = [
+        "//runtime:rattle_async",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "context_test",
+    timeout = "short",
+    srcs = ["//tests:run.sh"],
+    args = ["$(rootpath :context)"],
+    data = [":context"],
+)

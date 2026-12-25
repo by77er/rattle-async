@@ -11,7 +11,6 @@ use crate::any::AnyHandle;
 use crate::set::TaskSet;
 use crate::source::Source;
 use crate::time::{Interval, Sleep, Timeout};
-use std::boxed::Box;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -118,7 +117,7 @@ impl Handle {
         ensures { result.cell.slot.value.first.of.1 ≡ future }
     {
         let (report, cell) = join::pair(&future);
-        let task = self.shared.spawn(Box::pin(join::reporting(future, report)));
+        let task = self.shared.spawn(join::reporting(future, report));
         JoinHandle::new(cell, task, self.shared.clone())
     }
 

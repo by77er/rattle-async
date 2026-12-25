@@ -1,0 +1,154 @@
+//! One immutable value for a job and the tasks it starts.
+//!
+//! A scoped future and a task each own their value. A worker lends it to the code
+//! it polls, then puts the previous one back before polling any other future.
+
+use std::any::Any;
+use std::boxed::Box;
+use std::cell::Cell;
+use std::future::Future;
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
+
+type Snapshot = Option<Arc<dyn Any + Drop + Send + Sync>>;
+type View = Option<Weak<dyn Any + Drop + Send + Sync>>;
+
+std::thread_local! {
+    static ACTIVE: Cell<View> = const { Cell::new(None) };
+}
+
+/// Keep the old view on this thread's stack, never in a future.
+#[must_use]
+struct Restore<'a> {
+    previous: View,
+    borrowed: &'a mut View,
+}
+
+impl Drop for Restore<'_> {
+    #[partial]
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        *self.borrowed = ACTIVE.try_with(move |slot| slot.replace(previous)).unwrap_or(None);
+    }
+}
+
+/// The slot borrows the view only for the duration of this call or poll.
+/// If thread-local storage is unavailable, leave the view with its owner.
+#[partial]
+fn enter(borrowed: &mut View) -> Option<Restore<'_>> {
+    ACTIVE.try_with(move |slot| {
+        let previous = slot.replace(borrowed.take());
+        Restore { previous, borrowed }
+    }).ok()
+}
+
+/// A child takes its own reference before it is queued.
+#[partial]
+fn capture() -> Snapshot {
+    ACTIVE.try_with(|slot| {
+        let view = slot.replace(None);
+        let owner = match &view {
+            Some(weak) => weak.upgrade(),
+            None => None,
+        };
+        slot.set(view);
+        owner
+    }).unwrap_or(None)
+}
+
+/// Make the weak reference once. The future keeps its strong reference
+/// even when it lends the weak one to a worker.
+fn scoped<F: Future + Drop>(owner: Arc<dyn Any + Drop + Send + Sync>, future: F) -> Scoped<F>
+    ensures { result.future ≡ future }
+{
+    let view = Some(Arc::downgrade(&owner));
+    Scoped { value: Some(owner), view, future }
+}
+
+/// Choose the future's layout once at spawn. Without a context the
+/// scheduler polls the original future directly.
+#[partial]
+#[unconfined]
+pub(crate) fn pin_for_task<F>(future: F) -> crate::task::Boxed
+where
+    F: Future<Output = ()> + Send + Drop + 'static,
+{
+    match capture() {
+        Some(owner) => Box::pin(scoped(owner, future)),
+        None => Box::pin(future),
+    }
+}
+
+/// A copy of the active value, or none outside its scope or for a different type.
+#[partial]
+#[unconfined]
+pub fn current<T: Any + Copy>() -> Option<T> {
+    let value = capture()?;
+    Some(*value.as_ref().downcast_ref::<T>()?)
+}
+
+/// Poll the future with this value. It hides any previous value, even of a different type.
+/// A child spawned during a poll keeps the value, even when the scope ends first.
+pub fn scope<T: Any + Copy + Send + Sync, F: Future + Drop>(value: T, future: F) -> Scoped<F>
+    ensures { result.future ≡ future }
+{
+    let shared: Arc<dyn Any + Drop + Send + Sync> = Arc::new(value);
+    scoped(shared, future)
+}
+
+/// Make a future and poll it with one value. A service whose call does work
+/// before returning its future sees the same value in both places.
+#[partial]
+#[unconfined]
+pub fn scope_call<T, M, F>(value: T, make: M) -> Scoped<F>
+where
+    T: Any + Copy + Send + Sync,
+    M: FnOnce() -> F,
+    F: Future + Drop,
+    requires { M-FnOnce.pre make tt }
+    ensures { M-FnOnce.post make tt result.future }
+{
+    let shared: Arc<dyn Any + Drop + Send + Sync> = Arc::new(value);
+    let mut view = Some(Arc::downgrade(&shared));
+    let future = {
+        let _restore = enter(&mut view);
+        make()
+    };
+    Scoped { value: Some(shared), view, future }
+}
+
+/// Poll the future with no active value. Tasks started inside it inherit none.
+pub fn detached<F: Future + Drop>(future: F) -> Scoped<F>
+    ensures { (result.future ≡ future) × (result.value ≡ None) }
+{
+    Scoped { value: None, view: None, future }
+}
+
+/// Made by [`scope`] or [`detached`]. Only the inner future decides what to return.
+#[derive(Drop)]
+#[must_use]
+pub struct Scoped<F> {
+    value: Snapshot,
+    view: View,
+    pin future: F,
+}
+
+impl<F: Future + Drop> Future for Scoped<F> {
+    type Output = F::Output;
+
+    ghost reaches = {
+        λ start now result.
+            (start.value ≡ now.value) × F-Future.reaches start.future now.future result
+    };
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<F::Output> {
+        let _restore = enter(&mut self.view);
+        F::poll(&pin mut self.future, context)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
