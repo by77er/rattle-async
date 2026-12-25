@@ -1,9 +1,18 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Rattle.async_kit.crate.given use async_core-table-Table-is_parametric-goal
+from Rattle.async_kit.crate.given use async_core-table-Table-is_parametric-goal, wait-wait-given
 from Rattle.async_kit.crate.proofs.Filled use same_filled
 from Rattle.std.contracts use collections-btree_map-BTreeMap-read-Hidden
+from RattleGenerated.Prelude use Pending
 from std.Path use ◌∙◌
+
+-- Whoever could be pending before the first poll can be pending now.
+abbrev pub wait-wait {𝓁} : (generics : _) → wait-wait-given {𝓁, _} generics
+wait-wait generics = record {
+  loop-future = λ now.
+      (start : _) → generics.F-Future.reaches start now.args.future Pending
+      → generics.F-Future.reaches start now.future Pending;
+}
 
 pub async_core-table-Table-is_parametric {𝓁} :
     ⦃tree : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄ → async_core-table-Table-is_parametric-goal {𝓁}

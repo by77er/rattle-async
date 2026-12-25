@@ -1,0 +1,59 @@
+//! Waits for a future from a thread that isn't a runtime's.
+
+ghost { from Rattle.async_kit.specs.Waits use Gives };
+
+use async_core::lock::Lock;
+use async_core::nudge::Nudge;
+use std::future::Future;
+use std::sync::{Arc, Condvar};
+use std::task::{Context, Poll, Wake, Waker};
+
+/// It has a place of its own for the wake. `thread::park` wouldn't do, since anything that parks inside of the future's
+/// poll, such as a lock, could take the wake for its own.
+#[derive(Drop)]
+struct Sleeper {
+    nudge: Lock<Nudge>,
+    bell: Condvar,
+}
+
+impl Wake for Sleeper {
+    #[partial]
+    #[unconfined]
+    fn wake(self: Arc<Self>) {
+        self.nudge.with(move |nudge| total_if { ⊤ } panics_only_if { ⊥ } { nudge.leave() });
+        self.bell.notify_all();
+    }
+}
+
+impl Sleeper {
+    #[partial]
+    #[unconfined]
+    fn sleep(&self) {
+        loop {
+            // Whoever wakes after this ends the wait below, and who did before it is seen by `take`.
+            let listener = self.bell.listen();
+            if self.nudge.with(move |nudge| total_if { ⊤ } panics_only_if { ⊥ } { nudge.take() }) {
+                return;
+            }
+            listener.wait();
+        }
+    }
+}
+
+/// Blocks this thread until the future is ready, and gives its output. Only a thread that polls no tasks should call it.
+#[partial]
+#[unconfined]
+pub fn wait<F: Future + Drop>(future: F) -> F::Output
+    ensures { Gives F-Future.reaches future result }
+{
+    let mut future = future;
+    let sleeper = Arc::new(Sleeper { nudge: Lock::new(Nudge::none()), bell: Condvar::new() });
+    let waker = Waker::from(sleeper.clone());
+    let mut context = Context::from_waker(&waker);
+    loop {
+        if let Poll::Ready(output) = F::poll(&pin mut future, &mut context) {
+            return output;
+        }
+        sleeper.sleep();
+    }
+}

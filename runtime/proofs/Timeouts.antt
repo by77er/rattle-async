@@ -1,0 +1,42 @@
+-- What a poll of a `Timeout` shows when its future was ready.
+from RattleGenerated.Prelude use ThisTarget
+
+mod Timeouts ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rattle_async.crate.needs use time-impl-Future-for-Timeout-F-poll-returns-in-Ready-goal
+from Rattle.std.contracts use
+    collections-btree_map-BTreeMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
+    string-String-read-Hidden, sync-arc-object-ArcDyn-read-Hidden, sync-keyed_mutex-KeyedMutex-read-Hidden
+from RattleGenerated.Prelude use Poll, Ready, ◌≡◌
+from std.Path use refl, subst
+
+-- The same poll, with other names for where it ended and what it gave.
+moved {𝓁} : {F Output : Type 0} (reaches : F → F → Poll Output → Type 𝓁) (start seen now : F) (result given : Poll Output)
+    → seen ≡ now
+    → result ≡ given
+    → reaches start seen result
+    → reaches start now given
+moved reaches start seen now result given same is it =
+    subst (λ given. reaches start now given) is (subst (λ now. reaches start now result) same it)
+
+pub time-impl-Future-for-Timeout-F-poll-returns-in-Ready {𝓁} :
+    ⦃text : string-String-read-Hidden {𝓁}⦄
+    → ⦃tree : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃deque : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    → ⦃mutex : sync-keyed_mutex-KeyedMutex-read-Hidden {𝓁}⦄
+    → ⦃dyn : sync-arc-object-ArcDyn-read-Hidden {𝓁}⦄
+    → time-impl-Future-for-Timeout-F-poll-returns-in-Ready-goal {𝓁}
+time-impl-Future-for-Timeout-F-poll-returns-in-Ready generics known =
+    let reaches = generics.F-Future.reaches in
+    record {
+      advances = λ start before.
+          moved reaches start.future known.borrow-poll.new known.args.self.new.future known.poll.result
+            (Ready known.in-Ready.field-0) (grind only known.end-self) known.in-Ready.is
+            (known.poll.ensures.advances start.future before);
+      can_finish = λ _ _.
+          let found = known.poll.ensures.can_finish known.in-Ready.field-0 known.in-Ready.is in
+          (record { future = found.0; sleep = known.args.self.old.sleep },
+            moved reaches found.0 known.borrow-poll.new known.args.self.new.future known.poll.result
+              (Ready known.in-Ready.field-0) (grind only known.end-self) known.in-Ready.is found.1);
+      waits = λ _ _. refl;
+    }

@@ -1,0 +1,36 @@
+//! What a waker leaves for a thread that waits. One that comes before the thread looks is still there when it does.
+
+use std::cell::HasKey;
+
+#[derive(Drop)]
+pub struct Nudge {
+    is_here: bool,
+}
+
+impl HasKey for Nudge {
+    ghost Key = { ⊤ };
+    ghost key = { λ _. tt };
+}
+
+impl Nudge {
+    pub fn none() -> Nudge
+        ensures { result.is_here ≡ false }
+    {
+        Nudge { is_here: false }
+    }
+
+    pub fn leave(&mut self)
+        ensures { self.new.is_here ≡ true }
+    {
+        self.is_here = true;
+    }
+
+    /// Whether there was one. Then it is gone.
+    pub fn take(&mut self) -> bool
+        ensures { (result ≡ self.old.is_here) × (self.new.is_here ≡ false) }
+    {
+        let was_here = self.is_here;
+        self.is_here = false;
+        was_here
+    }
+}

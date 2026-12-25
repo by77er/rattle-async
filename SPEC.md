@@ -82,7 +82,7 @@ The theorem also takes it that nobody pushes to a queue after all is over. Promi
 
 It doesn't say who steals from whom, when, or how much, so no choice of those can starve a task. It needs stolen jobs to go in front of what came to the thief's queue meanwhile. If they went behind, a job could be stolen for ever and never run.
 
-*No poll goes on for ever only because its sockets are always ready.* Each operation on a socket, a timer or a signal asks for a part of the poll's budget first. After 128 of them, one is refused: the task is woken and says that it is pending, so it goes behind the others. `PollsAreBounded` and `NoneIsRefusedEarly` in [Budgets.antt](core/specs/Budgets.antt) hold of every history of [budget.rt](core/src/budget.rt)'s contract. Nothing has been read or written when an operation is refused, so a cancel there loses nothing. A future that isn't the runtime's own, or that computes, isn't counted, and can await `yield_now`. A `timeout` counts its future's operations and not its own timer, so it still ends one that is always ready.
+*No poll goes on for ever only because its sockets are always ready.* Each operation on a socket, a timer or a signal, and each look for the result of a task, asks for a part of the poll's budget first. After 128 of them, one is refused: the task is woken and says that it is pending, so it goes behind the others. `PollsAreBounded` and `NoneIsRefusedEarly` in [Budgets.antt](core/specs/Budgets.antt) hold of every history of [budget.rt](core/src/budget.rt)'s contract. Nothing has been read or written when an operation is refused, so a cancel there loses nothing. A future that isn't the runtime's own, or that computes, isn't counted, and can await `yield_now`. A `timeout` counts its future's operations and not its own timer, so it still ends one that is always ready.
 
 **7. No panic, no deadlock, and an end.**
 
@@ -106,6 +106,8 @@ Each part has its state in one type of `core`, behind one lock, and every call o
 | `cancel::Token` | Once it is set it stays set, everybody who waited comes out in that same step, and nobody waits after it | `NoneWaits` in `Flags.antt`, and `flag.rt` |
 | `Interval` | It ticks at whole multiples of the period after its start. The next tick is the first of those that is still to come, so late ones are left out | `next_tick` in `ticks.rt` |
 | `TaskSet` | Each task comes out once, in the order in which they ended. `None` comes only when no task is left, and nobody waits while there is a result | `Nexts`, `Finishes` and `Waits` in `Groups.antt` |
+| `Handle::sleep`, `Handle::timeout` | Both are due when the duration has passed since the call, however late the first poll is, and never before. The output of a timeout is one that its future gave. The future is asked first, so an output that is there counts, even after the time is up | `deadline` in `ticks.rt`, `TimesOut` in `runtime/specs/Results.antt` |
+| `wait` | Blocks a thread until the future is ready, and gives an output that the future gave. A wake that comes before the thread looks is still there when it does. `wait_next`, `wait_send` and `Answer::wait` are this | `Gives` in `kit/specs/Waits.antt`, `nudge.rt` |
 | `spawn_any` | The handle gives the first thing that the task put in, once | `Fills` and `Takes` in `Replies.antt` |
 | `broadcast`, `watch` | A receiver that asks for item n gets item n, or the exact number of those that it has missed, or waits because n hasn't been sent, or hears that there will be none. The line holds no more than its room | `Hears` in `Casts.antt`, and `cast.rt` |
 | `Reader` | Each byte comes out once and in order. `exact` gives that many bytes. A line ends at the first line feed, and has no more bytes than was asked for | `IsLine` in `Aheads.antt`, `ahead.rt`, and the contract of `exact` |
@@ -117,6 +119,8 @@ What no theorem says of them:
 - **That what is dropped gives back what it had**: a permit, a place in the line, a child token. A type with a `Drop` can't hold a value without one, so `Permit` holds a `Kept` that anybody could drop. This is plain from those few `Drop`s, and tested by thousands of waits that are canceled at any moment.
 - **That a thing in `Threads::wrap` is worked on by one job at a time.** There is no contract for it, and none is needed: there is one value, the job has it while it works, and the borrow checker lets nobody else touch it. The next call waits until it is back. A call that is dropped before its work began doesn't begin it.
 - **That the task's output is what `TaskSet` and `spawn_any` put in.** It is plain from one line of each. Only a `JoinHandle` proves it, since its type knows the future. A `dyn` in a field can't carry such a contract today, so there is no way to turn a `JoinHandle` into a handle without the future's type.
+- **That the clock is read at the call.** It is plain from `Sleep::new`, which `Handle::sleep` and `Handle::timeout` call and which isn't `async`, and tested.
+- **That a future of the kit's own counts toward the runtime's limit.** The kit doesn't know the runtime. Channels, broadcasts and what is built on them have a limit of their own, of the same size. A semaphore with a permit free, or a token that is canceled already, has none.
 - **What the resolver answers** to `Threads::look_up`. It is the library's.
 
 ## What this rests on
@@ -162,6 +166,6 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 
 - After 2^64 - 1 tasks that were started by one worker, that worker refuses more, and `spawn` gives a handle that says `Canceled`.
 - After 2^64 - 1 timers, two timers with the same time may share an entry, and then one of them may not wake.
-- A `JoinHandle::wait` blocks its thread. Called from a task, it can deadlock the runtime, like any other call that blocks.
+- A `JoinHandle::wait`, and the kit's `wait` and what is built on it, block their thread. Called from a task, each can deadlock the runtime, like any other call that blocks.
 - A `Runtime` that one of its own tasks drops cancels every task and doesn't wait for its threads, since one of them is its own.
 - Two tasks can deadlock each other if each awaits the other. The runtime doesn't look for that.

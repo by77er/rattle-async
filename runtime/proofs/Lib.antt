@@ -1,3 +1,5 @@
 pub mod Polls
+pub mod Timeouts
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 pub from Rattle.rattle_async.crate.proofs.Polls use *
+pub from Rattle.rattle_async.crate.proofs.Timeouts use *

@@ -5,8 +5,8 @@
 
 use async_kit::channel::{Closed, Receiver, Sender, channel};
 use async_kit::threads::Threads;
+use async_kit::wait;
 use rattle_async::source::{ReadHalf, WriteHalf};
-use rattle_async::time::timeout;
 use rattle_async::{Handle, Runtime};
 use std::fs::File;
 use std::future::Future;
@@ -196,7 +196,7 @@ async fn take_all(mut receiver: Receiver<(u32, u32)>, senders: usize) -> (bool, 
 #[unconfined]
 async fn send_late(handle: Handle, mut sender: Sender<u32>, item: u32) -> Option<u32> {
     let mut item = Some(item);
-    let _ = timeout(&handle, Duration::from_millis(20), sender.send(&mut item)).await;
+    let _ = handle.timeout(Duration::from_millis(20), sender.send(&mut item)).await;
     item
 }
 
@@ -377,6 +377,94 @@ fn alone() {
     check("and so do the threads", block_on(pool.run(|| 7)) == Ok(7));
 }
 
+// ---- Threads that wait
+
+/// Ready at the second poll. The first one leaves the wake to another thread, and parks this thread itself meanwhile.
+#[derive(Drop)]
+struct Parks {
+    is_over: bool,
+}
+
+impl Future for Parks {
+    type Output = u32;
+
+    #[partial]
+    #[unconfined]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<u32> {
+        if self.is_over {
+            return Poll::Ready(4);
+        }
+        self.is_over = true;
+        let (waker, here) = (context.waker().clone(), thread::current());
+        let waking = thread::spawn(move || {
+            waker.wake();
+            here.unpark();
+        });
+        waking.join();
+        // Takes any permit to go on that is there.
+        thread::park();
+        Poll::Pending
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish(pin self) {}
+}
+
+#[partial]
+#[unconfined]
+fn waiting() {
+    let (sender, mut receiver) = channel(2);
+    let mut threads = Vec::new();
+    for who in 0..4u32 {
+        let mut sender = sender.clone();
+        threads.push(thread::spawn(move || {
+            for index in 0..5000u32 {
+                let mut item = Some((who, index));
+                if sender.wait_send(&mut item).is_err() || item.is_some() {
+                    return false;
+                }
+            }
+            true
+        }));
+    }
+    drop(sender);
+    let mut next = [0u32; 4];
+    let mut ordered = true;
+    while let Some((who, index)) = receiver.wait_next() {
+        ordered = ordered && next[who as usize] == index;
+        next[who as usize] += 1;
+    }
+    let mut sent = true;
+    for thread in threads {
+        sent = thread.join() && sent;
+    }
+    check("threads send and receive through a channel", ordered && sent && next == [5000; 4]);
+
+    let runtime = start(2);
+    let (sender, mut receiver) = channel(1);
+    let sending = runtime.handle().spawn(send_all(sender, 0, 5000));
+    let mut count = 0;
+    while receiver.wait_next().is_some() {
+        count += 1;
+    }
+    check("and so do a task and a thread", count == 5000 && sending.wait() == Ok(true));
+    let (mut sender, receiver) = channel(1);
+    drop(receiver);
+    let mut item = Some(1);
+    check("a thread hears that the receiver is gone", sender.wait_send(&mut item) == Err(Closed) && item == Some(1));
+
+    let pool = Threads::new(2);
+    check("a thread waits for work", pool.run(|| { thread::sleep(Duration::from_millis(20)); 5 }).wait() == Ok(5));
+    let slow = Threads::new(1);
+    let (_first, second) = (slow.run(|| thread::sleep(Duration::from_millis(50))), slow.run(|| ()));
+    drop(slow);
+    check("and hears that it was dropped", second.wait().is_err());
+    let any = runtime.handle().spawn_any(runtime.handle().sleep(Duration::from_millis(20)));
+    check("and for any other future", wait(any) == Ok(()));
+    check("a wake isn't lost if the poll parks its thread", wait(Parks { is_over: false }) == 4);
+}
+
 #[partial]
 #[unconfined]
 fn main() {
@@ -385,5 +473,6 @@ fn main() {
     channels();
     threads();
     alone();
+    waiting();
     println!("all is well");
 }

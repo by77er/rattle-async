@@ -8,6 +8,7 @@ use std::fmt;
 use crate::executor::Shared;
 use async_core::lock::Lock;
 use crate::task::Task;
+use crate::turns::may_begin;
 use std::cell::{HasKey, Seen};
 use std::future::Future;
 use std::mem;
@@ -260,6 +261,10 @@ where
     #[partial]
     #[unconfined]
     fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Result<F::Output, Canceled>> {
+        // To take a result is an operation like any other, or a task that awaits others that are done would never stop.
+        if may_begin(context).is_pending() {
+            return Poll::Pending;
+        }
         match self.cell.take(Some(context.waker().clone())) {
             Some(outcome) => Poll::Ready(outcome),
             None => Poll::Pending,

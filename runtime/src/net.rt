@@ -117,6 +117,7 @@ impl Source<net::TcpListener> {
         self.0.socket.local_addr()
     }
 
+    /// The next connection. For small messages, see [`crate::Handle::connect`] on `set_nodelay`.
     #[partial]
     #[unconfined]
     pub async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
@@ -127,7 +128,6 @@ impl Source<net::TcpListener> {
             if !would_block(&result) {
                 let (stream, address) = result?;
                 stream.set_nonblocking(true)?;
-                stream.set_nodelay(true)?;
                 return Ok((Source(Watched::new(self.0.shared.clone(), stream)?), address));
             }
             self.0.ready(Side::Read).await;
@@ -203,7 +203,6 @@ impl Source<net::TcpStream> {
         if let Some(error) = socket.socket.take_error()? {
             return Err(error);
         }
-        socket.socket.set_nodelay(true)?;
         Ok(Source(socket))
     }
 

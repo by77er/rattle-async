@@ -1,4 +1,14 @@
-//! When an interval ticks next.
+//! When a wait for time ends, and when an interval ticks next.
+
+/// So long after now, or the end of time if that comes first.
+pub fn deadline(now: u64, duration: u128) -> u64
+    ensures exact { result < 2 ^ 64 - 1 → result ≡ now + duration }
+    ensures never_late { result ≤ now + duration }
+    ensures end { result ≡ 2 ^ 64 - 1 → 2 ^ 64 - 1 ≤ now + duration }
+{
+    let most = u64::MAX as u128;
+    if duration >= most - now as u128 { u64::MAX } else { now + duration as u64 }
+}
 
 /// The first tick after `now`, of those that come each `period` after `last`. So a tick that was missed is left out, and
 /// the ones after it still come at their old times. At the end of time it stays there.

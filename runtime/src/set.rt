@@ -6,6 +6,7 @@ use crate::executor::Shared;
 use crate::join::Canceled;
 use crate::runtime::Handle;
 use crate::task::Task;
+use crate::turns::may_begin;
 use async_core::group::{Group, Outcome};
 use async_core::lock::Lock;
 use async_core::shelf::Owed;
@@ -116,6 +117,10 @@ impl<T: Send + Drop + 'static> Future for Next<'_, T> {
     #[partial]
     #[unconfined]
     fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Option<Result<T, Canceled>>> {
+        // To take a result is an operation like any other, or a task that awaits others that are done would never stop.
+        if may_begin(context).is_pending() {
+            return Poll::Pending;
+        }
         let waker = context.waker().clone();
         match self.set.tasks.with(move |tasks| total_if { ⊤ } panics_only_if { ⊥ } { tasks.next(waker) }) {
             Outcome::One(outcome, _waker) => Poll::Ready(Some(outcome)),

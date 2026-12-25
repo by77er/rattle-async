@@ -14,6 +14,7 @@ pub mod flag;
 pub mod group;
 pub mod line;
 pub mod lock;
+pub mod nudge;
 pub mod permits;
 pub mod place;
 pub mod reply;

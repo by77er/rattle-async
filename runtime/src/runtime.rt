@@ -10,7 +10,7 @@ use crate::signal::SignalStream;
 use crate::any::AnyHandle;
 use crate::set::TaskSet;
 use crate::source::Source;
-use crate::time::{Interval, Sleep};
+use crate::time::{Interval, Sleep, Timeout};
 use std::boxed::Box;
 use std::future::Future;
 use std::io;
@@ -152,10 +152,20 @@ impl Handle {
         self.shared.is_idle()
     }
 
+    /// Is ready once so much time has passed since this call.
     #[partial]
     #[unconfined]
     pub fn sleep(&self, duration: Duration) -> Sleep {
         Sleep::new(self.shared.clone(), duration)
+    }
+
+    /// The future with a time limit, which counts from this call.
+    #[partial]
+    #[unconfined]
+    pub fn timeout<F: Future + Drop>(&self, duration: Duration, future: F) -> Timeout<F>
+        ensures { result.future ≡ future }
+    {
+        Timeout::new(self.shared.clone(), duration, future)
     }
 
     #[partial]
@@ -165,6 +175,9 @@ impl Handle {
     }
 
     /// Opens a connection. The attempt ends when Linux gives it up, so use a timeout for less.
+    ///
+    /// Linux holds small writes back until earlier ones have arrived. A program that sends small messages and waits for
+    /// answers turns that off, with `stream.get().set_nodelay(true)`. So it is with `accept`.
     #[partial]
     #[unconfined]
     pub async fn connect(&self, address: SocketAddr) -> io::Result<TcpStream> {

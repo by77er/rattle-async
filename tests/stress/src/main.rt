@@ -5,7 +5,6 @@
 use std::alloc::{AllocError, Allocator, Heap};
 use std::sync::atomic::AtomicI64;
 use rattle_async::net::TcpStream;
-use rattle_async::time::timeout;
 use rattle_async::{Handle, Runtime};
 use std::env;
 use std::future::Future;
@@ -277,8 +276,8 @@ async fn sleep_for(handle: Handle, millis: u64) -> bool {
 #[partial]
 #[unconfined]
 async fn race(handle: Handle) -> (bool, bool) {
-    let slow = timeout(&handle, Duration::from_millis(20), handle.sleep(Duration::from_secs(3600))).await;
-    let quick = timeout(&handle, Duration::from_secs(3600), handle.sleep(Duration::from_millis(20))).await;
+    let slow = handle.timeout(Duration::from_millis(20), handle.sleep(Duration::from_secs(3600))).await;
+    let quick = handle.timeout(Duration::from_secs(3600), handle.sleep(Duration::from_millis(20))).await;
     (slow.is_err(), quick.is_ok())
 }
 
@@ -479,7 +478,7 @@ fn sockets() {
 #[unconfined]
 async fn listen_for(handle: Handle, mut stream: TcpStream) {
     let mut buffer = vec![0; 10];
-    let _ = timeout(&handle, Duration::from_secs(3600), stream.read(&mut buffer)).await;
+    let _ = handle.timeout(Duration::from_secs(3600), stream.read(&mut buffer)).await;
 }
 
 #[partial]

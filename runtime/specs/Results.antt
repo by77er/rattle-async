@@ -1,11 +1,18 @@
 -- What a task's handle gets.
-from Rattle.rattle_async.types use join-Canceled as Canceled
-from RattleGenerated.Prelude use None, Ok, Option, Pending, Poll, Ready, Result, Some, ◌≡◌
+from Rattle.rattle_async.types use join-Canceled as Canceled, time-Elapsed as Elapsed
+from RattleGenerated.Prelude use Err, None, Ok, Option, Pending, Poll, Ready, Result, Some, ◌≡◌
 
 -- A future that began as `first` gave this output, after some polls.
 abbrev pub IsResultOf {𝓁} : {F Output : Type 0} → (F → F → Poll Output → Type 𝓁) → (first : F) → Output → Type 𝓁
 IsResultOf {F} reaches first output =
     (last : F) × ((start : F) → reaches start first Pending → reaches start last (Ready output))
+
+-- A timeout's output is one that its future gave, by that future's own rules, or says that the time ran out.
+abbrev pub TimesOut {𝓁} : {F Output : Type 0} → (F → F → Poll Output → Type 𝓁)
+    → (start now : F) → Poll (Result Output Elapsed) → Type 𝓁
+TimesOut reaches start now Pending = reaches start now Pending
+TimesOut reaches start now (Ready (Ok output)) = reaches start now (Ready output)
+TimesOut reaches start now (Ready (Err _)) = Unit {𝓁}
 
 -- A report that was sent has no cell left.
 abbrev pub IsFor : {F C : Type 0} → (C → F) → F → Option C → Type 0
