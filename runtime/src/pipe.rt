@@ -1,0 +1,177 @@
+//! Bytes that go from one socket to another and stay in Linux on the way, for a proxy or whatever else only passes them on.
+//! This program copies nothing, and never sees them.
+//!
+//! ```rust
+//! let mut pipe = Pipe::new()?;
+//! while from.read_to(&mut pipe).await? > 0 {
+//!     while pipe.waits() > 0 {
+//!         to.write_from(&mut pipe).await?;
+//!     }
+//! }
+//! ```
+//!
+//! For small messages it is no faster than a buffer, and a pipe has two descriptors. Linux also lets a user who isn't root
+//! have about 1,000 pipes of the full size, and makes later ones small. So it is for connections that carry much.
+
+ghost { from Rattle.std.specs.System.Linux use Made, request };
+ghost { from RattleIntegers.Integer use pos };
+
+use crate::net::{Watched, would_block};
+use crate::reactor::answer;
+use crate::source::{ReadHalf, Source, WriteHalf};
+use crate::turns::Begin;
+use async_core::sources::Side;
+use async_core::transit::Transit;
+use std::io::{self, PipeReader, PipeWriter};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+
+/// `SPLICE_F_NONBLOCK`, so that Linux doesn't wait for the pipe either.
+const NONBLOCK: u32 = 2;
+
+/// How much to ask Linux for at once. It gives what fits into the pipe.
+const MOST: usize = 1 << 20;
+
+/// A pipe of Linux, and how many bytes wait in it. They stay there if a future that moves some is dropped, so a timeout
+/// loses nothing.
+#[derive(Drop)]
+pub struct Pipe {
+    reader: PipeReader,
+    writer: PipeWriter,
+    transit: Transit,
+}
+
+impl Pipe {
+    #[partial]
+    #[unconfined]
+    pub fn new() -> io::Result<Pipe>
+        ensures { (pipe : _) → result ≡ Ok pipe → pipe.transit.waits ≡ 0 }
+    {
+        let (reader, writer) = io::pipe()?;
+        Ok(Pipe { reader, writer, transit: Transit::new() })
+    }
+
+    /// How many bytes have come and not gone on.
+    pub fn waits(&self) -> usize
+        ensures { result ≡ self.now.transit.waits }
+    {
+        self.transit.waits()
+    }
+}
+
+/// Asks Linux to move bytes. The count is Linux's own answer to this call.
+#[partial]
+#[unconfined]
+fn splice(from: u32, to: u32, most: usize) -> io::Result<usize>
+    requires { 0 < most }
+    ensures { (count : ℕ) → result ≡ Ok count → count ≤ most }
+    ensures asked {
+        (count : ℕ) → result ≡ Ok count
+        → Made (request "splice" [ from, 0, to, 0, most, 2 ] []) [] (pos count)
+    }
+{
+    let count = answer(linux::splice(from, None, to, None, most, NONBLOCK))? as usize;
+    if count > most { Err(io::Error::from(io::ErrorKind::InvalidData)) } else { Ok(count) }
+}
+
+#[partial]
+#[unconfined]
+async fn read_to<S: AsRawFd + Drop>(watched: &Watched<S>, pipe: &mut Pipe) -> io::Result<usize>
+    ensures { (count : ℕ) → result ≡ Ok count → count ≡ pipe.new.transit.waits }
+    ensures kept { 0 < pipe.old.transit.waits → pipe.new ≡ pipe.old }
+    ensures failed { (error : _) → result ≡ Err error → pipe.new ≡ pipe.old }
+{
+    if pipe.waits() > 0 {
+        return Ok(pipe.waits());
+    }
+    loop {
+        Begin.await;
+        let cleared = watched.clear(Side::Read);
+        let result = splice(watched.socket.as_raw_fd().cast_unsigned(), pipe.writer.as_raw_fd().cast_unsigned(), MOST);
+        if !would_block(&result) {
+            let count = result?;
+            pipe.transit.come(count);
+            return Ok(count);
+        }
+        watched.ready(cleared).await;
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn write_from<S: AsRawFd + Drop>(watched: &Watched<S>, pipe: &mut Pipe) -> io::Result<usize>
+    ensures { (count : ℕ) → result ≡ Ok count → pipe.old.transit.waits ≡ count + pipe.new.transit.waits }
+    ensures some { (count : ℕ) → result ≡ Ok count → 0 < pipe.old.transit.waits → 0 < count }
+    ensures failed { (error : _) → result ≡ Err error → pipe.new ≡ pipe.old }
+{
+    if pipe.waits() == 0 {
+        return Ok(0);
+    }
+    loop {
+        Begin.await;
+        let cleared = watched.clear(Side::Write);
+        let result = splice(pipe.reader.as_raw_fd().cast_unsigned(), watched.socket.as_raw_fd().cast_unsigned(), pipe.waits());
+        if !would_block(&result) {
+            let count = result?;
+            if count == 0 {
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            pipe.transit.go(count);
+            return Ok(count);
+        }
+        watched.ready(cleared).await;
+    }
+}
+
+impl<S: AsRawFd + Drop> Source<S> {
+    /// Moves what there is to read into an empty pipe, at least one byte, and says how much is in there now. 0 says that
+    /// the peer has closed its side. If something still waits in the pipe, it reads nothing and says how much that is.
+    ///
+    /// It works with TCP and Unix sockets and pipes. For others Linux gives an error.
+    #[partial]
+    #[unconfined]
+    pub async fn read_to(&mut self, pipe: &mut Pipe) -> io::Result<usize>
+        ensures { (count : ℕ) → result ≡ Ok count → count ≡ pipe.new.transit.waits }
+        ensures kept { 0 < pipe.old.transit.waits → pipe.new ≡ pipe.old }
+        ensures failed { (error : _) → result ≡ Err error → pipe.new ≡ pipe.old }
+    {
+        read_to(&self.0, pipe).await
+    }
+
+    /// Moves some of what waits in the pipe on, at least one byte unless it is empty, and says how much.
+    #[partial]
+    #[unconfined]
+    pub async fn write_from(&mut self, pipe: &mut Pipe) -> io::Result<usize>
+        ensures { (count : ℕ) → result ≡ Ok count → pipe.old.transit.waits ≡ count + pipe.new.transit.waits }
+        ensures some { (count : ℕ) → result ≡ Ok count → 0 < pipe.old.transit.waits → 0 < count }
+        ensures failed { (error : _) → result ≡ Err error → pipe.new ≡ pipe.old }
+    {
+        write_from(&self.0, pipe).await
+    }
+}
+
+impl<S: AsRawFd + Drop> ReadHalf<S> {
+    /// As [`Source::read_to`].
+    #[partial]
+    #[unconfined]
+    pub async fn read_to(&mut self, pipe: &mut Pipe) -> io::Result<usize>
+        ensures { (count : ℕ) → result ≡ Ok count → count ≡ pipe.new.transit.waits }
+        ensures kept { 0 < pipe.old.transit.waits → pipe.new ≡ pipe.old }
+        ensures failed { (error : _) → result ≡ Err error → pipe.new ≡ pipe.old }
+    {
+        read_to(&self.0, pipe).await
+    }
+}
+
+impl<S: AsRawFd + Drop> WriteHalf<S> {
+    /// As [`Source::write_from`].
+    #[partial]
+    #[unconfined]
+    pub async fn write_from(&mut self, pipe: &mut Pipe) -> io::Result<usize>
+        ensures { (count : ℕ) → result ≡ Ok count → pipe.old.transit.waits ≡ count + pipe.new.transit.waits }
+        ensures some { (count : ℕ) → result ≡ Ok count → 0 < pipe.old.transit.waits → 0 < count }
+        ensures failed { (error : _) → result ≡ Err error → pipe.new ≡ pipe.old }
+    {
+        write_from(&self.0, pipe).await
+    }
+}

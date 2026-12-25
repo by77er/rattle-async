@@ -27,9 +27,26 @@ TIME = "runtime/src/time.rt"
 LINE, STAFF = "core/src/line.rt", "core/src/staff.rt"
 EXECUTOR, TASK, JOIN, NET, REACTOR = (f"runtime/src/{name}.rt" for name in ("executor", "task", "join", "net", "reactor"))
 TURNS, SOURCE = "runtime/src/turns.rt", "runtime/src/source.rt"
+TRANSIT, PIPE = "core/src/transit.rt", "runtime/src/pipe.rt"
 
 # What it breaks, the file, the text to replace, and the new text.
 MUTATIONS = [
+    ("what comes into a pipe isn't counted", TRANSIT, "        self.waits = count;\n", ""),
+    ("what goes out of a pipe isn't counted", TRANSIT, "        self.waits -= count;\n", ""),
+    ("more goes out of a pipe than it has", TRANSIT, "        self.waits -= count;", "        self.waits = self.waits.saturating_sub(count + 1);"),
+    ("a pipe takes more while something waits", PIPE,
+     "    if pipe.waits() > 0 {\n        return Ok(pipe.waits());\n    }\n", ""),
+    ("a pipe that has something says that this is the end", PIPE, "        return Ok(pipe.waits());", "        return Ok(0);"),
+    ("a read into a pipe doesn't say that it came", PIPE, "            pipe.transit.come(count);\n", ""),
+    ("a write from a pipe leaves the count", PIPE, "            pipe.transit.go(count);\n", ""),
+    ("a write from a pipe that moves nothing passes for one that did", PIPE,
+     "            if count == 0 {\n                return Err(io::Error::from(io::ErrorKind::WriteZero));\n            }\n", ""),
+    ("a count of bytes that Linux didn't give", PIPE, "Ok(count) }\n}", "Ok(most) }\n}"),
+    ("a count of bytes that can't be is believed", PIPE,
+     "if count > most { Err(io::Error::from(io::ErrorKind::InvalidData)) } else { Ok(count) }", "Ok(count)"),
+    ("bytes move the wrong way", PIPE, "linux::splice(from, None, to, None, most, NONBLOCK)", "linux::splice(to, None, from, None, most, NONBLOCK)"),
+    ("a wait for a side that nobody cleared", SOURCE, "        let cleared = watched.clear(side);\n",
+     "        let cleared = crate::net::Cleared(side);\n"),
     ("a deadline comes too soon", TICKS, "now + duration as u64 }", "now }"),
     ("a deadline comes late", TICKS, "if duration >= most - now as u128 { u64::MAX }", "if duration >= 1 << 60 { u64::MAX }"),
     ("a timeout loses the output", TIME, "            return Poll::Ready(Ok(output));", "            let _lost = output;"),

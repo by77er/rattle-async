@@ -64,8 +64,10 @@ This is a research project. It is not official, not affiliated with Anthropic, a
 | No blocking work waits while a thread of the pool has nothing to do, and there are never more threads than asked for | **Proved** of each step | `nobody_idles` and `few` in `core/src/staff.rt` | That who has a `Call` rings the bell, which is plain from the code |
 | The result of `select`, `join`, a timeout, and `wait` in a thread comes from the futures' own rules | **Proved** | `kit/specs/Pairs.antt`, `kit/specs/Waits.antt`, `TimesOut` in `runtime/specs/Results.antt` | – |
 | A sleep or a timeout is due at the time of the call and its duration, or at the end of time | **Proved** | `deadline` in `core/src/ticks.rt` | That Linux's clock goes on, and that the timer is set to it, which is plain from `time.rt` and tested |
+| Bytes that pass through a `Pipe` come out once and in order, however often a step is dropped, and its count of them is right | **Proved** of every history of the real contracts of its count | `WhatWentOutCameIn` in `core/specs/Transits.antt`, `runtime/src/pipe.rt` | That Linux moves as many bytes as it says, and in order (F) |
+| Nobody waits for a socket without having cleared its old news first | **Proved** | `Cleared` in `runtime/src/net.rt`, which only `clear` makes | That the code looks in between, which is plain from it |
 | Permits, tokens, intervals, sets of tasks, broadcasts, `spawn_any` and the reader of lines each do what [SPEC.md](SPEC.md#what-each-part-of-the-kit-promises) says | **Proved** of each step | `core/src/{permits,flag,ticks,group,cast,reply,ahead}.rt` | That who has an `Owed` or a `Givers` calls the wakers in it, and that a few `Drop`s give back what they had, which is plain from the code, and tested |
-| `epoll` does what the reactor assumes | Tested against the kernel | `tests/kernel` | – |
+| `epoll` and `splice` do what the runtime assumes | Tested against the kernel | `tests/kernel` | – |
 | No memory leak: after each round of the stress test, as many blocks are live as after the first | Tested, by a counting allocator in the test | `tests/stress` | – |
 
 **What is missing.** There is no theorem about running threads. Rattle's logic describes each call by what it does, and not by what several threads do forever. So the theorems about histories take the steps from the code's contracts, but two things are in words: that calls under one lock happen one after the other, and that a worker that can go on does. A worker that hangs would break the second, and no proof here would notice.
@@ -74,7 +76,7 @@ There are no axioms, no starred clauses and no skipped goals. The tests and the 
 
 ### Do the proofs say anything?
 
-`tests/mutations.py` breaks the code in 134 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
+`tests/mutations.py` breaks the code in 146 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
 
 ## Building
 
@@ -103,7 +105,7 @@ The library is in three parts, and none of them copies the types of `std`:
 | --- | --- | --- |
 | `//core:async_core` | What the other two decide, and nearly all proofs | No system calls |
 | `//kit:async_kit` | `select`, `join`, `channel`, `broadcast`, `watch`, `Semaphore`, `cancel::Token`, a `Reader` of lines, `Threads` for work that blocks, such as files and host names, and `wait`, for a thread that isn't a runtime's | Wakers and threads. It works with any executor |
-| `//runtime:rattle_async` | Tasks and sets of them, timers, intervals, signals, TCP, and `Handle::watch` for anything with a descriptor | Linux |
+| `//runtime:rattle_async` | Tasks and sets of them, timers, intervals, signals, TCP, `Handle::watch` for anything with a descriptor, and `Pipe`, for bytes that only pass through | Linux |
 
 `Handle::watch` takes the library's own type, so a UDP or Unix socket needs nothing new here:
 
@@ -120,6 +122,19 @@ let size = file.with(|file| file.metadata()).await?;
 ```
 
 One job at a time has it there. To share a file between tasks, no wrapper is needed: put it in an `Arc`, and use the library's calls that name a place, as in `threads.run(move || file.read_exact_at(&mut buffer, offset))`.
+
+A proxy that only passes bytes on can leave them in Linux, with a [`Pipe`](runtime/src/pipe.rt):
+
+```rust
+let mut pipe = Pipe::new()?;
+while from.read_to(&mut pipe).await? > 0 {
+    while pipe.waits() > 0 {
+        to.write_from(&mut pipe).await?;
+    }
+}
+```
+
+When much goes through, that takes a third to two fifths less processor time than a buffer of 16 KB. For small messages it gains nothing. [bench/RESULTS.md](bench/RESULTS.md#passing-bytes-on) has the numbers.
 
 [tests/programs](tests/programs/src/whole.rt) has small versions of a chat server, a pool of connections, a pipeline, requests with time limits, jobs that repeat, a file sent through a proxy, and a wait for a process.
 

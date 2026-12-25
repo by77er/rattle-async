@@ -1,0 +1,31 @@
+-- Bytes that go through a pipe of Linux.
+from RattleGenerated.Prelude use ℕ, ◌+◌, ◌≡◌
+from native.List use length
+from std.List use List, [], ◌++◌
+
+-- What the two calls do to the count.
+abbrev pub Comes : (count old new : ℕ) → Type 0
+Comes count old new = new ≡ old + count
+
+abbrev pub Goes : (count old new : ℕ) → Type 0
+Goes count old new = old ≡ count + new
+
+-- Any number of these calls on a new pipe, with all bytes that came in, all that went out, those that are inside, and the
+-- count. Each step has what is assumed of Linux: it moves as many bytes as it says, puts them behind those that are
+-- inside, and takes them from the front.
+pub data History : (came went inside : List ℕ) (waits : ℕ) → Type 0 where
+  begin : History [] [] [] 0
+  comes : (came went inside more : List ℕ) (old new : ℕ)
+      → History came went inside old → Comes (length more) old new → History (came ++ more) went (inside ++ more) new
+  goes : (came went inside gone rest : List ℕ) (old new : ℕ)
+      → History came went inside old → inside ≡ gone ++ rest → Goes (length gone) old new
+      → History came (went ++ gone) rest new
+
+-- No byte is lost, repeated or out of order, and the count is right.
+abbrev pub WhatWentOutCameIn : Type 0
+WhatWentOutCameIn = (came went inside : List ℕ) (waits : ℕ) → History came went inside waits
+    → (came ≡ went ++ inside) × (waits ≡ length inside)
+
+-- So once the count is 0, the other side has got everything.
+abbrev pub NothingStays : Type 0
+NothingStays = (came went inside : List ℕ) → History came went inside 0 → came ≡ went

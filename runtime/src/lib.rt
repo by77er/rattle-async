@@ -6,6 +6,7 @@ mod any;
 mod executor;
 mod join;
 pub mod net;
+pub mod pipe;
 mod reactor;
 mod runtime;
 mod set;

@@ -1,0 +1,118 @@
+//! What it costs to pass bytes on. relay.py runs this twice: once as the relay, and once as both of its peers.
+
+#![targets("x86_64-linux")]
+
+use rattle_async::net::TcpStream;
+use rattle_async::pipe::Pipe;
+use rattle_async::{Handle, Runtime};
+use std::env;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::println;
+use std::string::String;
+use std::time::{Duration, Instant};
+use std::vec;
+use std::vec::Vec;
+
+fn here(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
+
+#[partial]
+#[unconfined]
+async fn through_buffer(mut from: TcpStream, mut to: TcpStream, size: usize) -> io::Result<()> {
+    let mut buffer = vec![0u8; size];
+    loop {
+        let count = from.read(&mut buffer).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        to.write_all(&buffer[..count]).await?;
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn through_pipe(mut from: TcpStream, mut to: TcpStream) -> io::Result<()> {
+    let mut pipe = Pipe::new()?;
+    while from.read_to(&mut pipe).await? > 0 {
+        while pipe.waits() > 0 {
+            to.write_from(&mut pipe).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Size 0 asks for a pipe.
+#[partial]
+#[unconfined]
+async fn relay(handle: Handle, port: u16, target: u16, size: usize) -> io::Result<()> {
+    let mut listener = handle.listen(here(port))?;
+    println!("ready");
+    loop {
+        let (from, _) = listener.accept().await?;
+        let to = handle.connect(here(target)).await?;
+        if size == 0 {
+            let _task = handle.spawn(through_pipe(from, to));
+        } else {
+            let _task = handle.spawn(through_buffer(from, to, size));
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn send(mut to: TcpStream) {
+    let bytes = vec![7u8; 65_536];
+    while to.write_all(&bytes).await.is_ok() {}
+}
+
+#[partial]
+#[unconfined]
+async fn take(mut from: TcpStream, time: Duration) -> io::Result<u64> {
+    let mut buffer = vec![0u8; 65_536];
+    let (begin, mut count) = (Instant::now(), 0);
+    while begin.elapsed() < time {
+        count += from.read(&mut buffer).await? as u64;
+    }
+    Ok(count)
+}
+
+#[partial]
+#[unconfined]
+async fn load(handle: Handle, port: u16, target: u16, peers: usize, seconds: u64) -> io::Result<()> {
+    let mut listener = handle.listen(here(target))?;
+    let mut set = handle.set();
+    for _ in 0..peers {
+        let _task = handle.spawn(send(handle.connect(here(port)).await?));
+        let (far, _) = listener.accept().await?;
+        set.spawn(take(far, Duration::from_secs(seconds)));
+    }
+    let mut total = 0;
+    while let Some(outcome) = set.next().await {
+        if let Ok(Ok(count)) = outcome {
+            total += count;
+        }
+    }
+    println!("{}", total / seconds / 1_000_000);
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let words: Vec<String> = env::args().skip(1).collect();
+    let number = |at: usize| -> usize { words.get(at).and_then(|it| it.parse().ok()).unwrap_or(0) };
+    let is_relay = words.first().is_some_and(|word| word == "relay");
+    let Ok(runtime) = Runtime::new(4) else { return };
+    let handle = runtime.handle().clone();
+    let (port, target) = (number(1) as u16, number(2) as u16);
+    let outcome = if is_relay {
+        runtime.run(relay(handle, port, target, number(3)))
+    } else {
+        runtime.run(load(handle, port, target, number(3), number(4) as u64))
+    };
+    if let Ok(Err(error)) = outcome {
+        println!("{error}");
+    }
+}

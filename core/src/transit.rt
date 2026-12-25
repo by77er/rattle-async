@@ -1,0 +1,47 @@
+//! How many bytes wait in a pipe that Linux keeps for this program.
+//!
+//! Linux moves them there from one socket, and on to another. The program never sees them, so all it knows is how many
+//! Linux says that it moved. `WhatWentOutCameIn` in `specs/Transits.antt` says what follows from these counts: if Linux
+//! moves as many bytes as it says and a pipe keeps their order, then what went out and what is still in the pipe is what
+//! came in, and `waits` is how much is in there.
+
+ghost { from Rattle.async_core.specs.Transits use Comes, Goes };
+
+#[derive(Drop)]
+pub struct Transit {
+    waits: usize,
+}
+
+impl Transit {
+    /// Of a new pipe, which is empty.
+    pub fn new() -> Transit
+        ensures { result.waits ≡ 0 }
+    {
+        Transit { waits: 0 }
+    }
+
+    pub fn waits(&self) -> usize
+        ensures { result ≡ self.now.waits }
+    {
+        self.waits
+    }
+
+    /// So many bytes have come into the empty pipe.
+    ///
+    /// Only an empty one takes more. Linux says the same of a full pipe and of a socket that has nothing, and a pipe can
+    /// be full of a few bytes. So a program that asked with bytes in the pipe might wait for a socket that is ready.
+    pub fn come(&mut self, count: usize)
+        requires { self.old.waits ≡ 0 }
+        ensures { Comes count self.old.waits self.new.waits }
+    {
+        self.waits = count;
+    }
+
+    /// So many have gone on.
+    pub fn go(&mut self, count: usize)
+        requires { count ≤ self.old.waits }
+        ensures { Goes count self.old.waits self.new.waits }
+    {
+        self.waits -= count;
+    }
+}

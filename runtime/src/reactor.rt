@@ -1,5 +1,7 @@
 //! Watches sockets and the clock, and wakes the tasks that wait for them. Whichever worker has the seat does it.
 
+ghost { from RattleIntegers.Integer use pos };
+
 use async_core::lock::Lock;
 use async_core::direction::Wait;
 use async_core::seat::{Check, Desk, Seat};
@@ -67,6 +69,7 @@ fn event(flags: u32, id: u64) -> [u8; 12] {
 /// Linux's answer, as a descriptor or an error.
 pub(crate) fn answer(number: isize) -> io::Result<u32>
     ensures { (it : ℕ) → result ≡ Ok it → it < 2 ^ 31 }
+    ensures same { (it : ℕ) → result ≡ Ok it → number ≡ pos it }
 {
     if number < -4095 || number > 0x7fff_ffff {
         return Err(io::Error::from(io::ErrorKind::Other));
