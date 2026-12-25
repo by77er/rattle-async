@@ -88,3 +88,20 @@ Each cell is the median of the rounds, with the fastest and the slowest. The thr
 | TCP round trip, 1 client | 29.3 µs (27.6 µs to 31.6 µs) | 29.5 µs (27.8 µs to 31.9 µs) | 45.2 µs (43.0 µs to 48.9 µs) |
 | TCP round trip, 32 clients, per trip | 4.0 µs (3.9 µs to 4.4 µs) | 3.7 µs (3.6 µs to 4.0 µs) | 4.6 µs (4.1 µs to 4.8 µs) |
 | TCP round trip, 100 clients, per trip | 4.0 µs (3.9 µs to 4.2 µs) | 3.5 µs (3.4 µs to 3.5 µs) | 3.9 µs (3.8 µs to 4.0 µs) |
+
+## Passing bytes on
+
+[relay/relay.py](relay/relay.py) sends as much as it can through a relay that has one processor, on another machine than the tables above: 4 processors, Linux 6.18. Each number is a median of 5 rounds of 2 s, with the least and the most.
+
+| | Connections | MB per second | Processor time in ms for each GB |
+| --- | --- | --- | --- |
+| a buffer of 16 KB | 1 | 2,049 (1,830 to 2,131) | 429 (401 to 481) |
+| a buffer of 64 KB | 1 | 1,705 (1,550 to 1,889) | 540 (490 to 594) |
+| a pipe | 1 | 2,246 (1,999 to 2,333) | 291 (277 to 305) |
+| a buffer of 16 KB | 16 | 2,078 (1,930 to 2,208) | 498 (473 to 552) |
+| a buffer of 64 KB | 16 | 2,474 (2,295 to 2,645) | 474 (465 to 497) |
+| a pipe | 16 | 3,684 (3,371 to 3,955) | 285 (253 to 304) |
+
+A pipe of 256 KB in place of Linux's 64 KB made no difference beyond the noise, and Linux lets a user have fewer of those.
+
+*Not done: skipping the read that finds a socket empty.* Under steady small messages, half of all reads only learn that there is nothing more. A read that gave less than was asked for could count as proof of that, as in Tokio. In a trial that saved the calls, but neither time nor processor time beyond the noise. And it isn't proof for every descriptor: a read can stop short at urgent data in TCP, at a descriptor that came through a Unix socket, or because a type's own `Read` does. Then an event would be lost, and promise 5 of SPEC.md with it.

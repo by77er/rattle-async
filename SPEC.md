@@ -50,6 +50,8 @@ The other decisions are which queue a new job joins, who steals from whom, and w
 
 For sockets the same is `NoEventIsLost`, and the contracts of [Direction](core/src/direction.rt): if an event came after the last `clear`, `wait` refuses to store a waker, so the future tries again. If a waker is stored, the next event gives it back to be woken.
 
+Each wait needs a `Cleared`, which only `clear` in [net.rt](runtime/src/net.rt) gives, and uses it up. So the compiler refuses code that waits for a socket without a `clear` before it, which could take old news, or a new socket, for something that has just happened. That the code looks between the two is plain from its few loops.
+
 *Somebody always looks for events.* A worker has to go to the desk before it sleeps, and also after it has polled 61 times. It takes the seat if it is there, and has to give it back before it polls again. The values that `Shelf` and [Desk](core/src/seat.rt) give see to this order: `Due`, `Tired`, `Ready`, `Asleep` and `Risen` have no `Drop`, and no other crate can make one.
 
 - `SomebodyWatches` in [Watching.antt](core/specs/Watching.antt): at any time, a worker has the seat, or it lies on the desk and a worker is awake. So the workers can't all sleep in `park`.
@@ -111,6 +113,7 @@ Each part has its state in one type of `core`, behind one lock, and every call o
 | `spawn_any` | The handle gives the first thing that the task put in, once | `Fills` and `Takes` in `Replies.antt` |
 | `broadcast`, `watch` | A receiver that asks for item n gets item n, or the exact number of those that it has missed, or waits because n hasn't been sent, or hears that there will be none. The line holds no more than its room | `Hears` in `Casts.antt`, and `cast.rt` |
 | `Reader` | Each byte comes out once and in order. `exact` gives that many bytes. A line ends at the first line feed, and has no more bytes than was asked for | `IsLine` in `Aheads.antt`, `ahead.rt`, and the contract of `exact` |
+| `Pipe`, `read_to`, `write_from` | Bytes go from one socket to another and stay in Linux. `read_to` moves some into an empty pipe and says how many are in there. If some are still there it moves nothing and says how many. `write_from` moves some on, at least one if there is one. After an error, or if the future is dropped, what waited in the pipe still does. What went out, with what is still inside, is what came in, in the same order | `WhatWentOutCameIn` and `NothingStays` in `Transits.antt`, `transit.rt`, and the contracts in `runtime/src/pipe.rt`. They take it from Linux that `splice` does what it says (F) |
 | `channel`, `Threads` | As in the table of [README.md](README.md#what-is-proved) | `Lines.antt`, `Staffs.antt` |
 
 What no theorem says of them:
@@ -161,6 +164,16 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
 - that the running threads are a history as `IsRun` in `Workers.antt` wants it: the steps are the real contracts, but that there is such a history, and that it is fair, is about threads and not about one call.
 
 **E. Memory and threads.** Running out of memory, or failing to start a thread in `Runtime::new`, ends the process.
+
+**F. Linux's `splice`,** for `Pipe` alone. The contract of the library's call says that the count is Linux's answer to that call, and `Pipe` keeps to it, but not what Linux did with the bytes. This is assumed, from splice(2), and `tests/kernel` asks for each one too.
+
+| | Assumption |
+| --- | --- |
+| S1 | A socket with nothing to read gives `EAGAIN` while the pipe is empty, and new bytes are news then, as in E3 |
+| S2 | It moves as many bytes as it says. A pipe keeps their order, and gives them from its front |
+| S3 | A socket without room gives `EAGAIN` while the pipe has something, and room is news then, as in E4 |
+| S4 | It says 0 for a socket whose peer has closed its side, and only once all has been read |
+| S5 | A socket whose peer has gone is an error. The `SIGPIPE` that comes with it is ignored, as in every Rattle program |
 
 ## Limits
 

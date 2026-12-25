@@ -1,9 +1,10 @@
-//! Asks the running kernel for each thing that the reactor assumes of `epoll`. The numbers are those in SPEC.md.
+//! Asks the running kernel for each thing that the reactor assumes of `epoll`, and `Pipe` of `splice`. The numbers are
+//! those in SPEC.md.
 
 #![targets("x86_64-linux")]
 
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::linux;
 use std::os::unix::net::UnixStream;
@@ -154,6 +155,94 @@ fn connections() {
     check("E11 so is a refusal", has(&wait(poll, 1000), OUT, 20));
 }
 
+/// Moves up to so many bytes, and gives Linux's answer.
+#[partial]
+#[unconfined]
+fn splice<A: AsRawFd, B: AsRawFd>(from: &A, to: &B, most: usize) -> isize {
+    linux::splice(from.as_raw_fd() as u32, None, to.as_raw_fd() as u32, None, most, 2)
+}
+
+#[partial]
+#[unconfined]
+fn tcp_pair() -> (TcpStream, TcpStream) {
+    let Ok(listener) = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))) else { process::exit(1) };
+    let Ok(address) = listener.local_addr() else { process::exit(1) };
+    let Ok(left) = TcpStream::connect(address) else { process::exit(1) };
+    let Ok((right, _)) = listener.accept() else { process::exit(1) };
+    let _ = left.set_nonblocking(true);
+    let _ = right.set_nonblocking(true);
+    (left, right)
+}
+
+/// What `Pipe` assumes of `splice`.
+#[partial]
+#[unconfined]
+fn pipes() {
+    const AGAIN: isize = -11;
+    let poll = epoll();
+    let ((left, right), (near, far)) = (tcp_pair(), tcp_pair());
+    let Ok((mut reader, writer)) = io::pipe() else { process::exit(1) };
+    let _ = add_number(poll, right.as_raw_fd() as u32, ALL, 1);
+    let _ = add_number(poll, near.as_raw_fd() as u32, ALL, 2);
+    let _ = wait(poll, 0);
+
+    check("S1 a socket with nothing would make splice wait", splice(&right, &writer, 1 << 20) == AGAIN);
+    let _ = (&left).write(b"some bytes");
+    check("S1 and then new bytes are news", has(&wait(poll, 1000), IN, 1));
+    check("S2 splice moves what is there, and says how much", splice(&right, &writer, 1 << 20) == 10);
+    let mut some = [0u8; 4];
+    check("S2 a pipe gives its bytes in order", matches!(reader.read(&mut some), Ok(4)) && some == *b"some");
+    check("S2 splice takes them from the front", splice(&reader, &near, 3) == 3);
+    let mut some = [0u8; 10];
+    check("S2 and no more than was asked for", matches!((&far).read(&mut some), Ok(3)) && some[..3] == *b" by");
+    check("S2 the rest is still there", matches!(reader.read(&mut some), Ok(3)) && some[..3] == *b"tes");
+
+    let chunk = [7u8; 4096];
+    let _ = wait(poll, 0);
+    let mut total = 0;
+    loop {
+        let _ = (&left).write(&chunk);
+        let mut moved = splice(&right, &writer, 1 << 20);
+        while moved == AGAIN {
+            thread::sleep(Duration::from_millis(1));
+            moved = splice(&right, &writer, 1 << 20);
+        }
+        let gone = splice(&reader, &near, moved as usize);
+        if gone < 0 {
+            check("S3 a full socket would make splice wait", gone == AGAIN);
+            break;
+        }
+        total += gone as usize;
+        if gone != moved {
+            // The pipe is empty again for the next round.
+            let _ = reader.read(&mut [0u8; 4096]);
+        }
+    }
+    let _ = wait(poll, 0);
+    let mut room = vec![0u8; 1 << 20];
+    let mut taken = 0;
+    while taken < total {
+        match (&far).read(&mut room) {
+            Ok(count) if count > 0 => taken += count,
+            _ => thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    check("S3 and then room is news", has(&wait(poll, 1000), OUT, 2));
+
+    let ((left, right), (near, far)) = (tcp_pair(), tcp_pair());
+    let Ok((reader, writer)) = io::pipe() else { process::exit(1) };
+    let _ = (&left).write(b"last");
+    drop(left);
+    drop(far);
+    thread::sleep(Duration::from_millis(20));
+    check("S4 what a peer sent before it went still comes", splice(&right, &writer, 1 << 20) == 4);
+    check("S4 and then splice says 0", splice(&right, &writer, 1 << 20) == 0);
+    let _ = (&near).write(b"x");
+    thread::sleep(Duration::from_millis(20));
+    let _ = splice(&reader, &near, 1);
+    check("S5 a peer that has gone gives an error, and no signal ends the program", splice(&reader, &near, 1) == -32);
+}
+
 #[partial]
 #[unconfined]
 fn main() {
@@ -231,5 +320,6 @@ fn main() {
     check("E10 events beyond the buffer wait for the next call", seen.iter().all(|count| *count == 1));
 
     connections();
-    println!("the kernel does all that the reactor assumes");
+    pipes();
+    println!("the kernel does all that the runtime assumes");
 }

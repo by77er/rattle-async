@@ -1,0 +1,18 @@
+from Rattle.async_core.specs.Transits use History, NothingStays, WhatWentOutCameIn, begin, comes, goes
+from native.List use length, length-append
+from std.List use [], ◌++◌, ◌∷◌, append-nil, append_assoc
+from std.Path use refl
+
+pub what_went_out_came_in : WhatWentOutCameIn
+what_went_out_came_in _ _ _ _ begin = (refl, refl)
+what_went_out_came_in _ _ _ _ (comes came went inside more old new earlier count) =
+    let before = what_went_out_came_in came went inside old earlier in
+    (grind only (append_assoc, before.0), grind only (length-append, before.1, count))
+what_went_out_came_in _ _ _ _ (goes came went inside gone rest old new earlier front count) =
+    let before = what_went_out_came_in came went inside old earlier in
+    (grind only (append_assoc, before.0, front), grind only (length-append, before.1, front, count))
+
+pub nothing_stays : NothingStays
+nothing_stays came went [] history = grind only (append-nil, (what_went_out_came_in came went [] 0 history).0)
+nothing_stays came went (byte ∷ rest) history =
+    absurd (grind only (what_went_out_came_in came went (byte ∷ rest) 0 history).1)

@@ -38,12 +38,12 @@ fn poll_with<S: AsRawFd + Drop, R: Drop, F: FnMut(&S) -> io::Result<R> + Uncondi
         if may_begin(context).is_pending() {
             return Poll::Pending;
         }
-        watched.clear(side);
+        let cleared = watched.clear(side);
         let result = call(&watched.socket);
         if !would_block(&result) {
             return Poll::Ready(result);
         }
-        if !watched.wait(side, context.waker().clone()) {
+        if !watched.wait(cleared, context.waker().clone()) {
             return Poll::Pending;
         }
     }
@@ -141,12 +141,12 @@ where
         if may_begin(context).is_pending() {
             return Poll::Pending;
         }
-        watched.clear(Side::Read);
+        let cleared = watched.clear(Side::Read);
         let result = (&watched.socket).read(buffer);
         if !would_block(&result) {
             return Poll::Ready(within(result, buffer.len()));
         }
-        if !watched.wait(Side::Read, context.waker().clone()) {
+        if !watched.wait(cleared, context.waker().clone()) {
             return Poll::Pending;
         }
     }
@@ -163,12 +163,12 @@ where
         if may_begin(context).is_pending() {
             return Poll::Pending;
         }
-        watched.clear(Side::Write);
+        let cleared = watched.clear(Side::Write);
         let result = (&watched.socket).write(bytes);
         if !would_block(&result) {
             return Poll::Ready(within(result, bytes.len()));
         }
-        if !watched.wait(Side::Write, context.waker().clone()) {
+        if !watched.wait(cleared, context.waker().clone()) {
             return Poll::Pending;
         }
     }
@@ -184,12 +184,12 @@ where
 {
     loop {
         Begin.await;
-        watched.clear(Side::Read);
+        let cleared = watched.clear(Side::Read);
         let result = (&watched.socket).read(buffer);
         if !would_block(&result) {
             return within(result, buffer.len());
         }
-        watched.ready(Side::Read).await;
+        watched.ready(cleared).await;
     }
 }
 
@@ -202,12 +202,12 @@ where
 {
     loop {
         Begin.await;
-        watched.clear(Side::Write);
+        let cleared = watched.clear(Side::Write);
         let result = (&watched.socket).write(bytes);
         if !would_block(&result) {
             return within(result, bytes.len());
         }
-        watched.ready(Side::Write).await;
+        watched.ready(cleared).await;
     }
 }
 
@@ -283,10 +283,10 @@ where
 
 /// The descriptor closes once both halves are gone.
 #[derive(Drop)]
-pub struct ReadHalf<S: AsRawFd + Drop>(Arc<Watched<S>>);
+pub struct ReadHalf<S: AsRawFd + Drop>(pub(crate) Arc<Watched<S>>);
 
 #[derive(Drop)]
-pub struct WriteHalf<S: AsRawFd + Drop>(Arc<Watched<S>>);
+pub struct WriteHalf<S: AsRawFd + Drop>(pub(crate) Arc<Watched<S>>);
 
 impl<S: AsRawFd + Drop> ReadHalf<S> {
     pub fn get(&self) -> &S {

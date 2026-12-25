@@ -17,5 +17,6 @@ pub mod Stealing
 pub mod Tables
 pub mod TaskHistory
 pub mod TasksHistory
+pub mod Transits
 pub mod Watching
 pub mod Workers

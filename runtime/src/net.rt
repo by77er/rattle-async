@@ -18,6 +18,13 @@ const AF_INET6: u16 = 10;
 /// `SOCK_STREAM`, with `SOCK_NONBLOCK` and `SOCK_CLOEXEC`.
 const STREAM: u32 = 1 | 0x800 | 0x8_0000;
 const EINPROGRESS: isize = 115;
+/// More than any system allows. Linux takes its own limit, `net.core.somaxconn`, instead.
+const MOST_WAITING: u32 = 0x7fff_ffff;
+
+/// This side was cleared. A new socket counts as ready, and so does one with old news. So a wait that nobody cleared for
+/// would end at once, and it needs one of these. Only `clear` makes one, and each is good for one wait.
+#[derive(Drop)]
+pub(crate) struct Cleared(Side);
 
 /// A socket that the reactor watches while this lives.
 pub(crate) struct Watched<S: AsRawFd + Drop> {
@@ -34,14 +41,17 @@ impl<S: AsRawFd + Drop> Watched<S> {
         Ok(Watched { socket, id, shared })
     }
 
+    /// Say this before each try.
     #[partial]
-    pub(crate) fn clear(&self, side: Side) {
+    pub(crate) fn clear(&self, side: Side) -> Cleared {
         self.shared.reactor.clear(self.id, side);
+        Cleared(side)
     }
 
-    /// Whether it has become ready since the last `clear`. If not, the waker is called when it does.
+    /// Whether it has become ready since that `clear`. If not, the waker is called when it does.
     #[partial]
-    pub(crate) fn wait(&self, side: Side, waker: Waker) -> bool {
+    pub(crate) fn wait(&self, cleared: Cleared, waker: Waker) -> bool {
+        let Cleared(side) = cleared;
         self.shared.reactor.wait(self.id, side, waker)
     }
 
@@ -50,7 +60,9 @@ impl<S: AsRawFd + Drop> Watched<S> {
         self.shared.reactor.forget(self.id, side);
     }
 
-    pub(crate) fn ready(&self, side: Side) -> Ready<'_> {
+    /// Is ready once it has become ready since that `clear`.
+    pub(crate) fn ready(&self, cleared: Cleared) -> Ready<'_> {
+        let Cleared(side) = cleared;
         Ready { shared: &self.shared, id: self.id, side }
     }
 }
@@ -107,6 +119,9 @@ impl Source<net::TcpListener> {
     #[unconfined]
     pub(crate) fn bind(shared: Arc<Shared>, address: SocketAddr) -> io::Result<TcpListener> {
         let listener = net::TcpListener::bind(address)?;
+        // std lets 128 connections wait to be accepted. If more come at once, Linux drops them and their peers try again
+        // only a second later. This sets the most that the system allows.
+        answer(linux::listen(listener.as_raw_fd().cast_unsigned(), MOST_WAITING))?;
         listener.set_nonblocking(true)?;
         Ok(Source(Watched::new(shared, listener)?))
     }
@@ -123,14 +138,14 @@ impl Source<net::TcpListener> {
     pub async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
         loop {
             Begin.await;
-            self.0.clear(Side::Read);
+            let cleared = self.0.clear(Side::Read);
             let result = self.0.socket.accept();
             if !would_block(&result) {
                 let (stream, address) = result?;
                 stream.set_nonblocking(true)?;
                 return Ok((Source(Watched::new(self.0.shared.clone(), stream)?), address));
             }
-            self.0.ready(Side::Read).await;
+            self.0.ready(cleared).await;
         }
     }
 }
@@ -199,11 +214,20 @@ impl Source<net::TcpStream> {
     pub(crate) async fn connect(shared: Arc<Shared>, address: SocketAddr) -> io::Result<TcpStream> {
         // Linux says that a socket is closed before its first `connect`, so the reactor sees it only after that.
         let socket = Watched::new(shared, start_connecting(&address)?)?;
-        socket.ready(Side::Write).await;
-        if let Some(error) = socket.socket.take_error()? {
-            return Err(error);
+        // `connect` has only begun it. As everywhere: clear, then look, then wait.
+        loop {
+            Begin.await;
+            let cleared = socket.clear(Side::Write);
+            if let Some(error) = socket.socket.take_error()? {
+                return Err(error);
+            }
+            match socket.socket.peer_addr() {
+                Ok(_) => return Ok(Source(socket)),
+                Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
+                Err(error) => return Err(error),
+            }
+            socket.ready(cleared).await;
         }
-        Ok(Source(socket))
     }
 
     #[partial]

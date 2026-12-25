@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Passes bytes on through a buffer or a pipe, and the load for that. relay.py runs it.
+rattle_binary(
+    name = "relay",
+    o3 = True,
+    proved = False,
+    deps = [
+        "//runtime:rattle_async",
+        "@rattle//library/std",
+    ],
+)

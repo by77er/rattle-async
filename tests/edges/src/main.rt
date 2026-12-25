@@ -4,11 +4,16 @@
 #![targets("x86_64-linux")]
 
 use rattle_async::net::TcpStream;
+use rattle_async::pipe::Pipe;
+use rattle_async::source::{ReadHalf, WriteHalf};
 use rattle_async::{Handle, Runtime};
 use std::env;
 use std::future::{Future, pending, ready};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{self, Ipv4Addr, SocketAddr};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::os::unix::net::UnixStream;
 use std::println;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -623,6 +628,286 @@ fn races(rounds: u32) {
     check("a task that is canceled from many threads is dropped once", good && wait_until(move || seen.load(Ordering::SeqCst) == all));
 }
 
+/// Byte number `at` of what the tests of pipes send.
+fn nth(at: usize) -> u8 {
+    (at % 251) as u8
+}
+
+/// Sends so many bytes in pieces of odd sizes, and then says that this was all.
+#[partial]
+#[unconfined]
+async fn send<S: AsRawFd + Drop>(mut to: WriteHalf<S>, size: usize, end: fn(&S)) -> bool
+where
+    for<'a> &'a S: Write,
+{
+    let (mut sent, mut piece) = (0, 1);
+    while sent < size {
+        let bytes: Vec<u8> = (sent..size.min(sent + piece)).map(nth).collect();
+        if to.write_all(&bytes).await.is_err() {
+            return false;
+        }
+        sent += bytes.len();
+        piece = piece * 7 % 100_003;
+    }
+    end(to.get());
+    true
+}
+
+/// How many bytes came until the end, or none if one of them is wrong. It rests now and then, so that all is full behind it.
+#[partial]
+#[unconfined]
+async fn receive<S: AsRawFd + Drop>(handle: Handle, mut from: ReadHalf<S>) -> Option<usize>
+where
+    for<'a> &'a S: Read,
+{
+    let mut buffer = std::vec![0u8; 50_000];
+    let (mut seen, mut turn) = (0, 0);
+    loop {
+        let count = from.read(&mut buffer).await.ok()?;
+        if count == 0 {
+            return Some(seen);
+        }
+        if buffer[..count].iter().enumerate().any(|(index, byte)| *byte != nth(seen + index)) {
+            return None;
+        }
+        seen += count;
+        turn += 1;
+        if turn % 64 == 0 {
+            handle.sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+/// Passes on all that comes. Each step gets so little time that many of them are given up, and that must lose nothing.
+#[partial]
+#[unconfined]
+async fn relay<S: AsRawFd + Drop, T: AsRawFd + Drop>(handle: Handle, mut from: ReadHalf<S>, mut to: WriteHalf<T>, end: fn(&T)) -> Option<u32> {
+    let mut pipe = Pipe::new().ok()?;
+    let mut late = 0;
+    loop {
+        match handle.timeout(Duration::from_micros(50), from.read_to(&mut pipe)).await {
+            Ok(Ok(0)) => {
+                end(to.get());
+                return Some(late);
+            }
+            Ok(Ok(count)) => {
+                // It takes no more while something waits, and says how much that is.
+                if count != pipe.waits() || !matches!(from.read_to(&mut pipe).await, Ok(same) if same == count) {
+                    return None;
+                }
+            }
+            Ok(Err(_)) => return None,
+            Err(_) => late += 1,
+        }
+        while pipe.waits() > 0 {
+            let before = pipe.waits();
+            match handle.timeout(Duration::from_micros(50), to.write_from(&mut pipe)).await {
+                Ok(Ok(count)) if count > 0 && before == count + pipe.waits() => {}
+                Ok(_) => return None,
+                Err(_) => {
+                    if pipe.waits() != before {
+                        return None;
+                    }
+                    late += 1;
+                }
+            }
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn end_tcp(socket: &net::TcpStream) {
+    let _ = socket.shutdown(net::Shutdown::Write);
+}
+
+#[partial]
+#[unconfined]
+fn end_unix(socket: &UnixStream) {
+    let _ = socket.shutdown(net::Shutdown::Write);
+}
+
+/// Two ends of a TCP connection.
+#[partial]
+#[unconfined]
+async fn tcp_pair(handle: Handle) -> std::io::Result<(TcpStream, TcpStream)> {
+    let mut listener = handle.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    let near = handle.connect(listener.local_addr()?).await?;
+    let (far, _) = listener.accept().await?;
+    Ok((near, far))
+}
+
+/// From TCP to a Unix socket and back to TCP, with a relay in between each time.
+#[partial]
+#[unconfined]
+async fn through_pipes(handle: Handle, size: usize) -> std::io::Result<bool> {
+    let (first, second) = tcp_pair(handle.clone()).await?;
+    let (third, fourth) = UnixStream::pair()?;
+    let (third, fourth) = (handle.watch(third)?, handle.watch(fourth)?);
+    let (fifth, sixth) = tcp_pair(handle.clone()).await?;
+    let (_first_in, first) = first.split();
+    let (second, _second_out) = second.split();
+    let (_third_in, third) = third.split();
+    let (fourth, _fourth_out) = fourth.split();
+    let (_fifth_in, fifth) = fifth.split();
+    let (sixth, _sixth_out) = sixth.split();
+    let sending = handle.spawn(send(first, size, end_tcp));
+    let one = handle.spawn(relay(handle.clone(), second, third, end_unix));
+    let two = handle.spawn(relay(handle.clone(), fourth, fifth, end_tcp));
+    let seen = receive(handle.clone(), sixth).await;
+    let (one, two) = (one.await, two.await);
+    let were_late = matches!((one, two), (Ok(Some(one)), Ok(Some(two))) if one + two > 0);
+    Ok(matches!(sending.await, Ok(true)) && seen == Some(size) && were_late)
+}
+
+/// A peer that has gone is an error, and what waited stays in the pipe. An empty pipe has nothing to give.
+#[partial]
+#[unconfined]
+async fn pipe_to_nobody(handle: Handle) -> std::io::Result<bool> {
+    let mut pipe = Pipe::new()?;
+    let (mut from, mut source) = tcp_pair(handle.clone()).await?;
+    let (mut to, gone) = tcp_pair(handle.clone()).await?;
+    let nothing = matches!(to.write_from(&mut pipe).await, Ok(0));
+    drop(gone);
+    let mut failed = false;
+    for _ in 0..100 {
+        source.write_all(&[1; 1000]).await?;
+        from.read_to(&mut pipe).await?;
+        let before = pipe.waits();
+        if to.write_from(&mut pipe).await.is_err() {
+            failed = before > 0 && pipe.waits() == before;
+            break;
+        }
+        handle.sleep(Duration::from_millis(1)).await;
+    }
+    Ok(nothing && failed)
+}
+
+/// A relay between two peers that never stop, on the only worker. The others still get their turns.
+#[partial]
+#[unconfined]
+async fn pipe_takes_turns(handle: Handle) -> std::io::Result<bool> {
+    let (near, far) = tcp_pair(handle.clone()).await?;
+    let (_near_in, near) = near.split();
+    let (far, _far_out) = far.split();
+    let (there, back) = tcp_pair(handle.clone()).await?;
+    let (_there_in, there) = there.split();
+    let (mut back, _back_out) = back.split();
+    let sending = handle.spawn(send(near, usize::MAX, end_tcp));
+    let moving = handle.spawn(async move {
+        let (mut far, mut there) = (far, there);
+        let Ok(mut pipe) = Pipe::new() else { return };
+        while matches!(far.read_to(&mut pipe).await, Ok(count) if count > 0) {
+            while pipe.waits() > 0 {
+                if there.write_from(&mut pipe).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let taking = handle.spawn(async move {
+        let mut buffer = std::vec![0u8; 65_536];
+        while matches!(back.read(&mut buffer).await, Ok(count) if count > 0) {}
+    });
+    let start = Instant::now();
+    for _ in 0..20 {
+        handle.sleep(Duration::from_millis(5)).await;
+    }
+    let is_soon = start.elapsed() < Duration::from_secs(2);
+    sending.cancel();
+    moving.cancel();
+    taking.cancel();
+    Ok(is_soon)
+}
+
+#[partial]
+#[unconfined]
+fn pipes() {
+    begin("pipes");
+    let before = entries("/proc/self/fd");
+    let runtime = start(3);
+    let handle = runtime.handle().clone();
+    let whole = runtime.run(through_pipes(handle.clone(), 30_000_000));
+    check("what goes through pipes comes out whole, even if steps are given up", matches!(whole, Ok(Ok(true))));
+    let nobody = runtime.run(pipe_to_nobody(handle));
+    check("a pipe keeps what a peer that has gone didn't take", matches!(nobody, Ok(Ok(true))));
+    drop(runtime);
+    let runtime = start(1);
+    let handle = runtime.handle().clone();
+    check("a busy pipe lets others have their turns", matches!(runtime.run(pipe_takes_turns(handle)), Ok(Ok(true))));
+    drop(runtime);
+    check("no pipe's descriptor stays open", entries("/proc/self/fd") == before);
+}
+
+/// `connect` is ready only once there is a connection. A listener with the shortest queue takes a few, and Linux drops the
+/// others until somebody accepts.
+#[partial]
+#[unconfined]
+async fn connects_late(handle: Handle) -> std::io::Result<bool> {
+    let listener = net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    let shortened = linux::listen(listener.as_raw_fd().cast_unsigned(), 0) == 0;
+    let address = listener.local_addr()?;
+    let mut streams = Vec::new();
+    loop {
+        match handle.timeout(Duration::from_millis(200), handle.connect(address)).await {
+            Ok(stream) => {
+                let stream = stream?;
+                if stream.get().peer_addr().is_err() || streams.len() > 50 {
+                    return Ok(false);
+                }
+                streams.push(stream);
+            }
+            Err(_) => break,
+        }
+    }
+    // This one waits too, until there is room and Linux tries again.
+    let waiting = handle.spawn({
+        let handle = handle.clone();
+        async move { handle.connect(address).await }
+    });
+    handle.sleep(Duration::from_millis(50)).await;
+    for _ in &streams {
+        let _ = listener.accept()?;
+    }
+    let came = handle.timeout(Duration::from_secs(10), waiting).await;
+    let has_peer = matches!(came, Ok(Ok(Ok(stream))) if stream.get().peer_addr().is_ok());
+    drop(listener);
+    let refused = matches!(handle.connect(address).await, Err(error) if error.kind() == ErrorKind::ConnectionRefused);
+    Ok(shortened && has_peer && refused)
+}
+
+/// Many connect at once while nobody accepts. If a listener's queue is short, Linux drops most of them, and they try again
+/// only after a second.
+#[partial]
+#[unconfined]
+fn crowd() {
+    begin("a crowd");
+    let limit = std::fs::read_to_string("/proc/sys/net/core/somaxconn").ok().and_then(|it| it.trim().parse::<u32>().ok()).unwrap_or(128);
+    let count = limit.min(400);
+    let runtime = start(2);
+    let handle = runtime.handle().clone();
+    let connected = runtime.run(async move {
+        let Ok(listener) = handle.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))) else { return 0 };
+        let Ok(address) = listener.local_addr() else { return 0 };
+        let mut set = handle.set();
+        for _ in 0..count {
+            let handle = handle.clone();
+            set.spawn(async move { handle.timeout(Duration::from_millis(800), handle.connect(address)).await });
+        }
+        let mut streams = Vec::new();
+        while let Some(outcome) = set.next().await {
+            if let Ok(Ok(Ok(stream))) = outcome {
+                streams.push(stream);
+            }
+        }
+        streams.len() as u32
+    });
+    check("a crowd of connections waits in the listener's queue", connected == Ok(count));
+    begin("connecting");
+    let handle = runtime.handle().clone();
+    check("a connection is there once connect is ready, and not before", matches!(runtime.run(connects_late(handle)), Ok(Ok(true))));
+}
+
 /// With an argument, it runs only the tests whose names have it.
 #[partial]
 #[unconfined]
@@ -647,6 +932,12 @@ fn main() {
     }
     if runs("sockets") {
         sockets();
+    }
+    if runs("pipes") {
+        pipes();
+    }
+    if runs("crowd") {
+        crowd();
     }
     if runs("races") {
         races(300);

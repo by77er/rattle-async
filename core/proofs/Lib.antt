@@ -13,6 +13,7 @@ pub mod SomeRun
 pub mod TableGoals
 pub mod TaskHistories
 pub mod TasksHistories
+pub mod Transits
 pub mod Watching
 pub mod Workers
 pub from Rattle.async_core.crate.proofs.Rules use default_tactic
