@@ -1,9 +1,10 @@
--- What a poll of a `JoinHandle` shows.
+-- What a poll of a `JoinHandle` or a scoped future shows.
 from RattleGenerated.Prelude use ThisTarget
 
 mod Polls ⦃this_target : ThisTarget⦄ where
 
-from Rattle.rattle_async.crate.needs use join-impl-Future-for-JoinHandle-F-poll-returns-goal
+from Rattle.rattle_async.crate.needs use
+    join-impl-Future-for-JoinHandle-F-poll-returns-goal, context-impl-Future-for-Scoped-F-poll-returns-goal
 from Rattle.std.contracts use
     collections-btree_map-BTreeMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
     sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden, sync-keyed_mutex-KeyedMutex-read-Hidden, string-String-read-Hidden,
@@ -39,3 +40,22 @@ join-impl-Future-for-JoinHandle-F-poll-returns generics known = record {
           (known.take.ensures.value output (grind only (known.match-take, is)))));
   waits = λ _ _. refl;
 }
+
+-- A poll keeps the same snapshot. All progress, including the result, comes from the wrapped future.
+pub context-impl-Future-for-Scoped-F-poll-returns {𝓁} :
+    ⦃dyn : sync-arc-object-ArcDyn-read-Hidden {𝓁}⦄
+    → context-impl-Future-for-Scoped-F-poll-returns-goal {𝓁}
+context-impl-Future-for-Scoped-F-poll-returns generics known =
+    let reaches = generics.F-Future.reaches in
+    let same : known.borrow-poll.new ≡ known.args.self.new.future = grind only known.end-self in
+    record {
+      advances = λ start before.
+          (grind only (before.0, known.end-self),
+            subst (λ now. reaches start.future now known.poll.result) same
+              (known.poll.ensures.advances start.future before.1));
+      can_finish = λ output is.
+          let found = known.poll.ensures.can_finish output is in
+          (record { value = known.args.self.new.value; future = found.0 },
+            (refl, subst (λ now. reaches found.0 now known.poll.result) same found.1));
+      waits = λ _ _. refl;
+    }

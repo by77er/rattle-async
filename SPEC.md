@@ -23,6 +23,23 @@ The decisions that the promises need are in the crate `core`, which starts no th
 
 The other decisions are which queue a new job joins, who steals from whom, and which worker is woken to steal. No promise depends on them, so they are plain code in [executor.rt](runtime/src/executor.rt).
 
+## Job context
+
+[`Scoped<F>`](runtime/src/context.rt) pairs a future with a snapshot. The [poll proof](runtime/proofs/Polls.antt)
+keeps that snapshot unchanged. Every step advances the inner future according to its own `reaches` relation, and
+a ready result comes from that future. The constructor `scope` preserves the supplied future. `scope_call` takes
+the precondition of the function that makes the future and promises its postcondition for the wrapped future.
+
+[`Work`](runtime/src/task.rt) owns a reference to the snapshot taken when the task is spawned. The worker gives its
+thread a weak reference only while it runs the job. A nested scope does the same while making or polling a
+future. Each guard keeps the previous view on the stack and restores it before the enclosing call returns. A
+thread's slot never owns a user's value. The value travels with the job when it is queued again or stolen.
+
+The library gives no contract connecting one access to a thread local with the next. As with the budget, the
+argument that a child sees its parent's value relies on the thread keeping what it wrote. Type lookup, the
+choice of value at spawn, restoration on cancellation and isolation across workers are [tested](tests/context/src/main.rt).
+The poll proof alone makes no claim about these, nor about which value a destructor sees.
+
 ## The promises
 
 **1. No memory errors or data races.** Rattle gives this to every program that it verifies.

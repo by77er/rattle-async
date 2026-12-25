@@ -1,0 +1,195 @@
+//! A task keeps its context when it moves. A worker gives it back at the end of each poll.
+
+#![targets("x86_64-linux")]
+
+use rattle_async::context::{current, detached, scope, scope_call};
+use rattle_async::{Handle, Runtime, yield_now};
+use std::boxed::Box;
+use std::future::{Future, pending};
+use std::println;
+use std::process;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
+use std::thread;
+use std::time::Duration;
+
+#[partial]
+#[unconfined]
+fn check(name: &str, holds: bool) {
+    if !holds {
+        println!("FAILED: {name}");
+        process::exit(1);
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn read_twice(expected: Option<u64>) -> Option<u64> {
+    check("context on first poll", current::<u64>() == expected);
+    yield_now().await;
+    current::<u64>()
+}
+
+/// Move a suspended future by hand so the test does not depend on whether a worker steals it.
+#[partial]
+#[unconfined]
+fn migration() {
+    let mut future = Box::pin(scope(11u64, read_twice(Some(11))));
+    let mut context = Context::from_waker(Waker::noop());
+    check("the first poll yields", future.as_mut().poll(&mut context).is_pending());
+    check("the old worker is clear", current::<u64>().is_none());
+
+    thread::spawn(move || {
+        let mut context = Context::from_waker(Waker::noop());
+        let answer = future.as_mut().poll(&mut context);
+        check("a new worker resumes the scope", matches!(answer, Poll::Ready(Some(11))));
+        check("the new worker is clear", current::<u64>().is_none());
+    }).join();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Request {
+    tenant: u32,
+    id: u64,
+}
+
+/// A service can start work while building its reply future, before the first poll.
+#[partial]
+#[unconfined]
+async fn call(handle: Handle) {
+    let request = Request { tenant: 3, id: 29 };
+    let reply = scope_call(request, move || {
+        check("the service sees the request immediately", current::<Request>() == Some(request));
+        let child = handle.spawn(async { current::<Request>() });
+        async move {
+            check("the reply sees the request on entry", current::<Request>() == Some(request));
+            check("work started by the service inherited", child.await == Ok(Some(request)));
+            yield_now().await;
+            current::<Request>()
+        }
+    });
+    check("constructing the reply restored the caller", current::<u64>() == Some(17));
+    check("the reply kept its request", reply.await == Some(request));
+    check("the reply restored the caller", current::<u64>() == Some(17));
+}
+
+#[partial]
+#[unconfined]
+async fn nested(handle: Handle) {
+    check("the task begins with no context", current::<u64>().is_none());
+    let result = scope(17u64, async move {
+        call(handle.clone()).await;
+        let nested = scope(23u64, read_twice(Some(23))).await;
+        check("the inner value survives a yield", nested == Some(23));
+        check("the outer value is restored", current::<u64>() == Some(17));
+
+        scope(5u32, async {
+            check("a different type hides the old value", current::<u64>().is_none());
+            check("the new type is visible", current::<u32>() == Some(5));
+        }).await;
+        check("the inner type left with its scope", current::<u32>().is_none());
+
+        let erased = handle.spawn_any(read_twice(Some(17)));
+        let independent = handle.spawn(detached(read_twice(None)));
+        let outside = detached(async move {
+            check("a detached scope starts empty", current::<u64>().is_none());
+            handle.spawn(read_twice(None))
+        }).await;
+        check("the erased task inherited", erased.await == Ok(Some(17)));
+        check("the detached task stayed empty", independent.await == Ok(None));
+        check("a child of detached work stayed empty", outside.await == Ok(None));
+        current::<u64>()
+    }).await;
+    check("the outer scope returns its own value", result == Some(17));
+    check("the task ends with no context", current::<u64>().is_none());
+}
+
+/// The parent finishes before the child is allowed to read its value.
+#[partial]
+#[unconfined]
+fn outliving(runtime: &Runtime) {
+    let handle = runtime.handle().clone();
+    let gate = Arc::new(AtomicU64::new(0));
+    let waiting = gate.clone();
+    let parent = scope(31u64, async move {
+        handle.spawn(async move {
+            while waiting.load(Ordering::SeqCst) == 0 {
+                yield_now().await;
+            }
+            current::<u64>()
+        })
+    });
+    let child = runtime.run(parent).expect("parent was canceled");
+    gate.store(1, Ordering::SeqCst);
+    check("the child's snapshot outlives the parent", child.wait() == Ok(Some(31)));
+}
+
+#[partial]
+#[unconfined]
+async fn cancellation(handle: Handle, single: bool) {
+    if single {
+        // The only worker is polling this task. Its child cannot have been polled.
+        let child = handle.spawn(scope(37u64, async {
+            check("a canceled task was polled", false);
+        }));
+        child.cancel();
+        check("canceled before the first poll", child.await.is_err());
+    }
+
+    let started = Arc::new(AtomicU64::new(0));
+    let signal = started.clone();
+    let task = handle.spawn(scope(41u64, async move {
+        check("the child enters its scope", current::<u64>() == Some(41));
+        signal.store(1, Ordering::SeqCst);
+        pending::<()>().await;
+    }));
+    while started.load(Ordering::SeqCst) == 0 {
+        yield_now().await;
+    }
+    task.cancel();
+    check("the suspended child was canceled", task.await.is_err());
+
+    let slow = scope(43u64, pending::<()>());
+    check("timeout drops a pending scope", handle.timeout(Duration::from_millis(0), slow).await.is_err());
+    check("the caller kept its value", current::<u64>() == Some(47));
+}
+
+/// A set belongs to the caller. Each of its tasks inherits from the scope at spawn.
+#[partial]
+#[unconfined]
+async fn interleaved(handle: Handle) {
+    let mut tasks = handle.set();
+    for id in 0..128u64 {
+        scope(id, async {
+            tasks.spawn(async move {
+                for _ in 0..32 {
+                    check("each task sees its own value", current::<u64>() == Some(id));
+                    yield_now().await;
+                }
+            });
+        }).await;
+        check("the set's owner stays outside", current::<u64>().is_none());
+    }
+    for _ in 0..128 {
+        check("a set member finished", tasks.next().await == Some(Ok(())));
+    }
+    check("the set is empty", tasks.next().await.is_none());
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    migration();
+    for workers in [1, 4] {
+        let runtime = Runtime::new(workers).expect("could not start the runtime");
+        let handle = runtime.handle().clone();
+        runtime.run(nested(handle.clone())).expect("nested scopes");
+        outliving(&runtime);
+        let cancel = cancellation(handle.clone(), workers == 1);
+        runtime.run(scope(47u64, cancel)).expect("cancellation");
+        runtime.run(interleaved(handle)).expect("interleaved scopes");
+        check("the next task is unscoped", runtime.run(read_twice(None)) == Ok(None));
+        println!("ok: job contexts with {workers} worker(s)");
+    }
+}

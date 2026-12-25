@@ -23,7 +23,7 @@ BUDGET, SENTRY = "core/src/budget.rt", "core/src/sentry.rt"
 PERMITS, FLAG, TICKS, GROUP, CAST, AHEAD, REPLY = (
     f"core/src/{name}.rt" for name in ("permits", "flag", "ticks", "group", "cast", "ahead", "reply"))
 SELECT, WAIT, NUDGE = "kit/src/select.rt", "kit/src/wait.rt", "core/src/nudge.rt"
-TIME = "runtime/src/time.rt"
+TIME, CONTEXT = "runtime/src/time.rt", "runtime/src/context.rt"
 LINE, STAFF = "core/src/line.rt", "core/src/staff.rt"
 EXECUTOR, TASK, JOIN, NET, REACTOR = (f"runtime/src/{name}.rt" for name in ("executor", "task", "join", "net", "reactor"))
 TURNS, SOURCE = "runtime/src/turns.rt", "runtime/src/source.rt"
@@ -49,6 +49,9 @@ MUTATIONS = [
      "        let cleared = crate::net::Cleared(side);\n"),
     ("a deadline comes too soon", TICKS, "now + duration as u64 }", "now }"),
     ("a deadline comes late", TICKS, "if duration >= most - now as u128 { u64::MAX }", "if duration >= 1 << 60 { u64::MAX }"),
+    ("a scoped poll forgets its snapshot", CONTEXT,
+     "        let _restore = enter(&self.value);",
+     "        self.value = None;\n        let _restore = enter(&self.value);"),
     ("a timeout loses the output", TIME, "            return Poll::Ready(Ok(output));", "            let _lost = output;"),
     ("a nudge that came early is lost", NUDGE, "        let was_here = self.is_here;\n        self.is_here = false;\n        was_here",
      "        self.is_here = false;\n        false"),
@@ -265,9 +268,9 @@ MUTATIONS = [
         }""",
      "        let _job = self.rouse();"),
     ("a job gets the token of another task", TASK,
-     "        Job { task, work: Work { future, waker }, token }",
+     "        Job { task, work: Work { future, waker, inherited }, token }",
      "        let (_state, other) = State::<Work>::new();\n        let _token = token;\n"
-     "        Job { task, work: Work { future, waker }, token: other }"),
+     "        Job { task, work: Work { future, waker, inherited }, token: other }"),
     ("a task is polled after it finished", TASK,
      "                drop(work);\n                task.state",
      "                drop(work);\n                let _again = work.future.as_mut().poll(&mut Context::from_waker(Waker::noop()));\n"
