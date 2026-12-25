@@ -4,8 +4,9 @@
 #![targets("x86_64-linux")]
 
 use rattle_async::net::TcpStream;
-use rattle_async::{Handle, Runtime};
+use rattle_async::{Handle, Runtime, yield_now};
 use std::env;
+use std::future::ready;
 use std::hint;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -170,6 +171,58 @@ fn under_a_flood(threads: usize) -> u64 {
     worst.load(Ordering::SeqCst)
 }
 
+/// Another task's turns, counted.
+#[partial]
+#[unconfined]
+async fn turns(count: Arc<AtomicU64>) {
+    loop {
+        count.fetch_add(1, Ordering::SeqCst);
+        yield_now().await;
+    }
+}
+
+const DONE: u64 = 50_000;
+
+/// One worker, and a task that takes the results of tasks that are done already. It never has to wait. How often another
+/// task had a turn meanwhile, for each of three ways to wait for a task.
+#[partial]
+#[unconfined]
+fn beside_results() -> [u64; 3] {
+    let Ok(runtime) = Runtime::new(1) else {
+        return [0; 3];
+    };
+    let handle = runtime.handle().clone();
+    let (mut joins, mut any, mut set) = (Vec::new(), Vec::new(), handle.set());
+    for index in 0..DONE {
+        joins.push(handle.spawn(ready(index)));
+        any.push(handle.spawn_any(ready(index)));
+        set.spawn(ready(index));
+    }
+    while !handle.is_idle() {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let count = Arc::new(AtomicU64::new(0));
+    let other = handle.spawn(turns(count.clone()));
+    let counted = runtime.run(async move {
+        // The other one has begun.
+        yield_now().await;
+        let begin = count.load(Ordering::SeqCst);
+        for join in joins {
+            let _ = join.await;
+        }
+        let first = count.load(Ordering::SeqCst);
+        for it in any {
+            let _ = it.await;
+        }
+        let second = count.load(Ordering::SeqCst);
+        while set.next().await.is_some() {}
+        let third = count.load(Ordering::SeqCst);
+        [first - begin, second - first, third - second]
+    });
+    other.cancel();
+    counted.unwrap_or([0; 3])
+}
+
 /// Its arguments are the number of threads, and `measure` to only print the numbers.
 #[partial]
 #[unconfined]
@@ -189,6 +242,12 @@ fn main() {
         say("a task started by a long poll, with idle workers", started_by_a_long_poll(threads));
     }
     say("a timer under a flood on every worker", under_a_flood(threads));
+    for (name, count) in ["handles", "handles of any future", "a set"].into_iter().zip(beside_results()) {
+        // One turn after each 128 results, but for the few that end a poll elsewhere.
+        let fine = count >= DONE / 128 - 1 && count <= DONE / 128 + 2;
+        println!("{} turns beside {DONE} results from {name}: {count}", if fine { "ok:    " } else { "FAILED:" });
+        failed = failed || !fine;
+    }
     if failed && !measures {
         process::exit(1);
     }

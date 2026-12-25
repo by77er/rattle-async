@@ -1,4 +1,6 @@
 pub mod Filled
 pub mod Pairs
+pub mod Waits
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 pub from Rattle.async_kit.crate.proofs.Pairs use *
+pub from Rattle.async_kit.crate.proofs.Waits use *

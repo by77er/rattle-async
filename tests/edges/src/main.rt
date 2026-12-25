@@ -4,10 +4,9 @@
 #![targets("x86_64-linux")]
 
 use rattle_async::net::TcpStream;
-use rattle_async::time::timeout;
 use rattle_async::{Handle, Runtime};
 use std::env;
-use std::future::Future;
+use std::future::{Future, pending, ready};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::println;
@@ -355,6 +354,19 @@ fn thread_counts() {
     check("200 threads run 200 tasks at once", has_workers(200));
 }
 
+/// Whether a new connection, and one that was accepted, leave Linux's own setting alone, and take ours.
+#[partial]
+#[unconfined]
+async fn no_delay_of_ours(handle: Handle) -> std::io::Result<bool> {
+    let mut listener = handle.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    let one = handle.connect(listener.local_addr()?).await?;
+    let (other, _) = listener.accept().await?;
+    let untouched = !one.get().nodelay()? && !other.get().nodelay()?;
+    one.get().set_nodelay(true)?;
+    other.get().set_nodelay(true)?;
+    Ok(untouched && one.get().nodelay()? && other.get().nodelay()?)
+}
+
 // ---- Time
 
 #[partial]
@@ -363,15 +375,31 @@ async fn odd_times(handle: Handle) -> bool {
     let start = Instant::now();
     handle.sleep(Duration::ZERO).await;
     let zero = start.elapsed() < Duration::from_millis(500);
-    let endless = timeout(&handle, Duration::from_millis(20), handle.sleep(Duration::MAX)).await.is_err();
-    let long = timeout(&handle, Duration::MAX, handle.sleep(Duration::from_millis(5))).await.is_ok();
+    let endless = handle.timeout(Duration::from_millis(20), handle.sleep(Duration::MAX)).await.is_err();
+    let long = handle.timeout(Duration::MAX, handle.sleep(Duration::from_millis(5))).await.is_ok();
     // A timer that is set again and again, from different tasks' wakers, still fires.
     let mut slow = handle.sleep(Duration::from_millis(30));
     let mut early = 0;
-    while timeout(&handle, Duration::from_millis(1), &mut slow).await.is_err() {
+    while handle.timeout(Duration::from_millis(1), &mut slow).await.is_err() {
         early += 1;
     }
     zero && endless && long && early > 0
+}
+
+/// Both count from the call, however late somebody looks.
+#[partial]
+#[unconfined]
+async fn from_the_call(handle: Handle) -> bool {
+    let half = Duration::from_millis(50);
+    let sleep = handle.sleep(half);
+    let endless = handle.timeout(half, pending::<()>());
+    let late = handle.timeout(half, ready(7));
+    thread::sleep(half * 2);
+    let start = Instant::now();
+    sleep.await;
+    let is_over = endless.await.is_err();
+    // The time is up here too, but the future is ready when somebody looks, and is asked first.
+    is_over && late.await == Ok(7) && start.elapsed() < half
 }
 
 #[partial]
@@ -379,7 +407,7 @@ async fn odd_times(handle: Handle) -> bool {
 async fn many_timeouts(handle: Handle, count: u32) -> u32 {
     let mut good = 0;
     for _ in 0..count {
-        if timeout(&handle, Duration::from_secs(3600), Yield(1)).await.is_ok() {
+        if handle.timeout(Duration::from_secs(3600), Yield(1)).await.is_ok() {
             good += 1;
         }
     }
@@ -393,6 +421,7 @@ fn times() {
     let runtime = start(4);
     let handle = runtime.handle().clone();
     check("times of 0 and of centuries", runtime.run(odd_times(handle.clone())) == Ok(true));
+    check("a sleep and a timeout count from the call", runtime.run(from_the_call(handle.clone())) == Ok(true));
     let mut tasks = Vec::new();
     for _ in 0..50 {
         tasks.push(handle.spawn(many_timeouts(handle.clone(), 2000)));
@@ -475,6 +504,7 @@ fn sockets() {
     let results = Arc::new(Mutex::new(Vec::new()));
     let errors = Arc::new(AtomicU64::new(0));
     let server = handle.spawn(listen(handle.clone(), place.clone(), results.clone(), errors.clone()));
+    check("TCP_NODELAY is the program's to set", matches!(runtime.run(no_delay_of_ours(handle.clone())), Ok(Ok(true))));
     let seen = place.clone();
     check("a server listens", wait_until(move || seen.lock().is_some()));
     let Some(address) = *place.lock() else {

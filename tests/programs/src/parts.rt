@@ -7,7 +7,6 @@ use async_kit::io::{Reader, write_all};
 use async_kit::semaphore::Semaphore;
 use async_kit::threads::Threads;
 use async_kit::{Either, join, select};
-use rattle_async::time::timeout;
 use rattle_async::{Canceled, yield_now};
 use std::format;
 use std::fs::File;
@@ -67,7 +66,7 @@ pub fn semaphore() {
         set.spawn(async move {
             // Some give up while they wait, at any moment.
             if index % 3 == 0 {
-                let _ = timeout(&handle, Duration::from_micros(index as u64), permits.acquire()).await;
+                let _ = handle.timeout(Duration::from_micros(index as u64), permits.acquire()).await;
                 return;
             }
             let _permit = permits.acquire().await;
@@ -176,7 +175,7 @@ pub fn intervals() {
         interval.tick().await;
         let fourth = begin.elapsed();
         // A tick that somebody gave up on still comes.
-        let _ = timeout(&handle, Duration::from_millis(5), interval.tick()).await;
+        let _ = handle.timeout(Duration::from_millis(5), interval.tick()).await;
         interval.tick().await;
         (third, fourth, begin.elapsed())
     });
@@ -376,7 +375,7 @@ pub fn reader() {
         let mut lines = Vec::new();
         // The second line's end is late, and a timeout on the way loses none of it.
         while lines.len() < 3 {
-            match timeout(&handle, Duration::from_millis(7), reader.line(100)).await {
+            match handle.timeout(Duration::from_millis(7), reader.line(100)).await {
                 Ok(Ok(Some(line))) => lines.push(line),
                 Ok(_) => return (lines, Vec::new(), None),
                 Err(_) => {}
@@ -449,7 +448,7 @@ pub fn blocking() {
                 file.write_all(&index.to_le_bytes()).is_ok()
             });
             if index % 3 == 0 {
-                let _ = timeout(&handle, Duration::from_micros(50), work).await;
+                let _ = handle.timeout(Duration::from_micros(50), work).await;
             } else if work.await != Ok(true) {
                 return false;
             }

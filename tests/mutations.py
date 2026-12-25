@@ -22,13 +22,22 @@ SEAT, CREW = "core/src/seat.rt", "core/src/crew.rt"
 BUDGET, SENTRY = "core/src/budget.rt", "core/src/sentry.rt"
 PERMITS, FLAG, TICKS, GROUP, CAST, AHEAD, REPLY = (
     f"core/src/{name}.rt" for name in ("permits", "flag", "ticks", "group", "cast", "ahead", "reply"))
-SELECT = "kit/src/select.rt"
+SELECT, WAIT, NUDGE = "kit/src/select.rt", "kit/src/wait.rt", "core/src/nudge.rt"
+TIME = "runtime/src/time.rt"
 LINE, STAFF = "core/src/line.rt", "core/src/staff.rt"
 EXECUTOR, TASK, JOIN, NET, REACTOR = (f"runtime/src/{name}.rt" for name in ("executor", "task", "join", "net", "reactor"))
 TURNS, SOURCE = "runtime/src/turns.rt", "runtime/src/source.rt"
 
 # What it breaks, the file, the text to replace, and the new text.
 MUTATIONS = [
+    ("a deadline comes too soon", TICKS, "now + duration as u64 }", "now }"),
+    ("a deadline comes late", TICKS, "if duration >= most - now as u128 { u64::MAX }", "if duration >= 1 << 60 { u64::MAX }"),
+    ("a timeout loses the output", TIME, "            return Poll::Ready(Ok(output));", "            let _lost = output;"),
+    ("a nudge that came early is lost", NUDGE, "        let was_here = self.is_here;\n        self.is_here = false;\n        was_here",
+     "        self.is_here = false;\n        false"),
+    ("a nudge stays for ever", NUDGE, "        self.is_here = false;\n        was_here", "        was_here"),
+    ("a wake leaves no nudge", NUDGE, "        self.is_here = true;\n", ""),
+    ("a thread stops its wait with no output", WAIT, "            return output;\n        }", "            let _lost = output;\n        }"),
     ("a permit that comes back is free while somebody waits", PERMITS,
      "                let _ = self.granted.insert(id, ());\n                return Some(Owed(waker));",
      "                self.free = self.free.saturating_add(1);\n                return Some(Owed(waker));"),

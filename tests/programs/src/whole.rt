@@ -9,7 +9,6 @@ use async_kit::semaphore::{Permit, Semaphore};
 use async_kit::threads::Threads;
 use async_kit::{Either, join, select};
 use rattle_async::net::{TcpListener, TcpStream};
-use rattle_async::time::timeout;
 use rattle_async::{Handle, yield_now};
 use std::env;
 use std::format;
@@ -302,7 +301,7 @@ async fn fetch(handle: Handle, address: SocketAddr, question: u32) -> Option<Str
             write_all(lines.get(), format!("{question}\n").as_bytes()).await?;
             lines.line(100).await
         };
-        if let Ok(Ok(Some(answer))) = timeout(&handle, Duration::from_millis(100), request).await {
+        if let Ok(Ok(Some(answer))) = handle.timeout(Duration::from_millis(100), request).await {
             return Some(answer);
         }
     }
@@ -395,7 +394,7 @@ pub fn shutdown() {
     stop.cancel();
     let ended = runtime.run(async move {
         let mut fine = 0;
-        let in_time = timeout(&handle, Duration::from_millis(100), async {
+        let in_time = handle.timeout(Duration::from_millis(100), async {
             while let Some(outcome) = set.next().await {
                 fine += (outcome == Ok(true)) as u32;
             }
@@ -519,6 +518,6 @@ pub fn process() {
     let Ok(mut process) = handle.watch(unsafe { OwnedFd::from_raw_fd(descriptor as i32) }) else {
         return check("the reactor takes a process", false);
     };
-    let waited = runtime.run(async move { timeout(&handle, Duration::from_secs(10), process.read_with(is_over)).await });
+    let waited = runtime.run(async move { handle.timeout(Duration::from_secs(10), process.read_with(is_over)).await });
     check("the end of a process", matches!(waited, Ok(Ok(Ok(())))));
 }

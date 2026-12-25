@@ -6,6 +6,7 @@
 use crate::executor::Shared;
 use crate::join::Canceled;
 use crate::task::Task;
+use crate::turns::may_begin;
 use async_core::lock::Lock;
 use async_core::reply::{Reply, Took};
 use async_core::shelf::Owed;
@@ -83,6 +84,10 @@ impl<T: Send + Drop + 'static> Future for AnyHandle<T> {
     #[partial]
     #[unconfined]
     fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Result<T, Canceled>> {
+        // To take a result is an operation like any other, or a task that awaits others that are done would never stop.
+        if may_begin(context).is_pending() {
+            return Poll::Pending;
+        }
         let waker = context.waker().clone();
         match self.place.with(move |place| total_if { ⊤ } panics_only_if { ⊥ } { place.take(waker) }) {
             Took::One(outcome, _waker) => Poll::Ready(outcome),

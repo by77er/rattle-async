@@ -1,11 +1,12 @@
-//! Timers and timeouts.
+//! Timers and timeouts. Each counts from the call that makes it, and not from its first poll.
+
+ghost { from Rattle.rattle_async.specs.Results use TimesOut };
 
 use std::error::Error;
 use std::fmt;
 use crate::executor::Shared;
-use crate::runtime::Handle;
 use crate::turns::may_begin;
-use async_core::ticks::next_tick;
+use async_core::ticks::{deadline, next_tick};
 use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -31,7 +32,7 @@ impl Sleep {
     #[partial]
     #[unconfined]
     pub(crate) fn new(shared: Arc<Shared>, duration: Duration) -> Sleep {
-        let time = shared.reactor.now().saturating_add(nanos_of(duration));
+        let time = deadline(shared.reactor.now(), duration.as_nanos());
         Sleep::until(shared, time)
     }
 
@@ -84,7 +85,7 @@ impl Drop for Sleep {
     }
 }
 
-/// Ticks at regular times. Made by [`Handle::interval`].
+/// Ticks at regular times. Made by [`crate::Handle::interval`].
 ///
 /// A tick that nobody waited for in time is left out, and the next ones come when they would have: a program that was
 /// held up doesn't get a burst of late ticks, and the ticks don't drift. When they come is proved in
@@ -128,32 +129,40 @@ impl fmt::Display for Elapsed {
 
 impl Error for Elapsed {}
 
-/// Gives the future's output, or cancels it when the time has passed.
-#[partial]
-#[unconfined]
-pub async fn timeout<F: Future + Drop>(handle: &Handle, duration: Duration, future: F) -> Result<F::Output, Elapsed> {
-    let mut future = future;
-    let mut sleep = handle.sleep(duration);
-    Race { future: &pin mut future, sleep: &pin mut sleep }.await
-}
-
+/// Gives the future's output, or cancels it when the time has passed. Made by [`crate::Handle::timeout`].
+///
+/// The future is asked first. So if it is ready by the time that somebody looks, its output counts, even if that is late.
 #[derive(Drop)]
-struct Race<'a, F> {
-    future: &'a pin mut F,
-    sleep: &'a pin mut Sleep,
+#[must_use]
+pub struct Timeout<F> {
+    pin future: F,
+    pin sleep: Sleep,
 }
 
-impl<'a, F: Future + Drop> Future for Race<'a, F> {
+impl<F: Future + Drop> Timeout<F> {
+    #[partial]
+    #[unconfined]
+    pub(crate) fn new(shared: Arc<Shared>, duration: Duration, future: F) -> Timeout<F>
+        ensures { result.future ≡ future }
+    {
+        Timeout { future, sleep: Sleep::new(shared, duration) }
+    }
+}
+
+impl<F: Future + Drop> Future for Timeout<F> {
     type Output = Result<F::Output, Elapsed>;
+
+    /// Its output is one that its future gave.
+    ghost reaches = { λ start now result. TimesOut F-Future.reaches start.future now.future result };
 
     #[partial]
     #[unconfined]
     fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Result<F::Output, Elapsed>> {
-        if let Poll::Ready(output) = F::poll(&pin mut *self.future, context) {
+        if let Poll::Ready(output) = F::poll(&pin mut self.future, context) {
             return Poll::Ready(Ok(output));
         }
         // It asks for no part of the budget, or a future that uses it all up would never run out of time.
-        match Sleep::look(&pin mut *self.sleep, context) {
+        match Sleep::look(&pin mut self.sleep, context) {
             Poll::Ready(()) => Poll::Ready(Err(Elapsed)),
             Poll::Pending => Poll::Pending,
         }

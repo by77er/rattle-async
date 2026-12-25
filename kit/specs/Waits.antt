@@ -1,0 +1,7 @@
+-- What a thread that waits for a future gets.
+from RattleGenerated.Prelude use Pending, Poll, Ready
+
+-- A future that began as `first` gave this output, after some polls.
+abbrev pub Gives {𝓁} : {F Output : Type 0} → (F → F → Poll Output → Type 𝓁) → (first : F) → Output → Type 𝓁
+Gives {F} reaches first output =
+    (last : F) × ((start : F) → reaches start first Pending → reaches start last (Ready output))

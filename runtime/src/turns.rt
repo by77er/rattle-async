@@ -92,8 +92,8 @@ impl Future for Once {
     fn finish(pin self) {}
 }
 
-/// Lets the other tasks have a turn. A task that computes for long awaits this now and then. Sockets and timers do it
-/// by themselves, after 128 operations without a wait.
+/// Lets the other tasks have a turn. A task that computes for long awaits this now and then. Sockets, timers and
+/// the results of tasks do it by themselves, after 128 operations without a wait.
 #[partial]
 #[unconfined]
 pub async fn yield_now() {

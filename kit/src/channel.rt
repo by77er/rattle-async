@@ -5,6 +5,7 @@
 
 use std::error::Error;
 use std::fmt;
+use crate::wait::wait;
 use crate::wakes::{call, call_all};
 use async_core::budget::Budget;
 use async_core::line::{Given, Line, Taken};
@@ -74,6 +75,13 @@ impl<T: Drop> Sender<T> {
     /// item is still in `item`, so a timeout loses nothing. Once it was sent, that is `None`.
     pub fn send<'a>(&'a mut self, item: &'a mut Option<T>) -> Sending<'a, T> {
         Sending { sender: self, item }
+    }
+
+    /// As `send`, but blocks this thread instead. Only a thread that polls no tasks should call it.
+    #[partial]
+    #[unconfined]
+    pub fn wait_send(&mut self, item: &mut Option<T>) -> Result<(), Closed> {
+        wait(self.send(item))
     }
 
     /// Sends the item if there is room now, and never waits. If not, it comes back.
@@ -175,6 +183,13 @@ impl<T: Drop> Receiver<T> {
     /// before it is ready, it has taken nothing.
     pub fn next<'a>(&'a mut self) -> Next<'a, T> {
         Next { receiver: self }
+    }
+
+    /// As `next`, but blocks this thread instead. Only a thread that polls no tasks should call it.
+    #[partial]
+    #[unconfined]
+    pub fn wait_next(&mut self) -> Option<T> {
+        wait(self.next())
     }
 
     #[partial]

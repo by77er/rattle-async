@@ -1,0 +1,14 @@
+-- What a thread gets once the future that it waits for is ready.
+from RattleGenerated.Prelude use ThisTarget
+
+mod Waits ⦃this_target : ThisTarget⦄ where
+
+from Rattle.async_kit.crate.needs use wait-wait-returns-in-Ready-goal
+from std.Path use subst
+
+pub wait-wait-returns-in-Ready {𝓁} : wait-wait-returns-in-Ready-goal {𝓁}
+wait-wait-returns-in-Ready generics known =
+    (known.borrow-poll.new,
+      λ start before.
+          subst (λ given. generics.F-Future.reaches start known.borrow-poll.new given) known.in-Ready.is
+            (known.poll.ensures.advances start (known.loop-future.invariant start before)))

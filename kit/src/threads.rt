@@ -8,6 +8,7 @@
 use std::error::Error;
 use std::fmt;
 use crate::channel::{Receiver, channel};
+use crate::wait::wait;
 use async_core::lock::Lock;
 use async_core::staff::{Free, Placed, Staff, Task};
 use std::boxed::Box;
@@ -222,6 +223,15 @@ fn serve(shared: Arc<Shared>, job: Job, free: Free) {
 #[derive(Drop)]
 #[must_use]
 pub struct Answer<T: Drop>(Receiver<T>);
+
+impl<T: Drop> Answer<T> {
+    /// Blocks this thread until the work is done. Only a thread that polls no tasks should call it.
+    #[partial]
+    #[unconfined]
+    pub fn wait(self) -> Result<T, Dropped> {
+        wait(self)
+    }
+}
 
 impl<T: Drop> Future for Answer<T> {
     type Output = Result<T, Dropped>;
