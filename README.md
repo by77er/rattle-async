@@ -107,7 +107,7 @@ There are no axioms, no starred clauses and no skipped goals. The tests and the 
 
 ### Do the proofs say anything?
 
-`tests/mutations.py` breaks the code in 147 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. The compiler or a proof refuses each one.
+`tests/mutations.py` breaks the code in 150 ways, one at a time, such as losing a wake, sleeping on a job, or forgetting what was stolen. It checks that the compiler or a proof refuses each one.
 
 ## Building
 

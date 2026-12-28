@@ -80,7 +80,7 @@ impl<W> Timers<W> {
     }
 
     pub fn is_empty(&self) -> bool
-        ensures { result ≡ true → HasNone self.now.waiting }
+        ensures { (result ≡ true) ↔ HasNone self.now.waiting }
     {
         self.waiting.first_key().is_none()
     }

@@ -132,7 +132,7 @@ impl<H> Tasks<H> {
     }
 
     pub fn has_tasks(&self) -> bool
-        ensures { result ≡ false → HasNone self.now.live }
+        ensures { (result ≡ false) ↔ HasNone self.now.live }
     {
         self.live.first_key().is_some()
     }
