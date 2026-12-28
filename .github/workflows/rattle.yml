@@ -1,0 +1,40 @@
+name: Rattle
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rattle-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: by77er/rattle-ci@836598aa4b040b4f223cb0fa0536e7a83eba59d2
+        with:
+          # Reuse only upstream proofs on PRs. Check those from source on main.
+          mode: ${{ github.event_name == 'pull_request' && 'prechecked' || 'prove' }}
+      - name: Prove the libraries and examples
+        run: |
+          bazel build //core:async_core //kit:async_kit //runtime:rattle_async \
+            //examples/echo //examples/context
+      - name: Run the runtime tests
+        run: bazel test --test_output=errors //tests/...
+      - name: Reject false reports of pending work
+        env:
+          JOBS: '1'
+          THREADS: '2'
+        run: |
+          python3 tests/mutations.py 'reports work' | tee "$RUNNER_TEMP/mutations.log"
+          grep -Fx '3 of 3 broken versions were refused' "$RUNNER_TEMP/mutations.log"
+        shell: bash
