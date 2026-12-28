@@ -17,10 +17,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: by77er/rattle-ci@836598aa4b040b4f223cb0fa0536e7a83eba59d2
+      - uses: by77er/rattle-ci@055bb22fd995a7c4e0bbb23ca00652c174390b9e
         with:
           # Reuse only upstream proofs on PRs. Check those from source on main.
           mode: ${{ github.event_name == 'pull_request' && 'prechecked' || 'prove' }}
@@ -37,4 +37,8 @@ jobs:
         run: |
           python3 tests/mutations.py 'reports work' | tee "$RUNNER_TEMP/mutations.log"
           grep -Fx '3 of 3 broken versions were refused' "$RUNNER_TEMP/mutations.log"
+          # The runner counts any nonzero exit. Require a proof failure for each table.
+          for field in all waiting live; do
+            grep -F 'goal returns,' "$RUNNER_TEMP/mutations.log" | grep -F "HasNone self.now.$field"
+          done
         shell: bash
