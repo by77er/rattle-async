@@ -1,0 +1,44 @@
+name: Rattle
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rattle-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: by77er/rattle-ci@055bb22fd995a7c4e0bbb23ca00652c174390b9e
+        with:
+          # Reuse only upstream proofs on PRs. Check those from source on main.
+          mode: ${{ github.event_name == 'pull_request' && 'prechecked' || 'prove' }}
+      - name: Prove the libraries and examples
+        run: |
+          bazel build //core:async_core //kit:async_kit //runtime:rattle_async \
+            //examples/echo //examples/context
+      - name: Run the runtime tests
+        run: bazel test --test_output=errors //tests/...
+      - name: Reject false reports of pending work
+        env:
+          JOBS: '1'
+          THREADS: '2'
+        run: |
+          python3 tests/mutations.py 'reports work' | tee "$RUNNER_TEMP/mutations.log"
+          grep -Fx '3 of 3 broken versions were refused' "$RUNNER_TEMP/mutations.log"
+          # The runner counts any nonzero exit. Require a proof failure for each table.
+          for field in all waiting live; do
+            grep -F 'goal returns,' "$RUNNER_TEMP/mutations.log" | grep -F "HasNone self.now.$field"
+          done
+        shell: bash
